@@ -11,9 +11,9 @@ license = "Apache-2.0"
 dependencies = [
   "getbible-api-common",
   "getbible-mcp==2.1.4",
-  "httpx==0.28.1",
+  "httpx==0.29.0",
   "starlette==1.10.0",
-  "gunicorn==26.2.0",
+  "gunicorn==27.0.1",
   "uvicorn-worker==0.4.0",
 ]
 
