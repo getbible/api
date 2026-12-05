@@ -38,9 +38,72 @@ Live deployment requires systemd, a compatible nginx configuration layout,
 and glibc 2.28 or newer on x86_64 or aarch64. Alpine/musl, other architectures
 and non-Linux hosts are not supported runtime targets.
 
+## Install with APT
+
+The `getbible-api` package supports Ubuntu 24.04 and 26.04 on amd64.
+If this host already subscribes to the signed GetBible feed for its Ubuntu
+suite, skip the feed setup below. On a new host, run this block with Bash.
+It checks the primary key fingerprint and scopes APT's trust to this feed.
+
+```bash
+(
+  set -eu
+  . /etc/os-release
+  case "${ID}/${VERSION_CODENAME}/$(dpkg --print-architecture)" in
+    ubuntu/noble/amd64|ubuntu/resolute/amd64) ;;
+    *) echo 'Expected Ubuntu 24.04 or 26.04 on amd64.' >&2; exit 1 ;;
+  esac
+  feed=https://get.vastdevelopmentmethod.com/api/packages/getBible/debian
+  key=$(mktemp)
+  trap 'rm -f "$key"' EXIT
+  curl -fsSL "$feed/repository.key" -o "$key"
+  fingerprint=$(gpg --batch --show-keys --with-colons "$key" |
+    awk -F: '$1=="pub" {primary=1} $1=="fpr" && primary {print $10; primary=0}')
+  test "$fingerprint" = 588F09B0F298AB9F4C95524905DB97D4B93E1C04
+  sudo install -d -m 0755 /etc/apt/keyrings
+  sudo install -m 0644 "$key" /etc/apt/keyrings/gitea-getbible.asc
+  sudo tee /etc/apt/sources.list.d/getbible.sources >/dev/null <<EOF
+Types: deb
+URIs: $feed
+Suites: $VERSION_CODENAME
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/gitea-getbible.asc
+EOF
+)
+```
+
+Install the manager and check the domain registry:
+
+```sh
+sudo apt update
+apt-cache policy getbible-api
+sudo apt install getbible-api
+sudo getbible-api list
+```
+
+APT owns the manager in `/usr/lib/getbible-api`; its command is
+`/usr/bin/getbible-api`. Use `sudo getbible-api` to open the management menu.
+Commands shown below as `./getbible.sh` accept the same arguments through
+`getbible-api`. Existing settings, endpoint definitions and state live in
+`/etc/getbible` and `/var/lib/getbible`. On an existing Git installation,
+use `sudo getbible-api list` to confirm the expected domains and
+`sudo getbible-api update --plan` to review changes before applying them.
+Keep the checkout while any existing service still refers to it.
+
+To inspect the GitHub build provenance for the installed version, download
+the matching DEB through the signed feed and verify the release workflow:
+
+```sh
+version=$(dpkg-query -W -f='${Version}' getbible-api)
+apt-get download "getbible-api=$version"
+gh attestation verify "getbible-api_${version}_amd64.deb" --repo getbible/api \
+  --signer-workflow getbible/api/.github/workflows/docker.yml --source-ref refs/heads/main
+```
+
 ## 1. Clone
 
-The manager runs as root from a root-owned Git checkout, and reads this
+For a Git installation, the manager runs as root from a root-owned checkout, and reads this
 repository over SSH with a deploy key that only root holds. Set the key up
 once; the first clone and every later `self-update` use it.
 
@@ -199,6 +262,7 @@ Let's Encrypt certificate is issued.
 
 | Path | Holds |
 | --- | --- |
+| `/usr/lib/getbible-api/` | manager files supplied by the APT package |
 | `/opt/getbible/api/` | root-owned manager Git checkout, updated with `self-update` |
 | `/root/.ssh/id_ed25519`, `/root/.ssh/config` | root's deploy key for this repository and the SSH configuration that selects it |
 | `/etc/getbible/getbible.conf` | global defaults (access mode, limits, caching, schedule, log retention, deploy mode, certificate method and contact email, HSTS, the public addresses used for DNS records, whether the favicon and logo are the repository's or yours) |

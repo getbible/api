@@ -120,7 +120,7 @@ previously unapplied release to management services and enabled endpoints.
 Runtime updates use bundled dependencies, overlapping candidates, readiness,
 graceful nginx reload and retained rollback generations. Bible source data is
 neither fetched nor scanned by image application; DNS and certificates remain
-unchanged. Native manager updates continue to use Git and explicit application.
+unchanged. Native installations receive manager files from APT or the upstream Git branch. Operators apply the installed version to domains explicitly.
 
 Record `APPLIED_VERSION` and update status in
 `/var/lib/getbible/state/image-update.conf`, advancing the applied release only

@@ -207,3 +207,66 @@ jobs:
           else
             echo 'Main has advanced; preserving latest for the newer merged commit.'
           fi
+
+  manager-package:
+    name: Test native manager package
+    needs: plan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/debian-package.yml
+
+  publish-deb:
+    name: Publish tested manager to VDM
+    needs: [plan, manager-package, manifest]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    environment: vdm-packages
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: manager-debs
+          path: dist
+      - name: Publish to both Ubuntu suites and compare the anonymous pool files
+        id: publish
+        env:
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+          VDM_PACKAGES_USER: ${{ vars.VDM_PACKAGES_USER }}
+          VDM_PACKAGES_TOKEN: ${{ secrets.VDM_PACKAGES_TOKEN }}
+        run: scripts/publish-deb.sh dist/*.deb
+      - name: Attest the DEB served by both suites
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ steps.publish.outputs.path }}
+          create-storage-record: false
+
+  verify-deb:
+    name: Signed APT install / Ubuntu ${{ matrix.os }}
+    needs: [plan, publish-deb]
+    runs-on: ubuntu-${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ['24.04', '26.04']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: manager-debs
+          path: dist
+      - name: Install through the signed VDM feed and verify the source commit
+        env:
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/verify-deb.sh dist/*.deb

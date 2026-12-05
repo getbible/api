@@ -93,6 +93,22 @@ update_pull() {
 
 update_manager() {
     local before after
+    if gb_is_deb_install; then
+        if [[ "$GB_DRY_RUN" == true ]]; then
+            gb_log '(dry-run) would run apt-get update and apt-get install --only-upgrade getbible-api.'
+            return 0
+        fi
+        if ! apt-get update || ! apt-get install --only-upgrade -y getbible-api; then
+            tg_notify fail 'Manager update failed' 'APT could not update getbible-api.'
+            return 1
+        fi
+        after="$(cat "$GB_REPO_DIR/VERSION")" || return 1
+        if [[ "$GB_VERSION" != "$after" ]]; then
+            tg_notify ok 'Manager updated' "APT upgraded getbible-api from $GB_VERSION to $after."
+        fi
+        gb_log "Installed getbible-api version $after. Run getbible-api update to apply it to hosted domains."
+        return 0
+    fi
     before="$(git -C "$GB_REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
     if ! update_pull; then
         [[ "$GB_DRY_RUN" == true ]] || tg_notify fail "Manager update failed" "The manager checkout could not be updated. Check the command output."

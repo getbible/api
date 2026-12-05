@@ -1,0 +1,48 @@
+name: Ubuntu manager package
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the release DEB and an earlier version for upgrade testing
+        run: |
+          scripts/build-deb.sh dist
+          scripts/build-deb.sh dist/rehearsal 0.0.0
+      - uses: actions/upload-artifact@v7
+        with:
+          name: manager-debs
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ['24.04', '26.04']
+    runs-on: ubuntu-${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: manager-debs
+          path: dist
+      - name: Install the manager, deploy a domain and upgrade through APT
+        run: |
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
+          sudo env GB_CI_DISPOSABLE_HOST=1 tests/packaging/deb.sh dist/rehearsal/*.deb dist/*.deb

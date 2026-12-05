@@ -81,10 +81,21 @@ backup before updating; see [DOCKER.md](DOCKER.md).
 
 ## Update the manager script
 
-This section applies to native installations.
+For an APT installation, refresh the package index and upgrade the manager:
 
-When improvements are published, update the manager's checkout with one
-command:
+```sh
+sudo apt update
+sudo apt install --only-upgrade getbible-api
+sudo getbible-api update --plan
+```
+
+Review the plan and use `sudo getbible-api update` when ready to apply it.
+APT owns the program files. Domain definitions, credentials and service state
+remain at their existing paths. Generated systemd units can refer to the
+installed manager. After retiring or moving the deployments that use it,
+remove the manager with `sudo apt remove getbible-api`.
+
+For a Git installation, update the manager's checkout with one command:
 
 ```sh
 cd /opt/getbible/api
@@ -215,7 +226,7 @@ replacement; its shutdown/startup is distinct from a graceful runtime handoff.
 | Docker image replacement | Automatically applies the installed release to management services and enabled endpoints after restoring saved services; an already applied image skips refresh on restart. |
 | `status` | Shows service state and, in Docker, image release, applied release and image-update state. |
 | `doctor` | Diagnoses the installation without applying an update. |
-| `self-update` | Native: fetches the current branch's upstream and fast-forwards the clean manager checkout. The next invocation loads the updated code; hosted domains are not applied. Docker: directs the operator to host image replacement. |
+| `self-update` | Uses APT for the packaged manager, fast-forwards the upstream branch for a clean Git checkout, or directs Docker operators to replace the image. Native deployment to hosted domains is a separate action. |
 | `dashboard update` | Stages and validates management code/assets together, activates changed code and verifies the backend; unchanged code is not restarted. Compatible prior code/units are retained for recovery. API runtimes are not redeployed. |
 | `update [DOMAIN]` | Uses the shared target planner. Without a domain, selects eligible changed targets; an interactive invocation presents a checklist. A domain restricts the scope to its targets and does not implicitly select management. Native retains the selected exact Python patch; Docker adopts the newest bundled patch of the selected family. |
 | `update --plan [--json]` | Inspects relevant implementation/configuration, selected generation and serving readiness without changing services or upgrade state. |

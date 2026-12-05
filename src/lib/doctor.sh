@@ -4,6 +4,20 @@
 [[ -n "${GB_DOCTOR_LOADED:-}" ]] && return 0
 GB_DOCTOR_LOADED=1
 
+manager_selftest() {
+    if gb_is_deb_install; then
+        local changes
+        changes="$(dpkg --verify getbible-api)" || return 1
+        if [[ -n "$changes" ]]; then
+            printf '%s\n' "$changes" >&2
+            return 1
+        fi
+        gb_log "Verified the installed getbible-api package files."
+    else
+        "$GB_REPO_DIR/tests/run.sh"
+    fi
+}
+
 GB_APT_PACKAGES=(nginx certbot python3 python3-venv python3-pip whiptail rsync git openssh-client curl logrotate acl ca-certificates openssl xz-utils tar util-linux)
 
 doctor_check() {
