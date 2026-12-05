@@ -151,7 +151,7 @@ endpoint_apply_transaction() {
         gb_log "$domain is staged: no certificate was requested and DNS was not changed. Choose 'Go live' when it should take over its name."
     fi
     ep_state_set "$domain" LAST_APPLY "$(gb_timestamp)"
-    ep_state_set "$domain" LAST_APPLY_COMMIT "$(git -C "$GB_REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    ep_state_set "$domain" LAST_APPLY_COMMIT "$(gb_manager_revision)"
     if [[ "$_EP_EDGE_FAILED" == true ]]; then
         ep_state_set "$domain" LAST_ERROR "Cloudflare update incomplete; the origin remains active."
         tg_notify warn "Domain update incomplete: $domain" "The origin remains active, but Cloudflare was not fully applied. Fix the reported error and apply the domain again."

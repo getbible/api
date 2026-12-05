@@ -148,6 +148,25 @@ paths and the public-cache policy are recorded in
 
 ## Native deployment
 
+On Ubuntu 24.04 LTS (Noble) and 26.04 LTS (Resolute), amd64 servers can
+install the host API manager from [VDM Packages](https://get.vastdevelopmentmethod.com/assets/install.html?owner=getBible).
+[Register the signed GetBible APT feed](docs/INSTALL.md#install-with-apt) once,
+then run:
+
+```sh
+sudo apt update
+apt-cache policy getbible-api
+sudo apt install getbible-api
+sudo getbible-api list
+```
+
+Use `sudo apt install --only-upgrade getbible-api` to upgrade the manager and
+`sudo getbible-api update` when ready to apply it to hosted domains.
+`sudo apt remove getbible-api` removes the packaged manager.
+`getbible-api` is the server command. The desktop reader has its own launcher.
+
+### Install from Git
+
 Install as root over SSH with a read-only deploy key for **this manager
 repository**, so that key serves every later manager update. Static endpoints
 get separate keys for their data repositories (root's key and SSH

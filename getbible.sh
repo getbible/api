@@ -129,8 +129,8 @@ Observability
                                          inspect or manage resident translation data
 
 Platform
-  self-update                            pull the manager script and supporting files
-                                         from this checkout's Git upstream (no domain apply)
+  self-update                            update the native manager through Git or APT
+                                         (hosted domains are applied separately)
   settings [deploy-mode live|staged | cert-method auto|http|dns-cloudflare | certbot-email ADDRESS
            | public-ipv4 [ADDRESS] | public-ipv6 [ADDRESS]]
                                          show or change the defaults used by deploy and go-live
@@ -145,12 +145,19 @@ Platform
   doctor                                 check this host
   image-update                           retry an unapplied Docker image release
   install-deps                           install nginx, certbot, python and tools
-  selftest                               run the repository test suite
+  selftest                               verify installed package files or run checkout tests
   render DOMAIN --out DIR                render nginx files without installing
 
 Options: --yes (non-interactive, safe defaults), --dry-run, --help
+Use --version alone to print the manager release.
 USAGE
 }
+
+# --version also names the endpoint version in deploy and runtime commands.
+if [[ $# == 1 && "$1" == --version ]]; then
+    printf '%s\n' "$GB_VERSION"
+    exit 0
+fi
 
 # Global flags may appear anywhere.
 ARGS=()
@@ -621,7 +628,7 @@ main() {
         cloudflare) gb_system_init; cloudflare_cli "$@" ;;
         doctor) doctor_run ;;
         install-deps) gb_require_root; doctor_install_deps ;;
-        selftest) "$GB_REPO_DIR/tests/run.sh" ;;
+        selftest) manager_selftest ;;
         render) cmd_render "$@" ;;
         help|--help|-h) usage ;;
         *) gb_die "Unknown command: $command (try --help)" ;;

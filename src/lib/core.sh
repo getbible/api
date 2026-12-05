@@ -19,7 +19,7 @@ gb_execution_mode() {
     local mode="${GETBIBLE_EXECUTION_MODE:-${GB_EXECUTION_MODE:-auto}}"
     if [[ "$mode" == auto ]]; then
         mode=native
-        if [[ -z "${GB_PREFIX:-}" ]] && { [[ "${container:-}" == docker || -f /.dockerenv ]] || [[ -f /run/systemd/container && "$(cat /run/systemd/container)" == docker ]]; }; then
+        if [[ -z "${GB_PREFIX:-}" ]] && ! gb_is_deb_install && { [[ "${container:-}" == docker || -f /.dockerenv ]] || [[ -f /run/systemd/container && "$(cat /run/systemd/container)" == docker ]]; }; then
             mode=docker
         fi
     fi
@@ -40,6 +40,17 @@ GB_NGINX_SRC="$GB_SRC/nginx"
 GB_DOCS_SRC="$GB_SRC/docs-site"
 # The icons every domain serves unless the operator replaces them (pages.sh).
 GB_IMG="$GB_REPO_DIR/img"
+
+# Built into the DEB alongside VERSION; absent from Git checkouts and images.
+gb_is_deb_install() { [[ -f "$GB_REPO_DIR/DEBIAN_REVISION" ]]; }
+if gb_is_deb_install; then export PYTHONDONTWRITEBYTECODE=1; fi
+gb_manager_revision() {
+    if gb_is_deb_install; then
+        head -c 12 "$GB_REPO_DIR/DEBIAN_REVISION"
+    else
+        git -C "$GB_REPO_DIR" rev-parse --short HEAD 2>/dev/null || printf unknown
+    fi
+}
 
 GB_ETC="$GB_PREFIX/etc/getbible"
 GB_ENDPOINTS="$GB_ETC/endpoints"

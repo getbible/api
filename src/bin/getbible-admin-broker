@@ -149,9 +149,9 @@ operation("logs.reset", "Reset canonical traffic history", ["logs", "reset", "--
           description="Permanently discard stored request, event and metric history and start collecting fresh traffic. Raw logs, dashboard authentication and configuration remain unchanged.")
 operation("analytics", "Traffic report", ["analytics", ("--window", "window"), ("--domain", "domain"), "--json"], [field("window", choices="today|24h|7d|30d|all", default="24h"), field("domain", "domain", required=False)], category="Diagnostics", mutates=False)
 operation("system.doctor", "Check this host", ["doctor"], category="System", mutates=False)
-operation("system.selftest", "Run manager tests", ["selftest"], category="System")
+operation("system.selftest", "Verify manager installation", ["selftest"], category="System")
 operation("system.install_deps", "Install native host dependencies", ["install-deps"], category="System", destructive=True)
-operation("system.self_update", "Update native manager checkout", ["self-update"], category="System", destructive=True)
+operation("system.self_update", "Update native manager", ["self-update"], category="System", destructive=True)
 operation("system.update", "Upgrade selected targets", ["update", ("--targets", "targets"), ("--expected-plan", "plan_id"), ("--force", "force"), ("--retry", "retry")],
           [field("targets", "upgrade_targets"), field("plan_id", "plan_id"),
            field("force", "boolean", default=False), field("retry", "boolean", default=False)], category="System",

@@ -56,6 +56,7 @@ gb_warn() { gb_log "$@"; }
 gb_die() { gb_log "$@"; exit 1; }
 gb_require_root() { :; }
 gb_is_docker() { return 1; }
+gb_is_deb_install() { return 1; }
 gb_environment_validate() { :; }
 gb_environment_telegram() { :; }
 gb_valid_domain() { [[ "$1" == api.example.test ]]; }

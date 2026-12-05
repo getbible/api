@@ -10,6 +10,9 @@ menu_main() {
     if gb_is_docker; then
         manager_label='Update container image: host commands'
         update_label='Apply current image to all domains'
+    elif gb_is_deb_install; then
+        manager_label='Update manager package with APT'
+        update_label='Apply installed package to domains'
     fi
     menu_check_tools
     while true; do
@@ -238,6 +241,9 @@ menu_update() {
     if gb_is_docker; then
         text="$(update_image_status)\nNew image releases apply automatically after startup. Use this action to retry or reapply the installed release. Image replacement is done from the Docker host."
         apply_label='Choose changed upgrade targets from this image'
+    elif gb_is_deb_install; then
+        text="Installed getbible-api package: $GB_VERSION"
+        apply_label='Choose changed upgrade targets from this package'
     else
         state="$(update_repo_state)"
         commit="${state%%$'\n'*}"
@@ -557,7 +563,7 @@ menu_system() {
             doctor "Check this host" \
             deps "$deps_label" \
             cloudflare "Cloudflare origin tools (IP ranges, origin pulls)" \
-            selftest "Run the test suite" \
+            selftest "Verify the manager installation" \
             back "Back")" || return 0
         out="$(gb_tmpdir)/system.$$"
         case "$choice" in
@@ -569,7 +575,7 @@ menu_system() {
                     ui_run "Install dependencies" doctor_install_deps || true
                 fi ;;
             cloudflare) cloudflare_system_menu ;;
-            selftest) ui_run "Self-test" "$GB_REPO_DIR/tests/run.sh" ;;
+            selftest) ui_run "Self-test" manager_selftest ;;
             back) return 0 ;;
         esac
     done

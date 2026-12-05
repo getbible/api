@@ -10,7 +10,8 @@ by nginx) and runtime domains (the `query` and `search` services built on
 the getBible librarian, run by gunicorn behind nginx). Everything the tool
 installs is rendered from `src/` and recorded. Native `getbible.sh self-update`
 fetches the tracked upstream into the manager's source checkout only;
-the next invocation loads the new code. Separately, `getbible.sh update`
+the next invocation loads the new code. On APT installations, `getbible-api
+self-update` upgrades the package through APT. Separately, `getbible.sh update`
 applies the current checkout to hosted domains without fetching.
 Docker installations load the manager from the image. A new or previously
 unapplied image automatically refreshes management services and enabled endpoints
@@ -135,8 +136,8 @@ the protocol endpoint, not a generated documentation page or version index.
   do not blanket-chown a corpus to hide an identity collision.
 - Release images contain the dependencies offered by Docker's runtime menu;
   endpoint deployment must not download Python or compile runtime packages.
-  Container manager updates come from the image, native manager updates from
-  Git. Keep manual endpoint apply/update and retained-generation rollback alongside
+  Container manager updates come from the image. Native managers use APT
+  for the installed package and Git for source checkouts. Keep manual endpoint apply/update and retained-generation rollback alongside
   automatic Docker image application.
 - Environment overrides must be validated and identified as authoritative in
   the manager. Aggregate memory budgeting must account for all runtime endpoints
