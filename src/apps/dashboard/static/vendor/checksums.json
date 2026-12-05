@@ -12,7 +12,7 @@
   {
     "path": "bootstrap/LICENSE",
     "bytes": 1093,
-    "sha256": "4620c84ad5ce8602ff65640ed6b7c8b78ebb9e036584f0ebc1ccc88206a4bb51"
+    "sha256": "bc0cd18d94c028f1c0b62ec9fdaddcb9921c1e07c29cf52dc7df8cca9daf2488"
   },
   {
     "path": "echarts/dist/echarts.common.min.js",
@@ -21,12 +21,12 @@
   },
   {
     "path": "bootstrap/dist/css/bootstrap.min.css",
-    "bytes": 232111,
-    "sha256": "d85327d99c7a3ee1f9b5d0500d1370acea3ad2db39c163c2f51f232baedbdede"
+    "bytes": 232360,
+    "sha256": "9caac977a0af0c2229abd397eee3345899c4020da2a1a0b711c1cc543fe3719d"
   },
   {
     "path": "bootstrap/dist/js/bootstrap.bundle.min.js",
-    "bytes": 80496,
-    "sha256": "e4fd49181388c48ec5040bd3fe66f57c29c8e67fcd8502b3354b96ec7ab47cc7"
+    "bytes": 80669,
+    "sha256": "4ad2ad30a7df1fa0a615c4cfeb1aeffbe92019a8dff0262c99464acbd56dca5c"
   }
 ]
