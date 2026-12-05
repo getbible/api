@@ -98,7 +98,8 @@ the matching DEB through the signed feed and verify the release workflow:
 version=$(dpkg-query -W -f='${Version}' getbible-api)
 apt-get download "getbible-api=$version"
 gh attestation verify "getbible-api_${version}_amd64.deb" --repo getbible/api \
-  --signer-workflow getbible/api/.github/workflows/docker.yml --source-ref refs/heads/main
+  --signer-workflow getbible/api/.github/workflows/docker.yml --source-ref refs/heads/main \
+  --source-digest "$(cat /usr/lib/getbible-api/DEBIAN_REVISION)"
 ```
 
 ## 1. Clone

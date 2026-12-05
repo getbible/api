@@ -109,7 +109,10 @@ certs_can_run() { return 1; }
 type_fixture_finish() { printf 'finish\n' >> "$EVENTS"; }
 cloudflare_apply() { printf 'dns\n' >> "$EVENTS"; }
 certs_placeholder_remove() { :; }
-ep_state_set() { :; }
+ep_state_set() {
+    if [[ "$2" == LAST_APPLY_COMMIT ]]; then printf '%s\n' "$3" > "$SB/revision"; fi
+}
+gb_manager_revision() { printf 'test-revision\n'; }
 gb_timestamp() { printf 'now\n'; }
 gb_log() { :; }
 endpoint_apply_abort() { printf 'abort: %s\n' "$2" >> "$EVENTS"; return 1; }
@@ -128,6 +131,7 @@ GB_PREFIX="$SB"
 : > "$EVENTS"
 endpoint_apply example.test
 check "offline render still works" "commit" "$(cat "$EVENTS")"
+check "apply records the manager revision" "test-revision" "$(cat "$SB/revision")"
 
 GB_PREFIX=""
 HAS_CERT=true
