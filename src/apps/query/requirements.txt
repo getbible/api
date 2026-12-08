@@ -8,13 +8,13 @@ certifi==2026.11.20
 charset-normalizer==3.5.3
 click==8.5.1
 # Patched file locking; keep aligned with the librarian security minimum.
-filelock==4.3.2
-idna==3.20
+filelock==4.3.3
+idna==3.21
 itsdangerous==2.2.0
 Jinja2==3.1.6
 MarkupSafe==3.0.4
 packaging==26.4
-regex==2026.11.25
+regex==2026.12.2
 requests==2.34.2
 urllib3==2.8.0
 Werkzeug==3.1.9
