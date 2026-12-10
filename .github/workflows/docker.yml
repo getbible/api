@@ -201,7 +201,7 @@ jobs:
           metadata="$RUNNER_TEMP/getbible-manifest.json"
           docker buildx imagetools create --metadata-file "$metadata" -t "$image:sha-$GITHUB_SHA" \
             "$image:sha-$GITHUB_SHA-amd64" "$image:sha-$GITHUB_SHA-arm64"
-          digest="$(jq -er '."containerimage.descriptor".digest' "$metadata")"
+          digest="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["containerimage.descriptor"]["digest"])' < "$metadata")"
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
