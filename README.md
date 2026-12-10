@@ -76,8 +76,8 @@ an existing v2 endpoint continues reading `v2/`. Both can run on the same domain
 After the static v3 endpoint has been synced, add v3 to existing runtime domains:
 
 ```sh
-sudo ./getbible.sh version add query.getbible.net v3 --repository /srv/getbible/api.getbible.net --yes
-sudo ./getbible.sh version add search.getbible.net v3 --repository /srv/getbible/api.getbible.net --yes
+sudo getbible-api version add query.getbible.net v3 --repository /srv/getbible/api.getbible.net --yes
+sudo getbible-api version add search.getbible.net v3 --repository /srv/getbible/api.getbible.net --yes
 ```
 
 The librarian retains v3 verse metadata, including word tokens, spans and
@@ -94,7 +94,7 @@ this engine can deploy the same service on any operator-configured domain.
 Deploy MCP on its own domain:
 
 ```sh
-sudo getbible deploy mcp --domain mcp.example.org --python 3.12
+sudo getbible-api deploy mcp --domain mcp.example.org --python 3.12
 ```
 
 MCP clients connect to `https://mcp.example.org/`. The root path speaks the
@@ -103,67 +103,57 @@ The engine manages the domain, Python environment, service, updates and
 rollback while the PyPI library provides the MCP capabilities. See
 [MCP domain setup](docs/MCP.md) for the package prerequisite and configuration.
 
-## Choose native or Docker deployment
+## Install the API manager
 
-The Docker deployment pulls the prebuilt image from GitHub Container
-Registry. It runs systemd, nginx, static synchronization, query/search and the
-existing management menu in one container. Multiple domains share one HTTP
-port behind OPNsense HAProxy and Cloudflare; HAProxy owns external TLS. The
-host needs only [compose.yaml](compose.yaml) and the settings described in
-[Docker deployment](docs/DOCKER.md), not a repository clone or local build.
+The native installer and the Docker image use the same architecture-independent
+`getbible-api` Debian package on amd64 and arm64. It supplies the management CLI, service
+code and templates. Docker also ships nginx, systemd and an offline bundle for
+the query, search and MCP runtimes. Both deployments keep domain configuration,
+credentials and service data outside the manager package.
 
-After [one-time registry authentication](docs/REGISTRY_ACCESS.md) and configuration:
+| Deployment | Install and configure | Update |
+| --- | --- | --- |
+| Native Ubuntu (amd64 or arm64) | [Register the signed APT feed](docs/INSTALL.md#install-with-apt), then configure domains with `sudo getbible-api`. | Upgrade the manager with APT. Review and apply changes to hosted domains separately. |
+| Docker (amd64 or arm64) | [Configure Compose and persistent storage](docs/DOCKER.md), then pull the prebuilt GHCR image. | Select the release on the host and recreate the container. It applies the new release to saved services automatically. |
+| Source checkout or local build | [Run from Git](docs/INSTALL.md#1-clone) or [build the package and image locally](docs/DOCKER.md#build-the-manager-package-and-docker-image-locally). | Fast-forward the checkout with `self-update`, then apply changes. Rebuild any locally distributed artifacts from the selected revision. |
 
-```sh
-docker compose pull
-docker compose up -d
-docker exec -it --user root <container-name> getbible
-```
+### Native deployment
 
-Replace `<container-name>` with the name shown by `docker ps`. That command
-opens the menu. For a command shell, use:
-
-```sh
-docker exec -it --user root <container-name> /bin/bash
-```
-
-Inside the root shell, run `getbible` commands directly without `sudo`, for
-example `getbible dashboard update` or `getbible dashboard status`. Use `exit`
-to return to the Docker host before running Docker image/Compose commands.
-
-A replacement image automatically refreshes the dashboard, telemetry and enabled
-endpoints after restoring the saved services. Runtime candidates use bundled
-dependencies and replace the serving generation only after readiness succeeds.
-`getbible status` shows the image release, applied release and update state;
-`getbible update` retries or reapplies it. Restarting an already applied image
-skips this refresh. Bible source data, DNS and certificates remain unchanged.
-
-`getbible` is a real executable command linked to the same manager. Add its
-existing arguments to run any action directly, for example
-`docker compose exec --user root getbible getbible list`. Persistent data lives
-under one host directory with recorded service-account identities. Native
-deployment remains available with the workflow below. The reasons for both
-paths and the public-cache policy are recorded in
-[Deployment decisions](docs/DEPLOYMENT_DECISIONS.md).
-
-## Native deployment
-
-On Ubuntu 24.04 LTS (Noble) and 26.04 LTS (Resolute), amd64 servers can
-install the host API manager from [VDM Packages](https://get.vastdevelopmentmethod.com/assets/install.html?owner=getBible).
-[Register the signed GetBible APT feed](docs/INSTALL.md#install-with-apt) once,
-then run:
+Ubuntu **24.04 LTS (Noble)** and **26.04 LTS (Resolute)** use the signed
+[VDM getbible-api package](https://get.vastdevelopmentmethod.com/getBible/-/packages/debian/getbible-api/).
+After the [one-time feed and signing key setup](docs/INSTALL.md#install-with-apt):
 
 ```sh
 sudo apt update
 apt-cache policy getbible-api
 sudo apt install getbible-api
-sudo getbible-api list
+sudo getbible-api doctor
+sudo getbible-api
 ```
 
-Use `sudo apt install --only-upgrade getbible-api` to upgrade the manager and
-`sudo getbible-api update` when ready to apply it to hosted domains.
-`sudo apt remove getbible-api` removes the packaged manager.
-`getbible-api` is the server command. The desktop reader has its own launcher.
+The last command opens the management menu. Follow the
+[new server guide](docs/NEW_SERVER.md) to configure TLS, deploy staged domains
+and verify them before going live.
+
+### Docker deployment
+
+After [configuring registry access](docs/REGISTRY_ACCESS.md), `compose.yaml` and
+the deployment's [`.env` settings](docs/DOCKER.md#3-set-the-installation-settings),
+run these commands in the Compose directory on the Docker host:
+
+```sh
+docker compose pull
+docker compose up -d
+docker compose exec --user root getbible getbible
+```
+
+The last command opens the same management menu. Append `status` to check the
+image release, applied release and update state. The default Compose file pins
+a numbered release. To upgrade, choose the new image tag and repeat the first
+two commands during a maintenance window. Startup restores saved services,
+then refreshes the dashboard, telemetry and enabled endpoints using bundled
+dependencies. See [updates, backup and recovery](docs/DOCKER.md#7-updates-backup-and-recovery)
+for the rollout and rollback procedure.
 
 ### Install from Git
 
@@ -195,9 +185,11 @@ only when you separately apply the checkout, for example with
 
 Ubuntu **24.04 and 26.04** are the deployment targets. The manager detects the
 OS, architecture and capabilities; Debian/Ubuntu prerequisites use `apt`.
-Other glibc Linux hosts need compatible tools, systemd and nginx installed
+Source deployments on other glibc Linux hosts need compatible tools, systemd and nginx installed
 with their package manager. Managed runtimes cover x86_64 and aarch64 with
 glibc 2.28 or newer.
+
+### Manage native runtimes
 
 Runtime CPython is installed under `/opt/getbible/python` from a reviewed,
 SHA-256-verified catalog covering Python 3.12, 3.13, 3.14 and 3.15. Interpreter,
@@ -205,11 +197,11 @@ standard library and virtual environments belong to the application, so
 distro Python updates do not replace them. Updates are explicit:
 
 ```sh
-sudo ./getbible.sh list
-sudo ./getbible.sh runtime versions
-sudo ./getbible.sh update query.getbible.net
-sudo ./getbible.sh runtime query.getbible.net update --python 3.14
-sudo ./getbible.sh runtime query.getbible.net v2 rollback
+sudo getbible-api list
+sudo getbible-api runtime versions
+sudo getbible-api update query.getbible.net
+sudo getbible-api runtime query.getbible.net update --python 3.14
+sudo getbible-api runtime query.getbible.net v2 rollback
 ```
 
 Ordinary `update` applies reviewed application/package changes while retaining
@@ -242,7 +234,7 @@ Documentation:
 | [docs/ADDING_A_RUNTIME_KIND.md](docs/ADDING_A_RUNTIME_KIND.md) | the contract for a new runtime service or a new version of one |
 | [docs/SECURITY.md](docs/SECURITY.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | how it is put together |
 
-Every menu action has a command line form: `./getbible.sh --help`. Tests:
+Every menu action has a command line form. Run `getbible-api --help` to list them. Tests:
 `tests/run.sh` (lint, unit, command line) and `tests/run.sh --all` (plus
 real nginx, gunicorn and SSH authentication; needs nginx, openssh-server and root).
 

@@ -1,7 +1,6 @@
 name: Ubuntu manager package
 
 on:
-  pull_request:
   workflow_call:
 
 permissions:
@@ -14,14 +13,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Build the release DEB and an earlier version for upgrade testing
-        run: |
-          scripts/build-deb.sh dist
-          scripts/build-deb.sh dist/rehearsal 0.0.0
+      - name: Build the architecture-independent manager
+        run: scripts/build-deb.sh dist
       - uses: actions/upload-artifact@v7
         with:
           name: manager-debs
-          path: dist/
+          path: dist/getbible-api_*_all.deb
           if-no-files-found: error
           retention-days: 14
 
@@ -31,7 +28,9 @@ jobs:
       fail-fast: false
       matrix:
         os: ['24.04', '26.04']
-    runs-on: ubuntu-${{ matrix.os }}
+        arch: [amd64, arm64]
+    name: Manager install / Ubuntu ${{ matrix.os }} / ${{ matrix.arch }}
+    runs-on: ubuntu-${{ matrix.os }}${{ matrix.arch == 'arm64' && '-arm' || '' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -41,8 +40,7 @@ jobs:
         with:
           name: manager-debs
           path: dist
-      - name: Install the manager, deploy a domain and upgrade through APT
-        run: |
-          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
-            -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
-          sudo env GB_CI_DISPOSABLE_HOST=1 tests/packaging/deb.sh dist/rehearsal/*.deb dist/*.deb
+      - name: Exercise the candidate on a new or previously packaged host
+        env:
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+        run: scripts/verify-deb.sh --candidate dist/*_all.deb

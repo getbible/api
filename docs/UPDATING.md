@@ -17,7 +17,8 @@ Inside the root shell, run `getbible` commands without `sudo`. For example,
 verifies the installed dashboard. Use `exit` to return to the host for the
 Docker image commands below.
 
-Docker installations use the image's manager source. From the host directory
+Docker installations run the shared manager package installed in
+the image. Host image upgrades are manual by default. From the host directory
 holding `compose.yaml`, select the desired numbered `GETBIBLE_IMAGE_TAG` in
 `.env`, then:
 
@@ -38,6 +39,9 @@ switching traffic, and preserves previous generations on failure. It does not
 fetch or scan Bible source data, issue certificates or change public DNS.
 
 `getbible status` reports the image release, last applied release and update state.
+Container health indicates availability while the systemd update job may still
+be running. For a complete rollout, confirm the selected release is applied and
+the state is `current`.
 The persistent `/var/lib/getbible/state/image-update.conf` records `APPLIED_VERSION`
 only when every required target is current. The per-target journal at
 `/var/lib/getbible/state/upgrades.json` records desired/applied fingerprints,
@@ -57,8 +61,8 @@ image and manual Docker updates adopt the newest bundled patch of each runtime
 endpoint's selected Python family, including MCP, without fetching packages.
 The compatible offline bundle is checked before changing saved selections. Native ordinary
 `update` retains the selected exact patch. Retained generations keep their exact
-interpreter for rollback in both modes. Docker's `self-update` directs the
-operator to the host image workflow instead of changing image code through Git.
+interpreter for rollback in both modes. Inside the container, both `getbible self-update`
+and `getbible-api self-update` direct the operator to replace the image on the host.
 
 Telemetry history remains in place. Before the collector starts, updates inspect
 the stored schema version and apply supported versioned migrations, including
@@ -79,7 +83,7 @@ image has already applied incompatible persisted configuration, restore the
 matching backup as well. Keep a consistent, numeric-ownership-preserving
 backup before updating; see [DOCKER.md](DOCKER.md).
 
-## Update the manager script
+## Update the native manager
 
 For an APT installation, refresh the package index and upgrade the manager:
 
@@ -89,7 +93,8 @@ sudo apt install --only-upgrade getbible-api
 sudo getbible-api update --plan
 ```
 
-Review the plan and use `sudo getbible-api update` when ready to apply it.
+`sudo getbible-api self-update` also runs the two APT operations. Review the
+plan and use `sudo getbible-api update` when ready to apply it.
 APT owns the program files. Domain definitions, credentials and service state
 remain at their existing paths. Generated systemd units can refer to the
 installed manager. After retiring or moving the deployments that use it,
@@ -123,21 +128,21 @@ contacting the remote.
 
 ## Apply changes to hosted domains
 
-When you choose to apply the checked-out templates and application changes,
-run the separate domain update operation. To roll out to one domain first:
+After upgrading a native manager, use the separate domain update operation
+to roll out to one domain first. The examples use the APT command. From a Git
+checkout, run `sudo ./getbible.sh` with the same arguments.
 
 ```sh
-cd /opt/getbible/api
-sudo ./getbible.sh doctor
-sudo ./getbible.sh update query.getbible.net
-sudo ./getbible.sh status query.getbible.net
-sudo ./getbible.sh update
+sudo getbible-api doctor
+sudo getbible-api update query.getbible.net
+sudo getbible-api status query.getbible.net
+sudo getbible-api update
 ```
 
 Plain `update DOMAIN` applies that domain (every endpoint of it) from the
-current checkout without fetching; `update` processes all registered domains
+installed manager without fetching; `update` processes all registered domains
 and reports failures. After trying one domain, plain `update` applies the same
-checkout to the rest without fetching newer commits. Manager mutations are
+release to the rest without fetching new code. Manager mutations are
 locked to prevent concurrent commands from interleaving configuration changes.
 Staged domains (see `NEW_SERVER.md`) are updated like the others and stay
 staged: an update never requests a certificate or changes DNS for them. An
@@ -169,7 +174,8 @@ getbible update --all --yes
 getbible update --retry --yes
 ```
 
-Use the exact IDs reported by your plan: `management`,
+These examples use `getbible` in the Docker root shell. On a packaged host use
+`sudo getbible-api` with the same arguments. Use the exact IDs reported by your plan: `management`,
 `runtime/DOMAIN/vN` (or `root`), `mcp/DOMAIN`, and `static/DOMAIN`.
 The menu and dashboard's **Upgrade targets** use this same controller. Changed
 eligible targets are selected by default; clear the selection to perform no
@@ -298,23 +304,23 @@ the existing key. Register a new repository key as read-only before testing
 access and syncing:
 
 ```sh
-sudo ./getbible.sh deploy-key api.getbible.net v2
+sudo getbible-api deploy-key api.getbible.net v2
 # Register the displayed public key on v2's repository as a read-only deploy key.
-sudo ./getbible.sh repo-access api.getbible.net v2
-sudo ./getbible.sh sync api.getbible.net v2
+sudo getbible-api repo-access api.getbible.net v2
+sudo getbible-api sync api.getbible.net v2
 ```
 
 Other endpoints keep their own keys and published data. Use `root` as the
-label for a domain without version folders. Root's manager-update key is
-independent. See [STATIC_ENDPOINTS.md](STATIC_ENDPOINTS.md) for the complete
+label for a domain without version folders. Git installations use a separate key for the manager checkout.
+See [STATIC_ENDPOINTS.md](STATIC_ENDPOINTS.md) for the complete
 workflow with different repositories on one domain.
 
 ## Recovery and operational checks
 
 ```sh
-sudo ./getbible.sh status query.getbible.net
-sudo ./getbible.sh logs query.getbible.net journal v2 --lines 100
-sudo ./getbible.sh runtime query.getbible.net v2 rollback
+sudo getbible-api status query.getbible.net
+sudo getbible-api logs query.getbible.net journal v2 --lines 100
+sudo getbible-api runtime query.getbible.net v2 rollback
 sudo nginx -t
 ```
 

@@ -57,9 +57,15 @@ jobs:
           version="$(python3 -c 'from pathlib import Path; print(Path("VERSION").read_text().strip())')"
           printf 'build=true\nimage_version=%s\nnumbered_version=%s\n' "$version" "$version" >> "$GITHUB_OUTPUT"
 
+  manager-package:
+    name: Test native manager package
+    needs: plan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/debian-package.yml
+
   validate:
     name: Image / ${{ matrix.arch }}
-    needs: plan
+    needs: [plan, manager-package]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
     strategy:
       fail-fast: false
@@ -70,9 +76,20 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GETBIBLE_TEST_PREVIOUS_IMAGE: ghcr.io/getbible/api:3.5.1
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: manager-debs
+          path: dist
       - uses: docker/setup-buildx-action@v4
       - name: Build the complete image and verify all bundled runtimes
         uses: docker/build-push-action@v7
@@ -100,6 +117,16 @@ jobs:
         run: |
           shellcheck -x -s bash docker/*.sh tests/integration/docker.sh
           python3 -m unittest tests.python.test_identities tests.python.test_docker_release -v
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Pull the previous source-based image for migration acceptance
+        run: |
+          baseline="${GETBIBLE_TEST_PREVIOUS_IMAGE%:*}@sha256:5c5c4300150f772314ea576453711a058a6339a706230ba0be2fd9c7cafce134"
+          docker pull "$baseline"
+          docker tag "$baseline" "$GETBIBLE_TEST_PREVIOUS_IMAGE"
       - name: Real systemd, offline deployment, HAProxy, token access and recreation
         shell: bash
         run: tests/integration/docker.sh 2>&1 | tee "$RUNNER_TEMP/image-acceptance.log"
@@ -150,14 +177,16 @@ jobs:
           docker tag getbible-api-test:ci "$tag"
           docker push "$tag"
 
-  manifest:
-    name: Publish multi-architecture manifest
+  candidate:
+    name: Prepare multi-architecture release candidate
     needs: [plan, publish]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
     steps:
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -165,61 +194,25 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish merged main manifest and numbered release
-        env:
-          NUMBERED_VERSION: ${{ needs.plan.outputs.numbered_version }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Assemble the commit manifest from the accepted images
+        id: manifest
         run: |
-          [[ "$NUMBERED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'A numbered release is required.' >&2; exit 1; }
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          sources=("$image:sha-$GITHUB_SHA-amd64" "$image:sha-$GITHUB_SHA-arm64")
-          candidate="$image:sha-$GITHUB_SHA"
-          docker buildx imagetools create -t "$candidate" "${sources[@]}"
-          # Resolve main before changing stable tags. A failed lookup must not
-          # leave a partial numbered release that cannot be retried safely.
-          main_head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
-          [[ "$main_head" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid main revision from GitHub.' >&2; exit 1; }
-          if [[ -n "$NUMBERED_VERSION" ]]; then
-            [[ "$NUMBERED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-            # A failed lookup is never evidence that an immutable tag is absent.
-            package_tags="${RUNNER_TEMP:?}/getbible-package-tags"
-            gh api --paginate "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/api/versions?per_page=100" \
-              --jq '.[].metadata.container.tags[]' > "$package_tags"
-            if grep -Fxq "$NUMBERED_VERSION" "$package_tags"; then
-              # Retrying after a later publication failure may find the number
-              # already present. Only the exact accepted manifest is reusable.
-              docker buildx imagetools inspect --raw "$image:$NUMBERED_VERSION" > "$RUNNER_TEMP/numbered-manifest.json"
-              docker buildx imagetools inspect --raw "$candidate" > "$RUNNER_TEMP/candidate-manifest.json"
-              if ! cmp -s "$RUNNER_TEMP/numbered-manifest.json" "$RUNNER_TEMP/candidate-manifest.json"; then
-                echo "Release $NUMBERED_VERSION already exists with a different manifest; numbered releases are never overwritten." >&2
-                exit 1
-              fi
-              echo "Release $NUMBERED_VERSION already contains this accepted image; retaining it."
-            else
-              docker buildx imagetools create -t "$image:$NUMBERED_VERSION" "$candidate"
-            fi
-          fi
-          # Workflows are serialized, and an old rerun must not move latest
-          # behind the currently accepted main image. A newer main commit
-          # receives latest only after its own build and acceptance complete.
-          if [[ "$main_head" == "$GITHUB_SHA" ]]; then
-            docker buildx imagetools create -t "$image:latest" "$candidate"
-          else
-            echo 'Main has advanced; preserving latest for the newer merged commit.'
-          fi
-
-  manager-package:
-    name: Test native manager package
-    needs: plan
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
-    uses: ./.github/workflows/debian-package.yml
+          metadata="$RUNNER_TEMP/getbible-manifest.json"
+          docker buildx imagetools create --metadata-file "$metadata" -t "$image:sha-$GITHUB_SHA" \
+            "$image:sha-$GITHUB_SHA-amd64" "$image:sha-$GITHUB_SHA-arm64"
+          digest="$(jq -er '."containerimage.descriptor".digest' "$metadata")"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
   publish-deb:
     name: Publish tested manager to VDM
-    needs: [plan, manager-package, manifest]
+    needs: [plan, candidate]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
     environment: vdm-packages
+    outputs:
+      sha256: ${{ steps.publish.outputs.sha256 }}
     permissions:
       contents: read
       id-token: write
@@ -246,9 +239,9 @@ jobs:
           create-storage-record: false
 
   verify-deb:
-    name: Signed APT install / Ubuntu ${{ matrix.os }}
+    name: Signed APT install / ${{ matrix.runner }}
     needs: [plan, publish-deb]
-    runs-on: ubuntu-${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -256,7 +249,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ['24.04', '26.04']
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-26.04, ubuntu-26.04-arm]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -270,3 +263,67 @@ jobs:
           VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
           GH_TOKEN: ${{ github.token }}
         run: scripts/verify-deb.sh dist/*.deb
+
+  manifest:
+    name: Publish multi-architecture manifest
+    needs: [plan, candidate, publish-deb, verify-deb]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish merged main manifest and numbered release
+        env:
+          MANAGER_SHA256: ${{ needs.publish-deb.outputs.sha256 }}
+          CANDIDATE_DIGEST: ${{ needs.candidate.outputs.digest }}
+          NUMBERED_VERSION: ${{ needs.plan.outputs.numbered_version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ "$NUMBERED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'A numbered release is required.' >&2; exit 1; }
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          [[ "$CANDIDATE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo 'Invalid accepted manifest digest.' >&2; exit 1; }
+          [[ "$MANAGER_SHA256" =~ ^[a-f0-9]{64}$ ]] || { echo 'Invalid published manager digest.' >&2; exit 1; }
+          candidate="$image@$CANDIDATE_DIGEST"
+          # Resolve main before changing stable tags. A failed lookup must not
+          # leave a partial numbered release that cannot be retried safely.
+          main_head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          [[ "$main_head" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid main revision from GitHub.' >&2; exit 1; }
+          # A failed lookup is never evidence that an immutable tag is absent.
+          package_tags="${RUNNER_TEMP:?}/getbible-package-tags"
+          gh api --paginate "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/api/versions?per_page=100" \
+            --jq '.[].metadata.container.tags[]' > "$package_tags"
+          if grep -Fxq "$NUMBERED_VERSION" "$package_tags"; then
+            # Retrying after a later publication failure may find the number
+            # already present. Only the exact accepted manifest is reusable.
+            docker buildx imagetools inspect --raw "$image:$NUMBERED_VERSION" > "$RUNNER_TEMP/numbered-manifest.json"
+            docker buildx imagetools inspect --raw "$candidate" > "$RUNNER_TEMP/candidate-manifest.json"
+            if ! cmp -s "$RUNNER_TEMP/numbered-manifest.json" "$RUNNER_TEMP/candidate-manifest.json"; then
+              echo "Release $NUMBERED_VERSION already exists with a different manifest; numbered releases are never overwritten." >&2
+              exit 1
+            fi
+            echo "Release $NUMBERED_VERSION already contains this accepted image; retaining it."
+          else
+            docker buildx imagetools create -t "$image:$NUMBERED_VERSION" "$candidate"
+          fi
+          # Workflows are serialized, and an old rerun must not move latest
+          # behind the currently accepted main image. A newer main commit
+          # receives latest only after its own build and acceptance complete.
+          if [[ "$main_head" == "$GITHUB_SHA" ]]; then
+            docker buildx imagetools create -t "$image:latest" "$candidate"
+          else
+            echo 'Main has advanced; preserving latest for the newer merged commit.'
+          fi
+          {
+            printf '## getBible API %s\n\n' "$NUMBERED_VERSION"
+            printf '| Artifact | Verified release identity |\n| --- | --- |\n'
+            printf '| Source commit | [%s](%s/%s/commit/%s) |\n' "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+            printf '| getbible-api_%s_all.deb | `sha256:%s` |\n' "$NUMBERED_VERSION" "$MANAGER_SHA256"
+            printf '| OCI image index | `%s` |\n' "$candidate"
+          } >> "$GITHUB_STEP_SUMMARY"

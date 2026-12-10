@@ -20,7 +20,7 @@ environment values are authoritative over saved endpoint overrides. Saved global
 values are defaults; endpoint-specific settings can override those defaults.
 
 Native installations use built-in defaults without an environment file. Persist
-changes through the menu or `sudo ./getbible.sh settings set KEY VALUE`;
+changes through the menu or `sudo getbible-api settings set KEY VALUE`;
 `settings environment` shows effective values and their sources. A variable
 passed to one native command affects that invocation; use saved settings for
 values that must survive reboot. Native defaults retain managed TLS and do not

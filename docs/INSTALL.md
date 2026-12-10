@@ -40,18 +40,22 @@ and non-Linux hosts are not supported runtime targets.
 
 ## Install with APT
 
-The `getbible-api` package supports Ubuntu 24.04 and 26.04 on amd64.
-If this host already subscribes to the signed GetBible feed for its Ubuntu
-suite, skip the feed setup below. On a new host, run this block with Bash.
-It checks the primary key fingerprint and scopes APT's trust to this feed.
+The [VDM `getbible-api` package](https://get.vastdevelopmentmethod.com/getBible/-/packages/debian/getbible-api/) supports Ubuntu 24.04 and 26.04 on amd64 and arm64.
+The manager ships as a single `Architecture: all` DEB. Version 3.6.0 is the
+first shared build and supports arm64. On a host already subscribed to the
+signed GetBible feed for its Ubuntu suite and architecture, continue with the
+installation step. An existing amd64 feed remains valid. On a new host, run
+the following block in Bash to check the primary key fingerprint and scope
+APT's trust to the feed.
 
 ```bash
 (
   set -eu
   . /etc/os-release
-  case "${ID}/${VERSION_CODENAME}/$(dpkg --print-architecture)" in
-    ubuntu/noble/amd64|ubuntu/resolute/amd64) ;;
-    *) echo 'Expected Ubuntu 24.04 or 26.04 on amd64.' >&2; exit 1 ;;
+  arch=$(dpkg --print-architecture)
+  case "${ID}/${VERSION_CODENAME}/$arch" in
+    ubuntu/noble/amd64|ubuntu/noble/arm64|ubuntu/resolute/amd64|ubuntu/resolute/arm64) ;;
+    *) echo 'Expected Ubuntu 24.04 or 26.04 on amd64 or arm64.' >&2; exit 1 ;;
   esac
   feed=https://get.vastdevelopmentmethod.com/api/packages/getBible/debian
   key=$(mktemp)
@@ -67,7 +71,7 @@ Types: deb
 URIs: $feed
 Suites: $VERSION_CODENAME
 Components: main
-Architectures: amd64
+Architectures: $arch all
 Signed-By: /etc/apt/keyrings/gitea-getbible.asc
 EOF
 )
@@ -84,8 +88,9 @@ sudo getbible-api list
 
 APT owns the manager in `/usr/lib/getbible-api`; its command is
 `/usr/bin/getbible-api`. Use `sudo getbible-api` to open the management menu.
-Commands shown below as `./getbible.sh` accept the same arguments through
-`getbible-api`. Existing settings, endpoint definitions and state live in
+Continue with [dependencies and first run](#2-dependencies-and-first-run). APT
+supplies the manager and its declared dependencies. Existing settings, endpoint
+definitions and state live in
 `/etc/getbible` and `/var/lib/getbible`. On an existing Git installation,
 use `sudo getbible-api list` to confirm the expected domains and
 `sudo getbible-api update --plan` to review changes before applying them.
@@ -96,8 +101,9 @@ the matching DEB through the signed feed and verify the release workflow:
 
 ```sh
 version=$(dpkg-query -W -f='${Version}' getbible-api)
+arch=$(dpkg-query -W -f='${Architecture}' getbible-api)
 apt-get download "getbible-api=$version"
-gh attestation verify "getbible-api_${version}_amd64.deb" --repo getbible/api \
+gh attestation verify "getbible-api_${version}_${arch}.deb" --repo getbible/api \
   --signer-workflow getbible/api/.github/workflows/docker.yml --source-ref refs/heads/main \
   --source-digest "$(cat /usr/lib/getbible-api/DEBIAN_REVISION)"
 ```
@@ -152,17 +158,22 @@ to hosted domains is the separate `update [DOMAIN]` action. See
 
 ## 2. Dependencies and first run
 
+Use the following commands on the native host. For a Git installation, run
+`sudo ./getbible.sh install-deps` from the manager checkout first, then use
+`sudo ./getbible.sh` in place of `sudo getbible-api` in the examples.
+
 ```sh
-sudo ./getbible.sh install-deps     # nginx, certbot (+ dns-cloudflare plugin), python3-venv, whiptail, rsync, git, acl, ...
-sudo ./getbible.sh doctor           # what the host looks like
-sudo ./getbible.sh runtime versions # reviewed CPython versions and builds
-sudo ./getbible.sh                  # the menu
+sudo getbible-api doctor
+sudo getbible-api runtime versions
+sudo getbible-api
 ```
 
 The first run creates `/etc/getbible` with the global configuration, the
 `getbible-readers` and `getbible-notify` groups, the log rotation timer and the
 helper programs under `/usr/local/lib/getbible`.
-`install-deps` enables and starts `certbot.timer` for automatic renewal checks.
+For locally managed TLS, check `systemctl status certbot.timer`. If the
+recommended Certbot packages were omitted, `sudo getbible-api install-deps`
+installs the deployment prerequisites and enables the renewal timer.
 
 Saved configuration, credentials and endpoint settings live in `/etc/getbible`,
 outside the manager checkout. Persistent management state, identities, dashboard
@@ -285,5 +296,5 @@ Let's Encrypt certificate is issued.
 | `/var/lib/getbible/sync/<user>/.ssh/` | separate deploy keys for each static endpoint and repository URL, plus the domain sync user's pinned repository host keys |
 | `/var/backups/getbible/` | backup sets taken before every configuration change |
 
-Every menu action has a command line equivalent (`./getbible.sh --help`), so
+Every menu action has a command line equivalent (`getbible-api --help`), so
 the same steps can be scripted or run from a timer.

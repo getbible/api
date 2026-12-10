@@ -8,8 +8,8 @@ deb=$(realpath "${1:?Pass the tested DEB}")
 version=$(<VERSION)
 [[ "$(dpkg-deb -f "$deb" Package)" == getbible-api ]]
 [[ "$(dpkg-deb -f "$deb" Version)" == "$version" ]]
-[[ "$(dpkg-deb -f "$deb" Architecture)" == amd64 ]]
-filename="getbible-api_${version}_amd64.deb"
+[[ "$(dpkg-deb -f "$deb" Architecture)" == all ]]
+filename="getbible-api_${version}_all.deb"
 [[ "${deb##*/}" == "$filename" ]]
 
 served="${RUNNER_TEMP:?}/$filename"
@@ -33,9 +33,9 @@ for suite in noble resolute; do
     esac
     cmp -- "$deb" "$served" || { echo "VDM serves different bytes for $url." >&2; exit 1; }
     digest=$(sha256sum "$served" | cut -d ' ' -f 1)
-    printf '%s amd64 · [%s](%s) · SHA-256 %s\n\n' \
+    printf '%s all · [%s](%s) · SHA-256 %s\n\n' \
         "$suite" "$filename" "$url" "$digest" >> "$GITHUB_STEP_SUMMARY"
 done
-printf 'path=%s\n' "$served" >> "$GITHUB_OUTPUT"
+printf 'path=%s\nsha256=%s\n' "$served" "$digest" >> "$GITHUB_OUTPUT"
 printf 'Release %s · commit %s · [workflow run](%s/%s/actions/runs/%s)\n' \
     "$version" "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"

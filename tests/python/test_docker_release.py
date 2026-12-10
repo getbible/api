@@ -10,6 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/docker.yml"
+CANDIDATE_DIGEST = "sha256:" + "c" * 64
 
 
 def workflow_script(name):
@@ -35,13 +36,17 @@ with open(os.environ['TEST_RELEASE_EVENTS'], 'a') as stream:
     stream.write(json.dumps([client, *args]) + '\\n')
 if client == 'docker':
     if args[:3] == ['buildx', 'imagetools', 'inspect']:
-        mode = 'CANDIDATE' if ':sha-' in args[-1] else 'EXISTING'
+        mode = 'CANDIDATE' if '@sha256:' in args[-1] else 'EXISTING'
         print(os.environ.get('TEST_RELEASE_' + mode, '{"schemaVersion":2,"manifests":[]}'))
         if os.environ.get('TEST_RELEASE_' + mode + '_ERROR'):
             print(os.environ['TEST_RELEASE_' + mode + '_ERROR'], file=sys.stderr)
             sys.exit(1)
     elif args[:3] != ['buildx', 'imagetools', 'create']:
         sys.exit(2)
+    elif '--metadata-file' in args:
+        path = Path(args[args.index('--metadata-file') + 1])
+        digest = os.environ.get('TEST_RELEASE_DIGEST', 'sha256:' + 'c' * 64)
+        path.write_text(json.dumps({'containerimage.descriptor': {'digest': digest}}))
     elif args[args.index('-t') + 1].endswith(':latest') and os.environ.get('TEST_RELEASE_LATEST_ERROR'):
         print(os.environ['TEST_RELEASE_LATEST_ERROR'], file=sys.stderr)
         sys.exit(1)
@@ -83,6 +88,10 @@ class DockerReleaseTest(unittest.TestCase):
             "GITHUB_REPOSITORY": "example/api",
             "GITHUB_REPOSITORY_OWNER": "example",
             "GITHUB_SHA": "a" * 40,
+            "CANDIDATE_DIGEST": CANDIDATE_DIGEST,
+            "MANAGER_SHA256": "d" * 64,
+            "GITHUB_STEP_SUMMARY": str(location / "summary"),
+            "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_EVENT_NAME": "push",
             "GITHUB_REF": "refs/heads/main",
             "RUNNER_TEMP": str(location),
@@ -145,11 +154,29 @@ class DockerReleaseTest(unittest.TestCase):
         triggers = workflow.split("on:\n", 1)[1].split("permissions:\n", 1)[0]
         self.assertEqual(triggers.strip(), "push:\n    branches: [main]")
         self.assertIn("group: docker-main\n  queue: max\n  cancel-in-progress: false", workflow)
-        for job in ("plan", "validate", "publish", "manifest"):
+        for job in ("plan", "manager-package", "validate", "publish", "candidate", "publish-deb", "manifest"):
             section = workflow.split(f"  {job}:\n", 1)[1].split("    runs-on:", 1)[0]
             self.assertIn("if: github.event_name == 'push' && github.ref == 'refs/heads/main'", section)
             if job != "plan":
                 self.assertIn("needs.plan.outputs.build == 'true'", section)
+
+    def test_images_and_signed_feed_share_one_manager_before_promotion(self):
+        workflow = WORKFLOW.read_text()
+        def job(name):
+            return workflow.split(f"\n  {name}:\n", 1)[1].split("\n\n  ", 1)[0]
+
+        validate = job("validate")
+        self.assertIn("needs: [plan, manager-package]", validate)
+        self.assertLess(validate.index("name: manager-debs"), validate.index("docker/build-push-action"))
+        self.assertIn("needs: [plan, publish]", job("candidate"))
+        self.assertIn("needs: [plan, candidate]", job("publish-deb"))
+        self.assertIn("name: manager-debs", job("publish-deb"))
+        verify = job("verify-deb")
+        self.assertIn("needs: [plan, publish-deb]", verify)
+        for runner in ("ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-26.04", "ubuntu-26.04-arm"):
+            self.assertIn(runner, verify)
+        self.assertIn("needs: [plan, candidate, publish-deb, verify-deb]", job("manifest"))
+        self.assertIn("CANDIDATE_DIGEST: ${{ needs.candidate.outputs.digest }}", job("manifest"))
 
     def test_first_version_is_numbered_without_a_git_tag(self):
         result, _, output = self.run_plan(previous=None)
@@ -208,14 +235,31 @@ class DockerReleaseTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(output, {"build": "false"})
 
+    def test_candidate_records_digest_from_the_two_accepted_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, events, output = self.execute("Assemble the commit manifest from the accepted images",
+                                                  Path(directory))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        candidate = f"ghcr.io/example/api:sha-{'a' * 40}"
+        self.assertEqual(events[0][-3:], [candidate, candidate + "-amd64", candidate + "-arm64"])
+        self.assertEqual(output, {"digest": CANDIDATE_DIGEST})
+
+    def test_invalid_digest_stops_candidate_and_promotion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, _, output = self.execute("Assemble the commit manifest from the accepted images",
+                                             Path(directory), TEST_RELEASE_DIGEST="invalid")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(output, {})
+        result, events, _ = self.run_publication(CANDIDATE_DIGEST="invalid")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(events, [])
+
     def test_release_publishes_number_and_latest_from_the_accepted_manifest(self):
         result, events, published = self.run_publication()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(published[-2:], ["ghcr.io/example/api:2.0.0", "ghcr.io/example/api:latest"])
+        self.assertEqual(published, ["ghcr.io/example/api:2.0.0", "ghcr.io/example/api:latest"])
         creates = [event for event in events if event[:4] == ["docker", "buildx", "imagetools", "create"]]
-        candidate = f"ghcr.io/example/api:sha-{'a' * 40}"
-        self.assertEqual(creates[0][-2:], [candidate + "-amd64", candidate + "-arm64"])
-        self.assertTrue(all(event[-1] == candidate for event in creates[1:]))
+        self.assertTrue(all(event[-1] == f"ghcr.io/example/api@{CANDIDATE_DIGEST}" for event in creates))
 
     def test_missing_or_malformed_number_never_publishes_latest_alone(self):
         for version in ("", "2.0.0-dev", "02.0.0", "2.0"):
@@ -230,12 +274,12 @@ class DockerReleaseTest(unittest.TestCase):
                                                    TEST_RELEASE_EXISTING='{"schemaVersion":2,"manifests":["different"]}')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("already exists", result.stderr)
-        self.assertEqual(len(published), 1)
+        self.assertEqual(published, [])
 
     def test_matching_numbered_release_is_retained_and_latest_completes(self):
         result, _, published = self.run_publication(TEST_RELEASE_TAGS="2.0.0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(published, [f"ghcr.io/example/api:sha-{'a' * 40}", "ghcr.io/example/api:latest"])
+        self.assertEqual(published, ["ghcr.io/example/api:latest"])
         self.assertIn("retaining it", result.stdout)
 
     def test_failed_latest_push_can_retry_the_same_numbered_image(self):
@@ -253,7 +297,7 @@ class DockerReleaseTest(unittest.TestCase):
                 result, _, published = self.run_publication(TEST_RELEASE_TAGS="2.0.0",
                                                             **{f"TEST_RELEASE_{mode}_ERROR": "unauthorized"})
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(len(published), 1)
+                self.assertEqual(published, [])
 
     def test_tag_api_failures_are_not_evidence_of_a_missing_release(self):
         for failure in ("HTTP 401 Unauthorized", "HTTP 403 Forbidden", "HTTP 404 Not Found",
@@ -262,19 +306,19 @@ class DockerReleaseTest(unittest.TestCase):
                 result, _, published = self.run_publication(TEST_RELEASE_TAGS="partial-page-tag",
                                                             TEST_RELEASE_TAGS_ERROR=failure)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(len(published), 1)
+                self.assertEqual(published, [])
 
     def test_stale_rerun_does_not_move_latest(self):
         result, _, published = self.run_publication(TEST_RELEASE_MAIN="b" * 40)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(published, [f"ghcr.io/example/api:sha-{'a' * 40}", "ghcr.io/example/api:2.0.0"])
+        self.assertEqual(published, ["ghcr.io/example/api:2.0.0"])
 
     def test_main_lookup_error_or_invalid_revision_never_moves_latest(self):
         for settings in ({"TEST_RELEASE_MAIN_ERROR": "HTTP 403 Forbidden"}, {"TEST_RELEASE_MAIN": "unknown"}):
             with self.subTest(settings=settings):
                 result, _, published = self.run_publication(**settings)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(published, [f"ghcr.io/example/api:sha-{'a' * 40}"])
+                self.assertEqual(published, [])
 
 
 if __name__ == "__main__":

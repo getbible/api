@@ -12,7 +12,7 @@ For Docker, launch the menu from the host with
 `docker exec -it --user root <container-name> getbible`. To enter commands, use
 `docker exec -it --user root <container-name> /bin/bash` and run the `getbible`
 commands below directly, without `sudo`. The container name is shown by
-`docker ps`.
+`docker ps`. On an APT host, run the same commands with `sudo getbible-api`.
 
 Configure Telegram through **Settings > Telegram** or the deployment environment.
 Then use **Management dashboard** in the main menu, or:
@@ -57,10 +57,11 @@ considering the update complete. Unchanged code is not restarted; compatible
 prior code and service definitions are retained for failure recovery. Saved authentication sessions are preserved.
 
 Native installations use the same built-in settings without requiring Compose
-or an environment file. Run these commands as root through `./getbible.sh` from
-the manager checkout. Saved settings live under `/etc/getbible`; boot preparation
-regenerates temporary service settings before the collector and dashboard start.
-`self-update` fetches manager source, and a subsequent `update` applies it to the
+or an environment file. On an APT installation run `sudo getbible-api`; on a
+source installation run `sudo ./getbible.sh` from the checkout. Saved settings
+live under `/etc/getbible`. Boot preparation regenerates temporary service
+settings before the collector and dashboard start. Native `self-update` upgrades
+the APT package or fast-forwards the checkout. A subsequent `update` applies it to the
 installed management services and API domains. Docker receives manager updates
 from a replacement image, which automatically refreshes the dashboard, telemetry
 and enabled endpoints after restoring the saved services. Restarting an already
@@ -69,11 +70,11 @@ applied image skips the refresh. `getbible status` shows image application state
 
 To update only the dashboard and its reporting services, run
 `getbible dashboard update`, then `getbible dashboard status` from the root shell
-(use `./getbible.sh` in the native manager checkout).
+(use `sudo getbible-api dashboard update` and `sudo getbible-api dashboard status` on an APT host).
 The status includes `manager_release`, `installed_release`, `serving_release`
 and `running_latest`. The last value compares the three implementation
 fingerprints; an unchanged release may retain an older version/revision label. It
-compares against the local manager, so fetch native source with `self-update`
+compares against the local manager, so update the native manager with `self-update`
 or replace the Docker image first. The dashboard-only update command does not
 redeploy public runtimes.
 

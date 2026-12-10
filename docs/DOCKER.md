@@ -1,7 +1,9 @@
 # Docker deployment
 
-The production deployment pulls a prepared image. The Docker host
-does not clone the manager repository or build a Dockerfile. A single
+The production deployment pulls a GHCR image with the same architecture-independent
+`getbible-api` Debian package that VDM distributes for native hosts.
+The image adds its boot environment, OS dependencies and offline runtime
+bundle. The Docker host only needs the image and deployment files. A single
 container runs systemd, nginx, the existing menu, static synchronization,
 query/search runtimes and their maintenance services. OPNsense HAProxy remains
 external and terminates HTTPS. See [deployment decisions](DEPLOYMENT_DECISIONS.md)
@@ -406,7 +408,10 @@ sync timers retain their existing schedules.
 
 ## 7. Updates, backup and recovery
 
-Select a numbered image release in `.env`, or deliberately use `latest`, then:
+Keep the numbered `GETBIBLE_IMAGE_TAG` from the release template until you
+choose an upgrade. Back up the deployment as described below. Select the new
+numbered tag in `.env` during a maintenance window, or deliberately select
+`latest` to use the current accepted release on each pull.
 
 Run these commands on the Docker host. If you are in the container's shell,
 run `exit` first:
@@ -428,7 +433,9 @@ successful image refresh.
 
 `getbible status` shows the image release, last applied release and update state.
 The durable record is `/var/lib/getbible/state/image-update.conf`; `APPLIED_VERSION`
-advances only after successful application. A failed update preserves serving
+advances only after successful application. Container health can become ready before the image-update service finishes.
+Confirm the applied version matches the selected image and the state is `current`.
+A failed update preserves serving
 runtime generations and reports the cause. Resolve it and run `getbible update`
 inside the root container shell to retry. `getbible doctor` is diagnostic.
 See [UPDATING.md](UPDATING.md).
@@ -468,24 +475,28 @@ backup if newer persisted settings are incompatible.
 
 ## 8. Build and acceptance for maintainers
 
-The production Compose file contains `image:` and no `build:`. The repository
-Dockerfile installs OS packages and builds the reviewed runtime bundle. The
-[image workflow](../.github/workflows/docker.yml) starts only for a push to
-`main`, then verifies that a pull request was actually merged at that commit.
-Pull-request commits, feature branches, direct unmerged pushes, Git tags and
-manual dispatches do not build or publish images. Source, native deployment
-and dashboard checks still run on pull requests before merge.
+The production Compose file pulls an image. The release pipeline builds one
+`Architecture: all` manager DEB from the selected Git revision. Both platform
+images install that exact local DEB during assembly, then prepare their systemd
+environment and architecture-specific offline runtime bundles. Container startup
+and replacement need no connection to the VDM package service. The
+[release workflow](../.github/workflows/docker.yml) starts on a push to `main`
+and verifies that a pull request was merged at that commit. Pull requests run
+source, native package, dashboard and disposable image checks before merge.
+Only the accepted release pipeline publishes to VDM and GHCR.
 
-Each accepted main merge builds once per architecture. Both AMD64 and ARM64
-must pass the complete image, offline runtime, service, proxy and persistence
-acceptance tests. Publication loads those exact tested images and publishes
-their commit-SHA tags and multi-architecture manifest. It does not
-rebuild them in the publication jobs.
+Native package acceptance exercises installation and upgrade. Image acceptance
+on AMD64 and ARM64 boots the assembled image and exercises offline runtimes,
+services, proxying and persistence. Publication reuses the accepted artifacts.
+The release workflow attests the package and verifies its bytes through
+the signed VDM APT feed for each supported suite and architecture before
+promoting the multi-architecture image. The Git revision, package version
+and image version identify the same manager release.
 
 The tracked [VERSION](../VERSION) file controls the release number. Every
 accepted main merge publishes that immutable number and `latest` from the same
 tested images. Operators can pin a numbered tag indefinitely or follow `latest`.
-The first release using this workflow is `2.0.0`. Each subsequent main merge
+Numbered images began with `2.0.0`. Each subsequent main merge
 requires a greater version; unchanged or lower versions stop before the image
 build. No Git tag or version in a commit message is needed.
 
@@ -564,16 +575,39 @@ and choose a higher number before merging.
 See [GitHub's PR template documentation](https://docs.github.com/en/communities/using-templates-to-encourage-useful-issues-and-pull-requests/creating-a-pull-request-template-for-your-repository)
 and [semantic versioning](https://semver.org/) for the underlying conventions.
 
-On a disposable compatible Docker host, maintainers can run the same image
-acceptance locally after installing HAProxy and the test tools:
+### Build the manager package and Docker image locally
+
+From the repository root on an amd64 or arm64 Ubuntu
+build host with Git, Bash, GNU tar, dpkg and Docker installed, select the
+release revision and build the shared package and a host-native image:
 
 ```sh
-docker build -t getbible-api-test:ci .
+scripts/build-deb.sh dist
+docker build \
+  --build-arg GETBIBLE_VERSION="$(cat VERSION)" \
+  --build-arg GETBIBLE_REVISION="$(git rev-parse HEAD)" \
+  -t getbible-api-test:ci .
+```
+
+For a native test installation, the first command alone is sufficient. Install
+the result on a supported Ubuntu host with
+`sudo apt install "./dist/getbible-api_$(cat VERSION)_all.deb"`.
+APT resolves its system dependencies. For a container test, use a disposable
+compatible Docker host with HAProxy and run:
+
+```sh
 tests/integration/docker.sh
 ```
 
-This is a maintainer test command, not part of production installation. The
-test uses its own fixture data and Compose project, boots systemd, exercises
+To include the production migration from the last source-based image, first
+[authenticate to GHCR](REGISTRY_ACCESS.md) if required, then run:
+
+```sh
+docker pull ghcr.io/getbible/api:3.5.1
+GETBIBLE_TEST_PREVIOUS_IMAGE=ghcr.io/getbible/api:3.5.1 tests/integration/docker.sh
+```
+
+The test uses its own fixture data and Compose project, boots systemd, exercises
 offline query/search deployment and HAProxy, then recreates the container and
 checks persistent identities, keys and behavior. It makes no Cloudflare or
 certificate requests.

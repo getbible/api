@@ -13,7 +13,8 @@ fetches the tracked upstream into the manager's source checkout only;
 the next invocation loads the new code. On APT installations, `getbible-api
 self-update` upgrades the package through APT. Separately, `getbible.sh update`
 applies the current checkout to hosted domains without fetching.
-Docker installations load the manager from the image. A new or previously
+Docker images install the same architecture-independent manager DEB that VDM
+distributes. The host owns image replacement. A new or previously
 unapplied image automatically refreshes management services and enabled endpoints
 after restoring saved services; an already applied image skips this refresh on
 restart. `getbible update` reapplies/retries it; `getbible` links to this entry point.

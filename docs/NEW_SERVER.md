@@ -18,15 +18,18 @@ available after launch.
 
 ## 1. Prepare the host
 
-Set up root's deploy key for the manager repository and its SSH configuration
-as in [INSTALL.md](INSTALL.md#1-clone), then:
+On a supported Ubuntu host, [register the signed APT feed](INSTALL.md#install-with-apt).
+Install the manager, inspect the host and open the configuration menu:
 
 ```sh
-sudo git clone git@github.com:getbible/api.git /opt/getbible/api
-cd /opt/getbible/api
-sudo ./getbible.sh install-deps
-sudo ./getbible.sh
+sudo apt update
+sudo apt install getbible-api
+sudo getbible-api doctor
+sudo getbible-api
 ```
+
+The remaining examples use the APT command. For a [source checkout](INSTALL.md#1-clone),
+use `sudo ./getbible.sh` from its directory with the same arguments.
 
 The menu's System > Check this host reports installed dependencies. Configure
 these Settings before deploying:
@@ -58,20 +61,20 @@ that endpoint's repository as a read-only deploy key. Adding another endpoint
 shows another key for its repository. Use the domain's deploy-key menu to
 select an endpoint, show its key, test access and sync. Repository URLs keep
 their normal hostnames, such as `git@github.com:owner/repo.git`; no host aliases
-are needed. Root's manager key is separate from every endpoint key.
+are needed. Only the Git installation uses a separate key for the manager itself.
 
 ```sh
-sudo ./getbible.sh deploy static --domain api.getbible.net --version v1 --repo git@github.com:org/bible-v1.git --ref main --staged --yes
-sudo ./getbible.sh deploy-key api.getbible.net v1
+sudo getbible-api deploy static --domain api.getbible.net --version v1 --repo git@github.com:org/bible-v1.git --ref main --staged --yes
+sudo getbible-api deploy-key api.getbible.net v1
 # Register this key on org/bible-v1 as read-only.
-sudo ./getbible.sh repo-access api.getbible.net v1
-sudo ./getbible.sh sync api.getbible.net v1
+sudo getbible-api repo-access api.getbible.net v1
+sudo getbible-api sync api.getbible.net v1
 
-sudo ./getbible.sh version add api.getbible.net v2 --repo git@github.com:org/bible-v2.git --ref main --yes
-sudo ./getbible.sh deploy-key api.getbible.net v2
+sudo getbible-api version add api.getbible.net v2 --repo git@github.com:org/bible-v2.git --ref main --yes
+sudo getbible-api deploy-key api.getbible.net v2
 # Register this different key on org/bible-v2 as read-only.
-sudo ./getbible.sh repo-access api.getbible.net v2
-sudo ./getbible.sh sync api.getbible.net v2
+sudo getbible-api repo-access api.getbible.net v2
+sudo getbible-api sync api.getbible.net v2
 ```
 
 Use `root` as the label when the domain serves a single endpoint without
@@ -89,7 +92,7 @@ Each runtime endpoint gets its own service, release generations,
 socket and cache; it must pass readiness before nginx routes requests to it.
 
 ```sh
-sudo ./getbible.sh deploy runtime --domain query.getbible.net --kind query --version v2 --repository /srv/getbible/api.getbible.net --staged --yes
+sudo getbible-api deploy runtime --domain query.getbible.net --kind query --version v2 --repository /srv/getbible/api.getbible.net --staged --yes
 ```
 
 Set the domain's access mode, limits and optional Cloudflare settings. Issue
@@ -130,7 +133,7 @@ certificate now** can obtain the certificate while the domain remains staged
 and before DNS points here. Request it explicitly with:
 
 ```sh
-sudo ./getbible.sh cert query.getbible.net issue --method dns-cloudflare
+sudo getbible-api cert query.getbible.net issue --method dns-cloudflare
 ```
 
 ## 5. Go live
@@ -150,15 +153,15 @@ method and the addresses in the plan. The operation proceeds in this order:
    `verify DOMAIN`; for a Cloudflare error, apply its settings before verifying.
 
 ```sh
-sudo ./getbible.sh go-live query.getbible.net --yes
-sudo ./getbible.sh verify query.getbible.net
-sudo ./getbible.sh status query.getbible.net
+sudo getbible-api go-live query.getbible.net --yes
+sudo getbible-api verify query.getbible.net
+sudo getbible-api status query.getbible.net
 ```
 
 The verification wait can be adjusted for deployment checks:
 
 ```sh
-sudo env GOLIVE_VERIFY_TIMEOUT=300 GOLIVE_VERIFY_INTERVAL=5 ./getbible.sh go-live query.getbible.net --yes
+sudo env GOLIVE_VERIFY_TIMEOUT=300 GOLIVE_VERIFY_INTERVAL=5 getbible-api go-live query.getbible.net --yes
 ```
 
 Verification observes this server's resolver and public route. If the host
@@ -167,8 +170,10 @@ Publish and verify each domain in turn.
 
 ## Maintain the installed domains
 
-Use `self-update` to fetch the manager checkout, then `update DOMAIN` to apply
-its code and configuration to a domain. Runtime redeployment, dependency
+Run `sudo getbible-api self-update` to upgrade the installed package through APT.
+Review `sudo getbible-api update --plan` and use `sudo getbible-api update DOMAIN`
+when ready to apply changes to a domain. On source installations `self-update`
+fetches the manager checkout. Runtime redeployment, dependency
 updates and rollback use retained deployment generations and readiness checks.
 Static timers keep publishing repository changes with each endpoint's own key.
 `install-deps` enables `certbot.timer`; Certbot renews each domain certificate

@@ -118,17 +118,17 @@ their own repository URLs. Register each endpoint's public key on its
 corresponding repository as read-only before testing access and syncing:
 
 ```sh
-sudo ./getbible.sh deploy static --domain api.getbible.net --version v1 --repo git@github.com:org/bible-v1.git --ref main --staged
-sudo ./getbible.sh deploy-key api.getbible.net v1
+sudo getbible-api deploy static --domain api.getbible.net --version v1 --repo git@github.com:org/bible-v1.git --ref main --staged
+sudo getbible-api deploy-key api.getbible.net v1
 # Add the displayed public key to org/bible-v1 as a read-only deploy key.
-sudo ./getbible.sh repo-access api.getbible.net v1
-sudo ./getbible.sh sync api.getbible.net v1
+sudo getbible-api repo-access api.getbible.net v1
+sudo getbible-api sync api.getbible.net v1
 
-sudo ./getbible.sh version add api.getbible.net v2 --repo git@github.com:org/bible-v2.git --ref main
-sudo ./getbible.sh deploy-key api.getbible.net v2
+sudo getbible-api version add api.getbible.net v2 --repo git@github.com:org/bible-v2.git --ref main
+sudo getbible-api deploy-key api.getbible.net v2
 # Add this different public key to org/bible-v2 as a read-only deploy key.
-sudo ./getbible.sh repo-access api.getbible.net v2
-sudo ./getbible.sh sync api.getbible.net v2
+sudo getbible-api repo-access api.getbible.net v2
+sudo getbible-api sync api.getbible.net v2
 ```
 
 The domain's deploy-key menu offers the same show-key, test-access and sync

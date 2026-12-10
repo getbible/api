@@ -97,8 +97,9 @@ belong in [CLOUDFLARE.md](CLOUDFLARE.md).
 
 GitHub Actions builds the image and publishes it to GitHub Container
 Registry. The server Compose file pulls it and does not build it. The image
-contains OS dependencies, management code, reviewed Python distributions and
-the pinned runtime dependency artifacts needed to deploy the offered runtime
+contains the same architecture-independent manager DEB published to the signed
+VDM APT feed, installed at build time. Docker adds OS dependencies, reviewed
+Python distributions and the pinned runtime dependency artifacts needed to deploy the offered runtime
 implementations without runtime Internet package installation or compilation.
 The operator still selects domains, endpoints, data repositories, access modes
 and credentials; Bible data is obtained through the existing synchronization
@@ -114,7 +115,7 @@ main updates. Patch, minor and major numbers describe fixes, compatible features
 and breaking changes. These deployment-software versions are independent of
 Bible API endpoint versions. A numbered tag must not be overwritten.
 
-Docker manager and OS-package updates arrive in a new image. After restoring
+Docker manager and OS-package updates arrive in a new image chosen and pulled on the host. After restoring
 saved services, `getbible-image-update.service` automatically applies a new or
 previously unapplied release to management services and enabled endpoints.
 Runtime updates use bundled dependencies, overlapping candidates, readiness,

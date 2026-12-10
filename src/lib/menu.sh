@@ -36,7 +36,7 @@ menu_main() {
             golive) golive_menu ;;
             self-update)
                 if gb_is_docker; then
-                    ui_msg 'Update container image' 'From the Docker host, in the directory containing compose.yaml:\n\ndocker compose pull\ndocker compose up -d\n\nSelect the image tag in .env first. Image replacement restarts the container and preserves mounted data. Apply the new image to domains explicitly afterwards.'
+                    ui_msg 'Update container image' 'From the Docker host, in the directory containing compose.yaml:\n\ndocker compose pull\ndocker compose up -d\n\nSelect the image tag in .env first. The replacement container restores mounted data and automatically applies the new release. Check getbible status for completion.'
                     continue
                 fi
                 if ui_run "Update manager script" update_manager; then

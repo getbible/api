@@ -2,7 +2,7 @@
 FROM ubuntu:24.04
 
 ARG GETBIBLE_VERSION=3.6.0
-ARG GETBIBLE_REVISION=unknown
+ARG GETBIBLE_REVISION
 ARG GETBIBLE_IMAGE_PYTHONS=
 LABEL org.opencontainers.image.title="getBible API" \
       org.opencontainers.image.source="https://github.com/getbible/api" \
@@ -15,23 +15,31 @@ ENV container=docker \
     LANG=C.UTF-8 \
     TZ=UTC
 
-# Dependencies are installed when the image is built, never on first boot.
-RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
+# Install the same manager artifact that goes to VDM. Its Depends field owns
+# the shared dependencies. The additional packages provide container init,
+# time zones and the optional certificate profile supported by this image.
+RUN --mount=type=bind,source=dist,target=/mnt/packages \
+    : "${GETBIBLE_REVISION:?Pass the source revision of the manager package}" \
+    && printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
     && chmod 0755 /usr/sbin/policy-rc.d \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-       systemd systemd-sysv dbus nginx certbot python3-certbot-dns-cloudflare \
-       python3 python3-venv python3-pip whiptail rsync git openssh-client curl \
-       logrotate acl ca-certificates openssl xz-utils tar util-linux procps \
-       passwd tzdata iproute2 \
+       "/mnt/packages/getbible-api_${GETBIBLE_VERSION}_all.deb" \
+       systemd-sysv dbus tzdata certbot python3-certbot-dns-cloudflare \
+    && test "$(dpkg-query -W -f='${Version} ${Architecture}' getbible-api)" = "$GETBIBLE_VERSION all" \
+    && test "$(cat /usr/lib/getbible-api/DEBIAN_REVISION)" = "$GETBIBLE_REVISION" \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /usr/share/getbible/api
-COPY . /usr/share/getbible/api
-RUN chmod 0755 getbible.sh src/bin/* docker/*.sh \
-    && ln -s /usr/share/getbible/api/getbible.sh /usr/local/bin/getbible \
-    && ln -s /usr/share/getbible/api/getbible.sh /usr/local/bin/getbible.sh \
-    && GB_EXECUTION_MODE=native GETBIBLE_IMAGE_PYTHONS="$GETBIBLE_IMAGE_PYTHONS" \
+WORKDIR /usr/lib/getbible-api
+COPY docker/ docker/
+COPY compose.yaml .env.example ./
+# Persisted services and deployment-file extraction use the previous image path.
+RUN mkdir -p /usr/share/getbible \
+    && ln -s /usr/lib/getbible-api /usr/share/getbible/api \
+    && ln -s /usr/bin/getbible-api /usr/local/bin/getbible \
+    && ln -s /usr/bin/getbible-api /usr/local/bin/getbible.sh \
+    && chmod 0755 docker/*.sh \
+    && GETBIBLE_IMAGE_PYTHONS="$GETBIBLE_IMAGE_PYTHONS" \
        bash docker/build-runtimes.sh /usr/share/getbible/runtime \
     && bash docker/prepare-image.sh
 
