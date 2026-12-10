@@ -24,6 +24,8 @@ upgrade_released_image() {
     local prior=$1 candidate_repo=$GETBIBLE_IMAGE_REPOSITORY candidate_tag=$GETBIBLE_IMAGE_TAG
     local prior_version candidate_version old_manager command diagnostic
     local -x GETBIBLE_DATA_ROOT="$TEST_ROOT/upgrade-data" GETBIBLE_IMAGE_REPOSITORY GETBIBLE_IMAGE_TAG
+    # The extracted production .env warms KJV. This deployment serves the test corpus.
+    local -x GETBIBLE_QUERY_WARM_TRANSLATIONS=test
     local DEPLOYMENT_COMPOSE DEPLOYMENT_ENV CONTAINER
     extract_deployment_files "$prior" "$TEST_ROOT/released"
     DEPLOYMENT_COMPOSE="$TEST_ROOT/released/compose.yaml"
