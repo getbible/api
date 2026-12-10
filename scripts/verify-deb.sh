@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# Run on a clean hosted Ubuntu VM after both APT pool files are available.
+# Before publication, exercise the candidate against the previous signed release.
+# After publication, install the exact accepted package through the signed feed.
 set -euo pipefail
-deb=$(realpath "${1:?Pass the tested DEB}")
+candidate=false
+if [[ ${1:-} == --candidate ]]; then candidate=true; shift; fi
+[[ $# == 1 ]] || { echo 'Usage: verify-deb.sh [--candidate] TESTED_DEB' >&2; exit 2; }
+deb=$(realpath "$1")
 name=getbible-api
 version=$(dpkg-deb -f "$deb" Version)
 . /etc/os-release
-[[ "$ID" == ubuntu && "$(dpkg --print-architecture)" == amd64 ]]
+arch=$(dpkg --print-architecture)
+[[ "$ID" == ubuntu && "$(dpkg-deb -f "$deb" Package)" == "$name" && "$(dpkg-deb -f "$deb" Architecture)" == all ]]
+case "$arch" in amd64|arm64) ;; *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; esac
 case "$VERSION_CODENAME" in noble|resolute) ;; *) exit 1 ;; esac
+: "${VDM_PACKAGES_URL:?Configure the public VDM package registry origin.}"
 feed="${VDM_PACKAGES_URL%/}/api/packages/getBible/debian"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -27,7 +34,7 @@ Types: deb
 URIs: $feed
 Suites: $VERSION_CODENAME
 Components: main
-Architectures: amd64
+Architectures: $arch all
 Signed-By: $key
 SOURCE
 
@@ -38,6 +45,34 @@ sudo apt-get "${apt_options[@]}" -o Dir::Etc::sourcelist=/etc/apt/sources.list.d
 source_options=("${apt_options[@]}" -o "Dir::Etc::sourcelist=$source_file")
 sudo apt-get "${source_options[@]}" update
 apt-cache "${source_options[@]}" policy "$name"
+previous=''
+versions=$(apt-cache "${source_options[@]}" madison "$name" | awk '{print $3}')
+while read -r listed_version; do
+    [[ -n "$listed_version" ]] || continue
+    if dpkg --compare-versions "$listed_version" lt "$version" &&
+        { [[ -z "$previous" ]] || dpkg --compare-versions "$listed_version" gt "$previous"; }; then
+        previous=$listed_version
+    fi
+done <<< "$versions"
+# amd64 hosts have existing releases. The first arm64 deployment has no
+# compatible predecessor until the first Architecture: all version is served.
+if [[ -z "$previous" && "$arch" == amd64 ]]; then
+    echo "The signed $VERSION_CODENAME feed has no previous amd64-compatible release to upgrade." >&2
+    exit 1
+fi
+
+if "$candidate"; then
+    prior=-
+    if [[ -n "$previous" ]]; then
+        (cd "$work" && apt-get "${source_options[@]}" download "$name=$previous")
+        prior_files=("$work"/"${name}_${previous}_"*.deb)
+        [[ ${#prior_files[@]} == 1 && -f "${prior_files[0]}" ]]
+        prior=${prior_files[0]}
+    fi
+    sudo env GB_CI_DISPOSABLE_HOST=1 tests/packaging/deb.sh "$prior" "$deb"
+    exit 0
+fi
+
 (cd "$work" && apt-get "${source_options[@]}" download "$name=$version")
 download="$work/${deb##*/}"
 cmp -- "$deb" "$download"
@@ -45,15 +80,6 @@ gh attestation verify "$download" --repo "$GITHUB_REPOSITORY" \
     --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/docker.yml" \
     --source-ref refs/heads/main --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
 
-previous=''
-versions=$(apt-cache "${source_options[@]}" madison "$name" | awk '{print $3}')
-while read -r candidate; do
-    [[ -n "$candidate" ]] || continue
-    if dpkg --compare-versions "$candidate" lt "$version" &&
-        { [[ -z "$previous" ]] || dpkg --compare-versions "$candidate" gt "$previous"; }; then
-        previous=$candidate
-    fi
-done <<< "$versions"
 if [[ -n "$previous" ]]; then
     sudo apt-get install -y "$name=$previous"
     [[ "$(dpkg-query -W -f='${Version}' "$name")" == "$previous" ]]
@@ -64,5 +90,7 @@ else
     printf 'First signed APT install of %s %s.\n' "$name" "$version" >> "$GITHUB_STEP_SUMMARY"
 fi
 [[ "$(dpkg-query -W -f='${Status} ${Version}' "$name")" == "install ok installed $version" ]]
+[[ "$(dpkg-query -W -f='${Architecture}' "$name")" == all ]]
 [[ "$(/usr/bin/getbible-api --version)" == "$version" ]]
+[[ "$(< /usr/lib/getbible-api/DEBIAN_REVISION)" == "$GITHUB_SHA" ]]
 sudo /usr/bin/getbible-api list

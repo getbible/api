@@ -1,14 +1,15 @@
-.git
-.venv*
-**/__pycache__
-**/node_modules
-**/*.pyc
-**/*.egg-info
-**/build
-.env
-.env.*
+# Only image assembly inputs belong in the build context. The release package
+# supplies the application code, and local configuration stays on the host.
+**
+!docker/
+docker/**
+!docker/build-runtimes.sh
+!docker/entrypoint.sh
+!docker/healthcheck.sh
+!docker/prepare-image.sh
+!docker/nginx-default.conf
+!compose.yaml
 !.env.example
-*.log
-*.tar
-*.tar.gz
-getbible-data
+!dist/
+dist/**
+!dist/getbible-api_*_all.deb

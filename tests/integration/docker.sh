@@ -23,7 +23,7 @@ CONTAINER=""
 MCP_DOMAIN=mcp.example.test
 MCP_ROOT=/opt/getbible/mcp/mcp_example_test
 UPGRADE_IMAGES=()
-compose() { docker compose --env-file /dev/null -p "$PROJECT" -f "$ROOT/compose.yaml" "$@"; }
+compose() { docker compose --env-file "${DEPLOYMENT_ENV:-/dev/null}" -p "$PROJECT" -f "${DEPLOYMENT_COMPOSE:-$ROOT/compose.yaml}" "$@"; }
 container() { compose exec -T --user root getbible "$@"; }
 manager() { container env GB_UI=none GB_YES=true GB_VERIFY_PUBLIC=false getbible "$@" --yes; }
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
@@ -142,11 +142,55 @@ else:
 PY
 }
 
+prepare_fixture_repository() {
+    docker cp "$ROOT/tests/python/fixtures/repository" "$CONTAINER:/srv/getbible/ci-fixture"
+    container bash -Eeuo pipefail -c 'chown -R root:root /srv/getbible/ci-fixture
+    chmod -R a+rX /srv/getbible/ci-fixture
+    cp -a /srv/getbible/ci-fixture/v2 /srv/getbible/ci-fixture/v3
+    git -C /srv/getbible/ci-fixture init --initial-branch=master
+    git -C /srv/getbible/ci-fixture add .
+    git -C /srv/getbible/ci-fixture -c user.name=Fixture -c user.email=fixture@example.test commit -m Fixture
+    git clone --bare /srv/getbible/ci-fixture /srv/getbible/ci-origin.git
+    chmod -R a+rX /srv/getbible/ci-origin.git' >/dev/null
+}
+
+deploy_fixture_static_domain() {
+    manager deploy static --domain static.example.test --version v2 \
+        --repo file:///srv/getbible/ci-origin.git --path v2 --access open --staged
+    # This local bare fixture is read by the sync account. Match ownership rather
+    # than disabling Git's ownership checks; production repositories use SSH.
+    # shellcheck disable=SC2016
+    container bash -Eeuo pipefail -c 'sync_user=$(sed -n "s/^SYNC_USER=//p" /etc/getbible/endpoints/static.example.test/endpoint.conf)
+    chown -R "$sync_user" /srv/getbible/ci-origin.git'
+    manager sync static.example.test v2 --force
+}
+
+# Extract the files using the same stopped-container bootstrap as a Docker
+# operator who has registry read access and no checkout on the deployment host.
+extract_deployment_files() (
+    set -e
+    local image=$1 directory=$2 template
+    mkdir -p "$directory"
+    template="$(docker create "$image")"
+    trap 'docker rm "$template" >/dev/null' EXIT
+    docker cp "$template:/usr/share/getbible/api/compose.yaml" "$directory/compose.yaml"
+    docker cp "$template:/usr/share/getbible/api/.env.example" "$directory/.env"
+)
+
+BASE_IMAGE="$GETBIBLE_IMAGE_REPOSITORY:$GETBIBLE_IMAGE_TAG"
+extract_deployment_files "$BASE_IMAGE" "$TEST_ROOT/candidate"
+cmp "$ROOT/compose.yaml" "$TEST_ROOT/candidate/compose.yaml"
+cmp "$ROOT/.env.example" "$TEST_ROOT/candidate/.env"
+if [[ -n "${GETBIBLE_TEST_PREVIOUS_IMAGE:-}" ]]; then
+    # shellcheck source=tests/integration/upgrade-released-image.sh
+    source "$ROOT/tests/integration/upgrade-released-image.sh"
+    upgrade_released_image "$GETBIBLE_TEST_PREVIOUS_IMAGE"
+fi
+
 compose config --quiet
 compose up -d --wait --wait-timeout 240
 CONTAINER="$(compose ps -q getbible)"
 BASE_VERSION="$(container cat /usr/share/getbible/api/VERSION)"
-BASE_IMAGE="$GETBIBLE_IMAGE_REPOSITORY:$GETBIBLE_IMAGE_TAG"
 wait_image_update "$BASE_VERSION"
 [[ "$(docker inspect -f '{{.HostConfig.Privileged}}' "$CONTAINER")" == false ]]
 [[ "$(docker inspect -f '{{.HostConfig.CgroupnsMode}}' "$CONTAINER")" == private ]]
@@ -156,15 +200,7 @@ container getbible --help >/dev/null
 container getbible.sh --help >/dev/null
 container test ! -d /usr/share/getbible/api/.git
 
-docker cp "$ROOT/tests/python/fixtures/repository" "$CONTAINER:/srv/getbible/ci-fixture"
-container bash -Eeuo pipefail -c 'chown -R root:root /srv/getbible/ci-fixture
-chmod -R a+rX /srv/getbible/ci-fixture
-cp -a /srv/getbible/ci-fixture/v2 /srv/getbible/ci-fixture/v3
-git -C /srv/getbible/ci-fixture init --initial-branch=master
-git -C /srv/getbible/ci-fixture add .
-git -C /srv/getbible/ci-fixture -c user.name=Fixture -c user.email=fixture@example.test commit -m Fixture
-git clone --bare /srv/getbible/ci-fixture /srv/getbible/ci-origin.git
-chmod -R a+rX /srv/getbible/ci-origin.git' >/dev/null
+prepare_fixture_repository
 
 # After fixtures are local, remove the network before endpoint deployment.
 # This proves no managed Python download, pip index or remote API is needed.
@@ -176,14 +212,7 @@ for kind in query search; do
     container curl --fail --silent -H "Host: $kind.example.test" http://127.0.0.1/readyz \
         | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ready"'
 done
-manager deploy static --domain static.example.test --version v2 \
-    --repo file:///srv/getbible/ci-origin.git --path v2 --access open --staged
-# This local bare fixture is read by the sync account. Match ownership rather
-# than disabling Git's ownership checks; production repositories use SSH.
-# shellcheck disable=SC2016
-container bash -Eeuo pipefail -c 'sync_user=$(sed -n "s/^SYNC_USER=//p" /etc/getbible/endpoints/static.example.test/endpoint.conf)
-chown -R "$sync_user" /srv/getbible/ci-origin.git'
-manager sync static.example.test v2 --force
+deploy_fixture_static_domain
 # Install and launch the real bundled MCP service while the container has no
 # network. The one upstream used below is the already running query fixture.
 container sh -c 'cat > /etc/getbible/mcp-fixture.env' <<'ENV'

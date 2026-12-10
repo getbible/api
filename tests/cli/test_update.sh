@@ -318,6 +318,47 @@ assert_source_only
 
 printf 'ok: source-only self-update, tracked upstream, SSH, worktrees, menu, refusals and dry-run\n'
 
+# Run both installed CLI names through the real mode and package detection.
+# A native package can also be tested inside an ordinary Ubuntu container.
+(
+    package="$T/package"
+    mkdir -p "$package" "$T/bin"
+    cp "$ROOT/getbible.sh" "$ROOT/VERSION" "$package/"
+    ln -s "$ROOT/src" "$package/src"
+    touch "$package/DEBIAN_REVISION"
+    ln -s "$package/getbible.sh" "$T/bin/getbible-api"
+    ln -s "$T/bin/getbible-api" "$T/bin/getbible"
+    cat > "$T/bin/apt-get" <<'APT'
+#!/bin/sh
+echo "Unexpected APT invocation: $*" >> "$GB_TEST_EVENTS"
+exit 1
+APT
+    chmod +x "$T/bin/apt-get"
+    export PATH="$T/bin:$PATH" GB_PREFIX="$T/prefix" container=docker
+    unset GB_EXECUTION_MODE GETBIBLE_EXECUTION_MODE
+    OUTPUT="$T/package-update.out"
+    # shellcheck disable=SC2030 # This fixture owns its manager root inside this subshell.
+    GB_REPO_DIR="$package"
+    # shellcheck source=../../src/lib/core.sh
+    source "$ROOT/src/lib/core.sh"
+    assert_eq "$(GB_PREFIX='' gb_execution_mode)" native 'ordinary package install misidentified as image'
+    getbible-api self-update --dry-run > "$OUTPUT" 2>&1
+    grep -Fq 'apt-get install --only-upgrade getbible-api' "$OUTPUT" || fail 'native package did not select APT'
+
+    mkdir -p "$package/docker"
+    cp "$ROOT/docker/entrypoint.sh" "$package/docker/"
+    assert_eq "$(GB_PREFIX='' gb_execution_mode)" docker 'system service lost image mode without explicit environment'
+    export GB_EXECUTION_MODE=docker
+    for entry in getbible-api getbible; do
+        for option in --yes --dry-run; do
+            if "$entry" self-update "$option" > "$OUTPUT" 2>&1; then fail 'image self-update succeeded'; fi
+            grep -Fq 'docker compose pull' "$OUTPUT" || fail 'image self-update omitted host command'
+        done
+    done
+    if grep -q 'Unexpected APT invocation' "$GB_TEST_EVENTS"; then fail 'image self-update called APT'; fi
+)
+printf 'ok: package update ownership on native hosts and in the Docker image\n'
+
 # Native and image update entry points now delegate to the same planner. The
 # target isolation, partial completion and failure cases are exercised against
 # the real journal in test_upgrade_selection.sh and test_image_update.sh.

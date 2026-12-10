@@ -50,10 +50,6 @@ update_repo_state() {
 }
 
 update_pull() {
-    if gb_is_docker; then
-        gb_warn "The Docker manager is supplied by its image. On the host run: docker compose pull && docker compose up -d"
-        return 1
-    fi
     gb_have git || { gb_warn "git is not installed."; return 1; }
     local root branch dirty upstream remote ref
     root="$(git -C "$GB_REPO_DIR" rev-parse --show-toplevel 2>/dev/null)" || {
@@ -93,6 +89,10 @@ update_pull() {
 
 update_manager() {
     local before after
+    if gb_is_docker; then
+        gb_warn "The Docker manager is supplied by its image. On the host run: docker compose pull && docker compose up -d"
+        return 1
+    fi
     if gb_is_deb_install; then
         if [[ "$GB_DRY_RUN" == true ]]; then
             gb_log '(dry-run) would run apt-get update and apt-get install --only-upgrade getbible-api.'

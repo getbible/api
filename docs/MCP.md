@@ -20,10 +20,13 @@ Publish and verify the pinned MCP wheel on PyPI before deploying the service
 or building its production image. Production deployments install the released
 package; they do not install MCP from Git or another checkout.
 
+The examples use the native APT command. In a Docker root shell use `getbible`;
+in the native source checkout use `sudo ./getbible.sh` with the same arguments.
+
 Create the dedicated domain:
 
 ```bash
-sudo getbible deploy mcp --domain mcp.example.org --python 3.12
+sudo getbible-api deploy mcp --domain mcp.example.org --python 3.12
 ```
 
 Configure the MCP client with `https://mcp.example.org/`. The root path speaks
@@ -34,10 +37,10 @@ supported protocol versions and capabilities before listing or calling tools.
 Manage the domain's service:
 
 ```bash
-sudo getbible mcp status mcp.example.org
-sudo getbible mcp configure mcp.example.org --python 3.12
-sudo getbible mcp update mcp.example.org
-sudo getbible mcp rollback mcp.example.org
+sudo getbible-api mcp status mcp.example.org
+sudo getbible-api mcp configure mcp.example.org --python 3.12
+sudo getbible-api mcp update mcp.example.org
+sudo getbible-api mcp rollback mcp.example.org
 ```
 
 The Deploy menu offers **MCP service at its dedicated domain root**. The domain's
@@ -55,7 +58,7 @@ TLS configuration. See [staged domains and go-live](NEW_SERVER.md).
 To stop serving MCP and remove its managed domain, use the normal domain action:
 
 ```bash
-sudo getbible remove mcp.example.org
+sudo getbible-api remove mcp.example.org
 ```
 
 ## Local upstream routing

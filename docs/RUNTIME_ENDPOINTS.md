@@ -237,18 +237,21 @@ with status 503 and `Retry-After: 5`.
 
 ## Commands
 
+These examples use the APT-installed manager. In a Docker root shell use
+`getbible` with the same arguments. From a source checkout use `sudo ./getbible.sh`.
+
 ```sh
-sudo ./getbible.sh deploy runtime --domain query.getbible.net --kind query --version v3 --repository /srv/getbible/api.getbible.net --access metered --warm kjv --python auto
-sudo ./getbible.sh deploy runtime --domain search.getbible.net --kind search --version v3 --repository /srv/getbible/api.getbible.net --access metered --warm kjv --python auto
+sudo getbible-api deploy runtime --domain query.getbible.net --kind query --version v3 --repository /srv/getbible/api.getbible.net --access metered --warm kjv --python auto
+sudo getbible-api deploy runtime --domain search.getbible.net --kind search --version v3 --repository /srv/getbible/api.getbible.net --access metered --warm kjv --python auto
 ```
 
 For existing v2 domains, add v3 alongside v2 and choose the default separately:
 
 ```sh
-sudo ./getbible.sh version add query.getbible.net v3 --repository /srv/getbible/api.getbible.net --warm kjv --python 3.14
-sudo ./getbible.sh version add search.getbible.net v3 --repository /srv/getbible/api.getbible.net --warm kjv --python 3.14
-sudo ./getbible.sh version default query.getbible.net v3
-sudo ./getbible.sh version default search.getbible.net v3
+sudo getbible-api version add query.getbible.net v3 --repository /srv/getbible/api.getbible.net --warm kjv --python 3.14
+sudo getbible-api version add search.getbible.net v3 --repository /srv/getbible/api.getbible.net --warm kjv --python 3.14
+sudo getbible-api version default query.getbible.net v3
+sudo getbible-api version default search.getbible.net v3
 ```
 
 Adding v3 preserves the v2 endpoint and its settings. The explicit `version
@@ -257,15 +260,15 @@ serve a single selected version at the domain root by adding `--root`.
 Maintenance commands continue to select endpoints by their version:
 
 ```sh
-sudo ./getbible.sh runtime versions
-sudo ./getbible.sh runtime query.getbible.net update --python 3.14        # every endpoint
-sudo ./getbible.sh runtime query.getbible.net v3 update --python 3.14     # one endpoint
-sudo ./getbible.sh runtime query.getbible.net redeploy
-sudo ./getbible.sh runtime query.getbible.net v2 set WORKERS 4
-sudo ./getbible.sh runtime query.getbible.net v2 rollback
-sudo ./getbible.sh status query.getbible.net
-sudo ./getbible.sh logs query.getbible.net app v2
-sudo ./getbible.sh logs query.getbible.net journal v2
+sudo getbible-api runtime versions
+sudo getbible-api runtime query.getbible.net update --python 3.14        # every endpoint
+sudo getbible-api runtime query.getbible.net v3 update --python 3.14     # one endpoint
+sudo getbible-api runtime query.getbible.net redeploy
+sudo getbible-api runtime query.getbible.net v2 set WORKERS 4
+sudo getbible-api runtime query.getbible.net v2 rollback
+sudo getbible-api status query.getbible.net
+sudo getbible-api logs query.getbible.net app v2
+sudo getbible-api logs query.getbible.net journal v2
 ```
 
 The endpoint name may be left out of `set` and `rollback` when the domain has

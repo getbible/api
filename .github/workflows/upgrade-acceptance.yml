@@ -4,6 +4,14 @@ on:
   pull_request:
     paths:
       - 'getbible.sh'
+      - 'VERSION'
+      - 'LICENSE'
+      - 'img/**'
+      - 'docs/**'
+      - '.env.example'
+      - '.dockerignore'
+      - 'scripts/*deb*.sh'
+      - '.github/workflows/debian-package.yml'
       - 'src/**'
       - 'docker/**'
       - 'Dockerfile'
@@ -40,7 +48,12 @@ jobs:
           retention-days: 3
           compression-level: 0
 
+  manager-package:
+    name: Test native manager package
+    uses: ./.github/workflows/debian-package.yml
+
   docker:
+    needs: manager-package
     name: Disposable Docker upgrade / ${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -51,9 +64,18 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: manager-debs
+          path: dist
       - uses: docker/setup-buildx-action@v4
       - name: Build complete offline runtime image without publishing
         uses: docker/build-push-action@v7
@@ -77,6 +99,23 @@ jobs:
           done
           sudo apt-get update
           sudo apt-get install -y haproxy shellcheck
+      # The production baseline is private. Forks still exercise the complete
+      # offline candidate; main always requires the real cross-image migration.
+      - uses: docker/login-action@v4
+        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Pull the previous source-based image for migration acceptance
+        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          IMAGE: ghcr.io/getbible/api:3.5.1
+        run: |
+          baseline="${IMAGE%:*}@sha256:5c5c4300150f772314ea576453711a058a6339a706230ba0be2fd9c7cafce134"
+          docker pull "$baseline"
+          docker tag "$baseline" "$IMAGE"
+          printf 'GETBIBLE_TEST_PREVIOUS_IMAGE=%s\n' "$IMAGE" >> "$GITHUB_ENV"
       - name: Exercise actual systemd, offline deployment and container recreation
         shell: bash
         run: tests/integration/docker.sh 2>&1 | tee "$RUNNER_TEMP/upgrade-acceptance.log"

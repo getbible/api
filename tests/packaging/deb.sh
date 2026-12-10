@@ -3,23 +3,26 @@
 set -Eeuo pipefail
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-[[ $# == 2 ]] || fail "Usage: $0 PRIOR_DEB TESTED_DEB"
+[[ $# == 2 ]] || fail "Usage: $0 PRIOR_DEB_OR_DASH TESTED_DEB"
 [[ ${GB_CI_DISPOSABLE_HOST:-} == 1 && $EUID == 0 && -d /run/systemd/system ]] ||
     fail 'Requires root and GB_CI_DISPOSABLE_HOST=1 on a fresh systemd VM.'
 [[ ! -e /etc/getbible && ! -e /var/lib/getbible && ! -e /usr/bin/getbible-api ]] ||
     fail 'Use a VM without an existing getBible API installation.'
 
-prior=$(realpath -- "$1")
 tested=$(realpath -- "$2")
-cd /
-for deb in "$prior" "$tested"; do
-    [[ $(dpkg-deb -f "$deb" Package) == getbible-api ]] || fail "Unexpected package: $deb"
-    [[ $(dpkg-deb -f "$deb" Architecture) == "$(dpkg --print-architecture)" ]] ||
-        fail "Wrong architecture: $deb"
-done
-before=$(dpkg-deb -f "$prior" Version)
+[[ $(dpkg-deb -f "$tested" Package) == getbible-api && $(dpkg-deb -f "$tested" Architecture) == all ]] ||
+    fail "Expected an architecture-independent manager: $tested"
 after=$(dpkg-deb -f "$tested" Version)
-dpkg --compare-versions "$before" lt "$after" || fail "Expected an upgrade from $before to $after."
+prior=
+if [[ $1 != - ]]; then
+    prior=$(realpath -- "$1")
+    prior_arch=$(dpkg-deb -f "$prior" Architecture)
+    [[ $(dpkg-deb -f "$prior" Package) == getbible-api && ( $prior_arch == all || $prior_arch == "$(dpkg --print-architecture)" ) ]] ||
+        fail "Incompatible previous release: $prior"
+    before=$(dpkg-deb -f "$prior" Version)
+    dpkg --compare-versions "$before" lt "$after" || fail "Expected an upgrade from $before to $after."
+fi
+cd /
 
 export DEBIAN_FRONTEND=noninteractive GB_YES=true GB_UI=none
 unset GB_PREFIX
@@ -44,8 +47,8 @@ check_domain() {
         cmp - "$fixture/corpus/fixture.json"
 }
 
-apt-get -y install "$prior"
-check_version "$before"
+apt-get -y install "${prior:-$tested}"
+check_version "${before:-$after}"
 # A local Git remote feeds the real sync service without network access or credentials.
 git init --quiet --initial-branch=main "$fixture/corpus"
 printf '{"package":"getbible-api"}\n' > "$fixture/corpus/fixture.json"
@@ -64,17 +67,20 @@ chown -R "$sync_user" "$fixture/remote.git"
 "$manager" sync "$domain" v2
 check_domain
 
-domain_dir="/etc/getbible/endpoints/$domain"
-sha256sum /etc/getbible/getbible.conf "$domain_dir/endpoint.conf" "$domain_dir/versions/v2.conf" \
-    "/var/lib/getbible/state/$domain/state.conf" \
-    "/var/lib/getbible/sync/$sync_user"/.ssh/keys/v2/*/id_ed25519 > "$fixture/before.sha256"
-release=$(readlink "/srv/getbible/$domain/v2")
+if [[ -n $prior ]]; then
+    domain_dir="/etc/getbible/endpoints/$domain"
+    sha256sum /etc/getbible/getbible.conf "$domain_dir/endpoint.conf" "$domain_dir/versions/v2.conf" \
+        "/var/lib/getbible/state/$domain/state.conf" \
+        "/var/lib/getbible/sync/$sync_user"/.ssh/keys/v2/*/id_ed25519 > "$fixture/before.sha256"
+    release=$(readlink "/srv/getbible/$domain/v2")
 
-apt-get -y --only-upgrade install "$tested"
-check_version "$after"
+    apt-get -y --only-upgrade install "$tested"
+    check_version "$after"
+    sha256sum --check "$fixture/before.sha256"
+    [[ $(readlink "/srv/getbible/$domain/v2") == "$release" ]] || fail 'APT changed the serving release.'
+fi
+[[ $(dpkg-query -W -f='${Architecture}' getbible-api) == all ]] || fail 'APT did not select the architecture-independent package.'
 "$manager" selftest
-sha256sum --check "$fixture/before.sha256"
-[[ $(readlink "/srv/getbible/$domain/v2") == "$release" ]] || fail 'APT changed the serving release.'
 preview=$("$manager" self-update --dry-run 2>&1)
 [[ $preview == *'apt-get install --only-upgrade getbible-api'* ]] || fail 'Package update did not identify APT.'
 check_domain
@@ -83,4 +89,4 @@ check_domain
 "$manager" apply "$domain"
 "$manager" sync "$domain" v2
 check_domain
-printf 'Verified getbible-api %s -> %s, persistent configuration, deploy key and serving domain.\n' "$before" "$after"
+printf 'Verified getbible-api %s -> %s, configuration, deploy key and serving domain.\n' "${before:-fresh install}" "$after"

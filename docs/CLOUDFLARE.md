@@ -67,7 +67,7 @@ an empty zone. A token-only/bypass profile does not need the public-cache audit.
 Domain > Cloudflare settings exposes every per-domain setting and the read-only
 preflight. In the container replace `getbible` below with
 `docker compose exec --user root getbible getbible` from the Compose directory.
-Native operators use the installed command or `sudo ./getbible.sh`.
+On native hosts use `sudo getbible-api` for APT installations and `sudo ./getbible.sh` for source checkouts.
 
 ```sh
 getbible cloudflare mode api.example.org proxied

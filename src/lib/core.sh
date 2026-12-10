@@ -19,8 +19,14 @@ gb_execution_mode() {
     local mode="${GETBIBLE_EXECUTION_MODE:-${GB_EXECUTION_MODE:-auto}}"
     if [[ "$mode" == auto ]]; then
         mode=native
-        if [[ -z "${GB_PREFIX:-}" ]] && ! gb_is_deb_install && { [[ "${container:-}" == docker || -f /.dockerenv ]] || [[ -f /run/systemd/container && "$(cat /run/systemd/container)" == docker ]]; }; then
-            mode=docker
+        if [[ -z "${GB_PREFIX:-}" ]]; then
+            if gb_is_deb_install; then
+                # Systemd services may lack the image environment. Only the
+                # official image adds its entrypoint alongside the package.
+                if [[ -x "$GB_REPO_DIR/docker/entrypoint.sh" ]]; then mode=docker; fi
+            elif [[ "${container:-}" == docker || -f /.dockerenv ]] || [[ -f /run/systemd/container && "$(cat /run/systemd/container)" == docker ]]; then
+                mode=docker
+            fi
         fi
     fi
     case "$mode" in native|docker) printf '%s\n' "$mode" ;; *) printf 'Invalid execution mode: use native or docker.\n' >&2; return 1 ;; esac
@@ -41,7 +47,7 @@ GB_DOCS_SRC="$GB_SRC/docs-site"
 # The icons every domain serves unless the operator replaces them (pages.sh).
 GB_IMG="$GB_REPO_DIR/img"
 
-# Built into the DEB alongside VERSION; absent from Git checkouts and images.
+# Built into the DEB alongside VERSION, including the DEB installed in the image.
 gb_is_deb_install() { [[ -f "$GB_REPO_DIR/DEBIAN_REVISION" ]]; }
 if gb_is_deb_install; then export PYTHONDONTWRITEBYTECODE=1; fi
 gb_manager_revision() {

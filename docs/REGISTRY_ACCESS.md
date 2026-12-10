@@ -85,7 +85,6 @@ where you want to create `getbible-deployment`:
     GETBIBLE_TEMPLATE_CONTAINER="$(docker create ghcr.io/getbible/api:latest)"
     docker cp "$GETBIBLE_TEMPLATE_CONTAINER:/usr/share/getbible/api/compose.yaml" ./compose.yaml
     docker cp "$GETBIBLE_TEMPLATE_CONTAINER:/usr/share/getbible/api/.env.example" ./.env
-    sed -i 's/^GETBIBLE_IMAGE_TAG=.*/GETBIBLE_IMAGE_TAG=latest/' .env
 )
 ```
 
@@ -105,15 +104,10 @@ host's deployment directory, name the settings file `.env`, and complete the
 [Docker configuration](DOCKER.md#3-set-the-installation-settings). No Git
 checkout or repository-read token is required on the production host.
 
-Set this in `.env`:
-
-```dotenv
-GETBIBLE_IMAGE_REPOSITORY=ghcr.io/getbible/api
-GETBIBLE_IMAGE_TAG=latest
-```
-
-From that directory, pull the image, wait for a healthy container, and explicitly
-apply its application updates to configured domains:
+The extracted `.env` pins the numbered release contained in the image. Keep
+that tag for repeatable deployments or deliberately set `GETBIBLE_IMAGE_TAG=latest`
+to follow accepted releases on each host pull. From the deployment directory,
+pull and start the selected image, then inspect the release state:
 
 ```sh
 (
@@ -121,16 +115,17 @@ apply its application updates to configured domains:
     docker compose config --quiet
     docker compose pull getbible
     docker compose up -d --wait getbible
-    docker compose exec --user root getbible getbible update
+    docker compose exec --user root getbible getbible status
     docker compose ps
 )
 ```
 
 Any failed step stops the sequence. [Compose `--wait`](https://docs.docker.com/reference/cli/docker/compose/up/)
-waits for container health before the explicit update runs. Image replacement
-restores the retained runtime generations; `getbible update` then applies the
-new application code and templates. Ordinary restarts continue to restore
-saved deployments without redeploying them. See [updating and recovery](UPDATING.md#docker-image-updates).
+waits for container health. Image replacement restores the retained runtime
+generations, then automatically applies the packaged software to the saved
+services. Check `getbible status` until the applied version matches the
+image release and the state is `current`. If a target fails, inspect its
+diagnostic and retry with `getbible update` after correcting the cause. See [updating and recovery](UPDATING.md#docker-image-updates).
 
 Saved configuration and data remain in the persistent mounts. No repeated
 login is needed unless credentials expire, are revoked, lose access, or their
@@ -150,4 +145,4 @@ the running API container.
 | `unauthorized`, `denied` or HTTP 403 | Correct GitHub username; classic token with `read:packages`; account has package Read; token has not expired or been revoked; SSO and organization policy allow access. A successful login alone does not prove package access. |
 | Login succeeds, Compose cannot pull | Login and Compose must use the same host user, `sudo` choice and Docker configuration/credential helper. |
 | `manifest unknown` or `not found` after authentication | Check the image name and published tag in the package. A passing pull-request workflow does not publish an image; wait for the merged release workflow to finish. |
-| Old image or runtime code remains active | Check `.env` uses `latest`, then run the complete update sequence above, including its explicit `getbible update`. |
+| Old image or runtime code remains active | Check the selected tag in `.env`, pull and recreate, then inspect the image version, applied release and target status. |
