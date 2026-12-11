@@ -11,7 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "scripts/release-version.py"
-FILES = ("VERSION", ".env.example", "compose.yaml", "Dockerfile")
+FILES = ("VERSION", ".env.example", "compose.yaml")
 
 
 class ReleaseVersionTest(unittest.TestCase):
@@ -39,7 +39,6 @@ class ReleaseVersionTest(unittest.TestCase):
             (self.repo / "VERSION").unlink(missing_ok=True)
         (self.repo / ".env.example").write_text(f"# Settings\nGETBIBLE_IMAGE_TAG={version}\nUNCHANGED=true\n")
         (self.repo / "compose.yaml").write_text(f"services:\n  api:\n    image: example/api:${{GETBIBLE_IMAGE_TAG:-{version}}}\n")
-        (self.repo / "Dockerfile").write_text(f"FROM example\nARG GETBIBLE_VERSION={version}\nARG UNCHANGED=true\n")
 
     def run_helper(self, *args):
         environment = dict(os.environ, GITHUB_STEP_SUMMARY=str(self.repo / "summary.md"))
@@ -61,7 +60,6 @@ class ReleaseVersionTest(unittest.TestCase):
         self.assertEqual((self.repo / "VERSION").read_text(), version + "\n")
         self.assertIn(f"GETBIBLE_IMAGE_TAG={version}\n", (self.repo / ".env.example").read_text())
         self.assertIn(f"${{GETBIBLE_IMAGE_TAG:-{version}}}", (self.repo / "compose.yaml").read_text())
-        self.assertIn(f"ARG GETBIBLE_VERSION={version}\n", (self.repo / "Dockerfile").read_text())
 
     def test_valid_review_reports_current_proposed_and_suggestions(self):
         before = self.snapshot()
@@ -150,7 +148,7 @@ class ReleaseVersionTest(unittest.TestCase):
         self.assertIn("Base VERSION must contain", result.stdout)
 
     def test_default_mismatch_is_rejected(self):
-        for name in (".env.example", "compose.yaml", "Dockerfile"):
+        for name in (".env.example", "compose.yaml"):
             with self.subTest(name=name):
                 self.write_files("2.0.0")
                 path = self.repo / name
@@ -160,7 +158,7 @@ class ReleaseVersionTest(unittest.TestCase):
                 self.assertIn(f"{name} image default must match VERSION", result.stdout)
 
     def test_default_values_must_be_canonical_without_hidden_whitespace(self):
-        for name in (".env.example", "compose.yaml", "Dockerfile"):
+        for name in (".env.example", "compose.yaml"):
             with self.subTest(name=name):
                 self.write_files("2.0.0")
                 path = self.repo / name
@@ -198,13 +196,13 @@ class ReleaseVersionTest(unittest.TestCase):
                                     ("minor", "2.1.0"), ("major", "3.0.0"), ("4.5.6", "4.5.6")):
             with self.subTest(requested=requested):
                 self.write_files("2.0.0")
-                (self.repo / "Dockerfile").chmod(0o640)
+                (self.repo / "compose.yaml").chmod(0o640)
                 result = self.run_helper("set", requested)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assert_defaults(expected)
                 self.assertIn(f"Release-Version: {expected}", result.stdout)
                 self.assertIn("UNCHANGED=true", (self.repo / ".env.example").read_text())
-                self.assertEqual(stat.S_IMODE((self.repo / "Dockerfile").stat().st_mode), 0o640)
+                self.assertEqual(stat.S_IMODE((self.repo / "compose.yaml").stat().st_mode), 0o640)
                 self.assertEqual(list(self.repo.glob(".release-version-*")), [])
 
     def test_set_same_number_repairs_valid_but_inconsistent_defaults(self):
@@ -220,7 +218,7 @@ class ReleaseVersionTest(unittest.TestCase):
         self.assert_defaults("2.0.0")
 
     def test_invalid_request_or_default_shape_never_partially_updates_files(self):
-        corruptions = [None, ("Dockerfile", "FROM example\n"),
+        corruptions = [None, ("compose.yaml", "services: {}\n"),
                        (".env.example", "GETBIBLE_IMAGE_TAG=2.0.0\nGETBIBLE_IMAGE_TAG=2.0.0\n"),
                        ("compose.yaml", "image: example/api:${GETBIBLE_IMAGE_TAG:-latest}\n")]
         for corruption in corruptions:

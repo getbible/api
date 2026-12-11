@@ -105,8 +105,8 @@ rollback while the PyPI library provides the MCP capabilities. See
 
 ## Install the API manager
 
-The native installer and the Docker image use the same architecture-independent
-`getbible-api` Debian package on amd64 and arm64. It supplies the management CLI, service
+Native APT installations and Docker builds install the architecture-independent
+`getbible-api` package from VDM's signed feed on amd64 and arm64. It supplies the management CLI, service
 code and templates. Docker also ships nginx, systemd and an offline bundle for
 the query, search and MCP runtimes. Both deployments keep domain configuration,
 credentials and service data outside the manager package.
@@ -115,7 +115,7 @@ credentials and service data outside the manager package.
 | --- | --- | --- |
 | Native Ubuntu (amd64 or arm64) | [Register the signed APT feed](docs/INSTALL.md#install-with-apt), then configure domains with `sudo getbible-api`. | Upgrade the manager with APT. Review and apply changes to hosted domains separately. |
 | Docker (amd64 or arm64) | [Configure Compose and persistent storage](docs/DOCKER.md), then pull the prebuilt GHCR image. | Select the release on the host and recreate the container. It applies the new release to saved services automatically. |
-| Source checkout or local build | [Run from Git](docs/INSTALL.md#1-clone) or [build the package and image locally](docs/DOCKER.md#build-the-manager-package-and-docker-image-locally). | Fast-forward the checkout with `self-update`, then apply changes. Rebuild any locally distributed artifacts from the selected revision. |
+| Source checkout or local build | [Run from Git](docs/INSTALL.md#1-clone) or [build an image from VDM or a native package from source](docs/DOCKER.md#build-the-manager-package-and-docker-image-locally). | Fast-forward a source installation with `self-update`, then apply changes. Rebuild local images to install a newer published package. |
 
 ### Native deployment
 

@@ -1,7 +1,7 @@
 # Docker deployment
 
-The production deployment pulls a GHCR image with the same architecture-independent
-`getbible-api` Debian package that VDM distributes for native hosts.
+The production deployment pulls a GHCR image built with `getbible-api`
+installed directly from the signed VDM APT repository.
 The image adds its boot environment, OS dependencies and offline runtime
 bundle. The Docker host only needs the image and deployment files. A single
 container runs systemd, nginx, the existing menu, static synchronization,
@@ -14,8 +14,10 @@ Cloudflare client-IP recognition, direct HTTPS access and certificate routing.
 ## 1. Host requirements
 
 Use a Linux host with rootful Docker Engine, the Docker Compose plugin and
-cgroup v2. The image is based on Ubuntu 24.04; native installation supports
-Ubuntu 24.04/26.04 separately. Use the image variant for the host's CPU
+cgroup v2. The image uses Debian 13 (`debian:trixie-slim`) to reduce the base
+footprint. The complete image includes systemd and all supported offline Python
+runtimes. Identical wheels in their bundles share storage through hard links.
+Native installation supports Ubuntu 24.04 and 26.04. Use the image variant for the host's CPU
 architecture. Production should run natively on AMD64 or ARM64, not through
 CPU emulation. Rootless Docker, Docker Desktop and cgroup-v1 hosts are not the
 supported system-container profile.
@@ -475,23 +477,22 @@ backup if newer persisted settings are incompatible.
 
 ## 8. Build and acceptance for maintainers
 
-The production Compose file pulls an image. The release pipeline builds one
-`Architecture: all` manager DEB from the selected Git revision. Both platform
-images install that exact local DEB during assembly, then prepare their systemd
-environment and architecture-specific offline runtime bundles. Container startup
-and replacement need no connection to the VDM package service. The
-[release workflow](../.github/workflows/docker.yml) starts on a push to `main`
-and verifies that a pull request was merged at that commit. Pull requests run
-source, native package, dashboard and disposable image checks before merge.
-Only the accepted release pipeline publishes to VDM and GHCR.
+The [release workflow](../.github/workflows/docker.yml) verifies the merged
+`main` commit, builds one `Architecture: all` manager DEB, tests native
+installation and upgrades, then publishes the package to VDM. Once it is
+published, the AMD64 and ARM64 image builds run APT against VDM's signed
+`resolute main` feed. Both install the exact release version, verify the
+package's source revision and build the architecture-specific offline runtime
+bundles. Debian supplies the operating-system dependencies. Container startup
+and replacement use the installed files offline.
 
-Native package acceptance exercises installation and upgrade. Image acceptance
-on AMD64 and ARM64 boots the assembled image and exercises offline runtimes,
-services, proxying and persistence. Publication reuses the accepted artifacts.
-The release workflow attests the package and verifies its bytes through
-the signed VDM APT feed for each supported suite and architecture before
-promoting the multi-architecture image. The Git revision, package version
-and image version identify the same manager release.
+Before merge, pull requests test the candidate source, native package and
+dashboard. Disposable Docker checks exercise the proposed image assembly with
+an already published VDM package. After publication, release acceptance boots
+both images with the newly published manager and exercises offline runtimes,
+services, proxying and persistence. The workflow also verifies the attested
+package through each supported native APT suite and architecture before
+promoting the tested images to GHCR.
 
 The tracked [VERSION](../VERSION) file controls the release number. Every
 accepted main merge publishes that immutable number and `latest` from the same
@@ -539,14 +540,14 @@ The **Release version** check shows the current main version, proposed version
 and the next patch, minor and major choices in its Actions summary. It fails
 if the answer is missing, repeated, invalid or different from the committed
 `VERSION`. It also checks that the number is greater than current main and that
-the Dockerfile, Compose and environment defaults agree. Editing the PR
+the Compose and environment defaults agree. Editing the PR
 description or pushing a commit reruns this check without building an image.
 GitHub's native PR templates are Markdown prompts, rather than interactive
 issue forms; the workflow supplies the validation and current version details.
 
 Use semantic versioning: patch for compatible fixes, minor for compatible new
-features and major for breaking changes. A helper updates `VERSION` and all
-three deployment defaults together:
+features and major for breaking changes. A helper updates `VERSION`, the Compose
+image tag and the example environment together:
 
 ```sh
 # Choose one, run it in the source checkout, then commit the changed files:
@@ -577,34 +578,42 @@ and [semantic versioning](https://semver.org/) for the underlying conventions.
 
 ### Build the manager package and Docker image locally
 
-From the repository root on an amd64 or arm64 Ubuntu
-build host with Git, Bash, GNU tar, dpkg and Docker installed, select the
-release revision and build the shared package and a host-native image:
+From the repository root on an amd64 or arm64 Docker host, build with the
+latest version of `getbible-api` available from VDM. BuildKit uses the signed
+`InRelease` index as a cache input, so a changed index reruns the package
+installation. For a full refresh of the base and OS packages, use:
+
+```sh
+docker build --pull --no-cache -t getbible-api-test:ci .
+```
+
+To pin a published package, pass its exact version. For example, this installs
+`getbible-api=3.6.0` through APT.
+
+```sh
+docker build --pull --build-arg GETBIBLE_VERSION=3.6.0 -t getbible-api-test:ci .
+```
+
+For a native test installation from the checkout, run these commands on a
+supported Ubuntu host with Git, Bash, GNU tar and dpkg installed.
 
 ```sh
 scripts/build-deb.sh dist
-docker build \
-  --build-arg GETBIBLE_VERSION="$(cat VERSION)" \
-  --build-arg GETBIBLE_REVISION="$(git rev-parse HEAD)" \
-  -t getbible-api-test:ci .
+sudo apt install "./dist/getbible-api_$(cat VERSION)_all.deb"
 ```
 
-For a native test installation, the first command alone is sufficient. Install
-the result on a supported Ubuntu host with
-`sudo apt install "./dist/getbible-api_$(cat VERSION)_all.deb"`.
-APT resolves its system dependencies. For a container test, use a disposable
-compatible Docker host with HAProxy and run:
+To exercise a locally built image, use a disposable Docker host with HAProxy.
 
 ```sh
 tests/integration/docker.sh
 ```
 
-To include the production migration from the last source-based image, first
+To test replacement of a populated previous release, first
 [authenticate to GHCR](REGISTRY_ACCESS.md) if required, then run:
 
 ```sh
-docker pull ghcr.io/getbible/api:3.5.1
-GETBIBLE_TEST_PREVIOUS_IMAGE=ghcr.io/getbible/api:3.5.1 tests/integration/docker.sh
+docker pull ghcr.io/getbible/api:3.6.0
+GETBIBLE_TEST_PREVIOUS_IMAGE=ghcr.io/getbible/api:3.6.0 tests/integration/docker.sh
 ```
 
 The test uses its own fixture data and Compose project, boots systemd, exercises

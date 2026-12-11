@@ -63,9 +63,42 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
     uses: ./.github/workflows/debian-package.yml
 
+  publish-deb:
+    name: Publish tested manager to VDM
+    needs: [plan, manager-package]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    environment: vdm-packages
+    outputs:
+      sha256: ${{ steps.publish.outputs.sha256 }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: manager-debs
+          path: dist
+      - name: Publish to both Ubuntu suites and compare the anonymous pool files
+        id: publish
+        env:
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+          VDM_PACKAGES_USER: ${{ vars.VDM_PACKAGES_USER }}
+          VDM_PACKAGES_TOKEN: ${{ secrets.VDM_PACKAGES_TOKEN }}
+        run: scripts/publish-deb.sh dist/*.deb
+      - name: Attest the DEB served by both suites
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ steps.publish.outputs.path }}
+          create-storage-record: false
+
   validate:
     name: Image / ${{ matrix.arch }}
-    needs: [plan, manager-package]
+    needs: [plan, publish-deb]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
     strategy:
       fail-fast: false
@@ -81,24 +114,24 @@ jobs:
       contents: read
       packages: read
     env:
-      GETBIBLE_TEST_PREVIOUS_IMAGE: ghcr.io/getbible/api:3.5.1
+      GETBIBLE_TEST_PREVIOUS_IMAGE: ghcr.io/getbible/api:3.6.0
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: manager-debs
-          path: dist
       - uses: docker/setup-buildx-action@v4
-      - name: Build the complete image and verify all bundled runtimes
+      - name: Install the published package and build the offline runtimes
         uses: docker/build-push-action@v7
         with:
           context: .
+          pull: true
           load: true
           tags: getbible-api-test:ci
           platforms: linux/${{ matrix.arch }}
           provenance: false
+          labels: |
+            org.opencontainers.image.version=${{ needs.plan.outputs.image_version }}
+            org.opencontainers.image.revision=${{ github.sha }}
           build-args: |
             GETBIBLE_VERSION=${{ needs.plan.outputs.image_version }}
             GETBIBLE_REVISION=${{ github.sha }}
@@ -122,9 +155,9 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Pull the previous source-based image for migration acceptance
+      - name: Pull the previous stable image for upgrade acceptance
         run: |
-          baseline="${GETBIBLE_TEST_PREVIOUS_IMAGE%:*}@sha256:5c5c4300150f772314ea576453711a058a6339a706230ba0be2fd9c7cafce134"
+          baseline="${GETBIBLE_TEST_PREVIOUS_IMAGE%:*}@sha256:3e75a5db338222e5375924cedd5a94c2e8fb186dfbadfd7a08458925c09ff545"
           docker pull "$baseline"
           docker tag "$baseline" "$GETBIBLE_TEST_PREVIOUS_IMAGE"
       - name: Real systemd, offline deployment, HAProxy, token access and recreation
@@ -204,39 +237,6 @@ jobs:
           digest="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["containerimage.descriptor"]["digest"])' < "$metadata")"
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-
-  publish-deb:
-    name: Publish tested manager to VDM
-    needs: [plan, candidate]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
-    runs-on: ubuntu-24.04
-    environment: vdm-packages
-    outputs:
-      sha256: ${{ steps.publish.outputs.sha256 }}
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: manager-debs
-          path: dist
-      - name: Publish to both Ubuntu suites and compare the anonymous pool files
-        id: publish
-        env:
-          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
-          VDM_PACKAGES_USER: ${{ vars.VDM_PACKAGES_USER }}
-          VDM_PACKAGES_TOKEN: ${{ secrets.VDM_PACKAGES_TOKEN }}
-        run: scripts/publish-deb.sh dist/*.deb
-      - name: Attest the DEB served by both suites
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
-        with:
-          subject-path: ${{ steps.publish.outputs.path }}
-          create-storage-record: false
 
   verify-deb:
     name: Signed APT install / ${{ matrix.runner }}

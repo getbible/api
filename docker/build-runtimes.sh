@@ -106,5 +106,7 @@ PY
     done
     rm -rf -- "$build_env"
 done
+# Keep every offline wheel path while storing identical files once in the layer.
+hardlink --ignore-time --respect-name "$bundle/wheels"
 chmod -R go-w,a+rX "$bundle"
 gb_log "Offline runtime payload prepared for Python $(printf '%s ' "${versions[@]}")"

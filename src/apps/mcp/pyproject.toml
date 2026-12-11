@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 license = "Apache-2.0"
 dependencies = [
   "getbible-api-common",
-  "getbible-mcp==2.1.4",
+  "getbible-mcp==2.1.5",
   "httpx==0.29.0",
   "starlette==1.10.0",
   "gunicorn==27.0.1",

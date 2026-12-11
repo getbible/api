@@ -95,17 +95,18 @@ belong in [CLOUDFLARE.md](CLOUDFLARE.md).
 
 ## 5. Prepared images and explicit releases
 
-GitHub Actions builds the image and publishes it to GitHub Container
-Registry. The server Compose file pulls it and does not build it. The image
-contains the same architecture-independent manager DEB published to the signed
-VDM APT feed, installed at build time. Docker adds OS dependencies, reviewed
+GitHub Actions publishes the tested manager package to VDM before building the
+release images. Each image installs the exact `getbible-api` release from the
+signed feed and checks its source revision. The server Compose file pulls the
+accepted image from GitHub Container Registry. Docker adds OS dependencies, reviewed
 Python distributions and the pinned runtime dependency artifacts needed to deploy the offered runtime
 implementations without runtime Internet package installation or compilation.
 The operator still selects domains, endpoints, data repositories, access modes
 and credentials; Bible data is obtained through the existing synchronization
 workflow rather than embedded as a production corpus in the image.
 
-Build images only after a pull request merges into `main`, then publish the
+Build release images only after a pull request merges into `main` and its
+manager package is published, then publish the
 accepted image as `latest` and the reviewed number in `VERSION`. Every main
 merge must increase that number; PR validation checks the explicit
 `Release-Version:` answer and deployment defaults, and the main workflow

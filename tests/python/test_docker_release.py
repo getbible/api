@@ -125,7 +125,6 @@ class DockerReleaseTest(unittest.TestCase):
             before = git("rev-parse", "HEAD")
             (location / "VERSION").write_text(current + "\n")
             (location / ".env.example").write_text(f"GETBIBLE_IMAGE_TAG={current}\n")
-            (location / "Dockerfile").write_text(f"ARG GETBIBLE_VERSION={current}\n")
             (location / "compose.yaml").write_text("services:\n  getbible:\n    image: ${GETBIBLE_IMAGE_REPOSITORY:-ghcr.io/getbible/api}:${GETBIBLE_IMAGE_TAG:-" + current + "}\n")
             (location / "scripts").mkdir()
             (location / "scripts/release-version.py").write_text((ROOT / "scripts/release-version.py").read_text())
@@ -166,10 +165,10 @@ class DockerReleaseTest(unittest.TestCase):
             return workflow.split(f"\n  {name}:\n", 1)[1].split("\n\n  ", 1)[0]
 
         validate = job("validate")
-        self.assertIn("needs: [plan, manager-package]", validate)
-        self.assertLess(validate.index("name: manager-debs"), validate.index("docker/build-push-action"))
+        self.assertIn("needs: [plan, publish-deb]", validate)
+        self.assertNotIn("name: manager-debs", validate)
         self.assertIn("needs: [plan, publish]", job("candidate"))
-        self.assertIn("needs: [plan, candidate]", job("publish-deb"))
+        self.assertIn("needs: [plan, manager-package]", job("publish-deb"))
         self.assertIn("name: manager-debs", job("publish-deb"))
         verify = job("verify-deb")
         self.assertIn("needs: [plan, publish-deb]", verify)
