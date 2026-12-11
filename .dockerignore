@@ -10,6 +10,3 @@ docker/**
 !docker/nginx-default.conf
 !compose.yaml
 !.env.example
-!dist/
-dist/**
-!dist/getbible-api_*_all.deb

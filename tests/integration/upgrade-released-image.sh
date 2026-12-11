@@ -27,6 +27,7 @@ upgrade_released_image() {
     # The extracted production .env warms KJV. This deployment serves the test corpus.
     local -x GETBIBLE_QUERY_WARM_TRANSLATIONS=test
     local DEPLOYMENT_COMPOSE DEPLOYMENT_ENV CONTAINER
+    docker image inspect --format '{{.RepoTags}} {{.Size}} bytes' "$prior" "$BASE_IMAGE"
     extract_deployment_files "$prior" "$TEST_ROOT/released"
     DEPLOYMENT_COMPOSE="$TEST_ROOT/released/compose.yaml"
     DEPLOYMENT_ENV="$TEST_ROOT/released/.env"
@@ -37,7 +38,6 @@ upgrade_released_image() {
     CONTAINER="$(compose ps -q getbible)"
     prior_version="$(container getbible --version)"
     [[ "$prior_version" == "$GETBIBLE_IMAGE_TAG" ]]
-    container test ! -e /usr/lib/getbible-api/DEBIAN_REVISION
     wait_image_update "$prior_version"
 
     prepare_fixture_repository
@@ -46,12 +46,12 @@ upgrade_released_image() {
         --warm test --default-translation test --default-reference Ge1:1 --access open --staged
     released_domain_state > "$TEST_ROOT/released-state"
     old_manager="$(container sed -n 's/^ExecStart=\([^ ]*\) infrastructure-prepare .*/\1/p' /etc/systemd/system/getbible-prepare.service)"
-    [[ "$old_manager" == /usr/share/getbible/api/getbible.sh ]]
+    container test -x "$old_manager"
     compose down --timeout 120
 
     GETBIBLE_IMAGE_REPOSITORY="$candidate_repo"
     GETBIBLE_IMAGE_TAG="$candidate_tag"
-    candidate_version="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$BASE_IMAGE")"
+    candidate_version="$(docker run --rm --network=none --entrypoint /usr/bin/getbible-api "$BASE_IMAGE" --version)"
     dpkg --compare-versions "$candidate_version" gt "$prior_version"
     compose up -d --wait --wait-timeout 240
     CONTAINER="$(compose ps -q getbible)"

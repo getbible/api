@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Review a numbered release or update its tracked Docker defaults."""
+"""Review a numbered release or update its Compose image tags."""
 from __future__ import annotations
 
 import argparse
@@ -18,7 +18,6 @@ SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 TARGETS = {
     ".env.example": re.compile(r"^GETBIBLE_IMAGE_TAG=(?P<version>[^\r\n]*)$", re.MULTILINE),
     "compose.yaml": re.compile(r"\$\{GETBIBLE_IMAGE_TAG:-(?P<version>[^}\r\n]*)\}"),
-    "Dockerfile": re.compile(r"^ARG GETBIBLE_VERSION=(?P<version>[^\r\n]*)$", re.MULTILINE),
 }
 
 
@@ -186,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     review = commands.add_parser("check", help="Review the proposed release against current main.")
     review.add_argument("--base-ref", required=True)
     review.add_argument("--event", type=Path, help="Require a matching Release-Version field in this PR event JSON.")
-    setter = commands.add_parser("set", help="Set a version and synchronize all numbered Docker defaults.")
+    setter = commands.add_parser("set", help="Set a version and synchronize the numbered Compose image tags.")
     setter.add_argument("version", help="MAJOR.MINOR.PATCH, patch, minor or major")
     arguments = parser.parse_args(argv)
     if arguments.command == "check":
@@ -207,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         message = str(error) if isinstance(error, ReleaseError) else "Cannot update the tracked release version files."
         print(message, file=sys.stderr)
         return 1
-    print(f"Updated VERSION and Docker defaults to {version}.\nRelease-Version: {version}")
+    print(f"Updated VERSION and Compose image tags to {version}.\nRelease-Version: {version}")
     return 0
 
 

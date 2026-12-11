@@ -12,14 +12,14 @@ cryptography==51.0.1
 # Patched file locking; keep aligned with the librarian security minimum.
 filelock==4.3.3
 Flask==3.1.3
-getbible-mcp==2.1.4
+getbible-mcp==2.1.5
 getbible==3.1.1
 gunicorn==27.0.1
 h11==0.16.0
 httpcore==1.0.9
-httpcore2==2.18.0
-httpx==0.28.1
-httpx2==2.18.0
+httpcore2==2.18.1
+httpx==0.29.0
+httpx2==2.18.1
 idna==3.21
 itsdangerous==2.2.0
 Jinja2==3.1.6
@@ -36,7 +36,7 @@ pydantic_core==2.50.5
 PyJWT==2.15.1
 python-multipart==0.0.34
 referencing==0.37.0
-regex==2026.12.2
+regex==2026.12.6
 requests==2.34.2
 rpds-py==2026.9.1
 sse-starlette==3.7.1
@@ -46,5 +46,5 @@ typing-inspection==0.4.5
 typing_extensions==4.16.0
 urllib3==2.8.0
 uvicorn-worker==0.4.0
-uvicorn==0.55.0
+uvicorn==0.56.0
 Werkzeug==3.1.9
