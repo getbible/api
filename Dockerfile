@@ -23,7 +23,11 @@ export DEBIAN_FRONTEND=noninteractive
 printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
 chmod 0755 /usr/sbin/policy-rc.d
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates
+apt-get install -y --no-install-recommends ca-certificates adduser
+# Allocate D-Bus from the low system IDs before its package is configured.
+# Existing volumes use the high system IDs for getBible service accounts.
+adduser --system --group --no-create-home --home /nonexistent \
+    --shell /usr/sbin/nologin --comment 'System Message Bus' messagebus
 # Only the architecture-independent manager comes from VDM. Debian supplies
 # the system services, including the optional certificate profile.
 echo 'deb [arch=all signed-by=/etc/apt/keyrings/getbible.asc,588F09B0F298AB9F4C95524905DB97D4B93E1C04] https://get.vastdevelopmentmethod.com/api/packages/getBible/debian resolute main' > /etc/apt/sources.list.d/getbible.list
