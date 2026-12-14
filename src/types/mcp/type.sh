@@ -81,7 +81,7 @@ type_mcp_deploy_interactive() {
     mode="$(endpoint_prompt_access_mode)" || return 1
     python="$(ui_input 'MCP Python' 'Managed Python selection' auto)" || return 1
     origin="$(ui_input 'MCP origin' 'Local/private nginx origin for the configured upstream APIs' "$(mcp_default_origin)")" || return 1
-    file="$(ui_input 'MCP environment' 'Optional absolute environment file for custom upstream domains' '')" || return 1
+    file="$(ui_input 'MCP environment' 'Optional absolute environment file for the MCP profile or upstream domains' '')" || return 1
     cfmode="$(endpoint_prompt_cloudflare_mode "$domain")" || return 1
     type_mcp_create "$domain" "$mode" "$python" "$origin" "$file" || return 1
     ep_set "$domain" CLOUDFLARE_MODE "$cfmode" || return 1

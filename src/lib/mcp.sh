@@ -354,11 +354,11 @@ mcp_menu() {
         domain="$(ui_menu 'MCP domains' 'Choose a dedicated MCP domain.' "${domains[@]}")" || return 0
     fi
     action="$(ui_menu 'MCP service' "https://$domain/ covers every supported API version." \
-        status 'Status' configure 'Configure Python and upstream origin' update 'Update installed package' rollback 'Restore previous release')" || return 0
+        status 'Status' configure 'Configure Python, origin and profile environment' update 'Update installed package' rollback 'Restore previous release')" || return 0
     if [[ "$action" == configure ]]; then
         python="$(ui_input 'MCP Python' 'Managed Python selection' "$(ep_get "$domain" MCP_PYTHON_VERSION auto)")" || return 0
         origin="$(ui_input 'MCP local origin' 'Local nginx origin; HTTPS preserves the upstream TLS hostname' "$(ep_get "$domain" MCP_ORIGIN "$(mcp_default_origin)")")" || return 0
-        file="$(ui_input 'MCP configuration' 'Optional absolute environment file for custom upstream domains' "$(ep_get "$domain" MCP_ENV_FILE)")" || return 0
+        file="$(ui_input 'MCP configuration' 'Optional absolute environment file for the MCP profile or upstream domains' "$(ep_get "$domain" MCP_ENV_FILE)")" || return 0
         ui_run "MCP $action" mcp_cli "$action" "$domain" --python "$python" --origin "$origin" --env-file "$file"
     else
         ui_run "MCP $action" mcp_cli "$action" "$domain"

@@ -217,7 +217,15 @@ mcp_rpc() {
 }
 MCP_DISCOVERY="$(mcp_rpc 1 server/discover '{}')"
 printf '%s' "$MCP_DISCOVERY" | /usr/bin/python3 -c 'import json,sys; p=json.load(sys.stdin); assert "error" not in p and sys.argv[1] in p["result"]["supportedVersions"],p' "$MCP_PROTOCOL"
-mcp_rpc 2 tools/list '{}' | /usr/bin/python3 -c 'import json,sys; p=json.load(sys.stdin); assert "query_verses" in {t["name"] for t in p["result"]["tools"]},p'
+mcp_check_profile() {
+    mcp_rpc "$1" tools/list '{}' | /usr/bin/python3 -c '
+import json, sys
+names = {tool["name"] for tool in json.load(sys.stdin)["result"]["tools"]}
+assert {"query_verses", "get_dictionary_entry", "get_commentary_passage", "get_topic"} <= names, names
+assert ("call_api_operation" in names) == (sys.argv[1] == "full"), names
+' "$2"
+}
+mcp_check_profile 2 full
 MCP_QUERY='{"name":"query_verses","arguments":{"translation":"test","references":"Ge1:1","api_version":"v2"}}'
 mcp_rpc 3 tools/call "$MCP_QUERY" | /usr/bin/python3 -c 'import json,sys; p=json.load(sys.stdin); assert not p.get("error") and not p["result"].get("isError"),p; assert "test_1_1" in json.dumps(p),p'
 check 'MCP has no version records' no "$([[ -d "/etc/getbible/endpoints/$M/versions" ]] && echo yes || echo no)"
@@ -273,10 +281,11 @@ check 'unchanged MCP update keeps its process' "$MCP_OLD_PID" "$(mcp_pid)"
 # Change a real generation input to exercise switching, draining and rollback;
 # a no-op update must not fabricate an unnecessary deployment.
 cp /srv/getbible-ci/mcp.env /srv/getbible-ci/mcp-generation.env
-printf 'GETBIBLE_MCP_TEST_GENERATION=second\n' >> /srv/getbible-ci/mcp-generation.env
+printf 'GETBIBLE_MCP_PROFILE=study\n' >> /srv/getbible-ci/mcp-generation.env
 "$GB" mcp configure "$M" --env-file /srv/getbible-ci/mcp-generation.env
 [[ "$(mcp_deployment)" != "$MCP_OLD_GENERATION" ]]
-mcp_rpc 6 tools/call "$MCP_QUERY" | /usr/bin/python3 -c 'import json,sys; p=json.load(sys.stdin); assert not p.get("error") and not p["result"].get("isError"),p'
+mcp_check_profile 6 study
+mcp_rpc 7 tools/call "$MCP_QUERY" | /usr/bin/python3 -c 'import json,sys; p=json.load(sys.stdin); assert not p.get("error") and not p["result"].get("isError"),p'
 MCP_DEADLINE=$((SECONDS + 60))
 while systemctl is-active --quiet "$MCP_OLD_UNIT"; do
     (( SECONDS < MCP_DEADLINE )) || { echo 'Previous MCP worker did not retire after nginx drain.' >&2; exit 1; }
@@ -284,7 +293,7 @@ while systemctl is-active --quiet "$MCP_OLD_UNIT"; do
 done
 "$GB" mcp rollback "$M"
 check 'MCP rollback restores retained code' "$MCP_RELEASE" "$(readlink -f "$MCP_ROOT/current")"
-mcp_rpc 7 tools/list '{}' | /usr/bin/python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["result"]["tools"],p'
+mcp_check_profile 8 full
 
 NGINX_PID="$(systemctl show --property=MainPID --value nginx)"
 OLD_DEPLOYMENT="$(deployment query)"
