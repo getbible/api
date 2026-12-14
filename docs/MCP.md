@@ -9,7 +9,7 @@ to the domain root, for example **`https://mcp.example.org/`**. One protocol
 endpoint covers every supported upstream API version; tools select those
 versions through their arguments.
 
-The installable **`getbible-mcp==2.1.5` PyPI package** owns the protocol, tools,
+The installable **`getbible-mcp==2.2.0` PyPI package** owns the protocol, tools,
 resources, prompts and API contracts. This engine owns the domain, Python
 runtime, ASGI host, systemd lifecycle, local origin routing and nginx
 configuration. Query and search remain separate services on their own domains.
@@ -60,6 +60,38 @@ To stop serving MCP and remove its managed domain, use the normal domain action:
 ```bash
 sudo getbible-api remove mcp.example.org
 ```
+
+## Choose a tool profile
+
+Existing MCP domains keep the default `full` profile. Its 23 tools include
+the developer operations and the new dictionary, commentary and topic tools.
+Keep [the general endpoint](https://mcp.getbible.net/) on this profile so
+existing clients can continue to use `call_api_operation`.
+
+For a separate study service, put this setting in that domain's environment
+file, alongside any custom upstream settings.
+
+```dotenv
+GETBIBLE_MCP_PROFILE=study
+```
+
+For example, with the file saved as `/etc/getbible/study.env`, deploy a
+dedicated domain or configure an existing study domain.
+
+```bash
+# New study domain
+sudo getbible-api deploy mcp --domain study.example.org --env-file /etc/getbible/study.env
+
+# Existing study domain
+sudo getbible-api mcp configure study.example.org --env-file /etc/getbible/study.env
+```
+
+Connect to `https://study.example.org/` and request `tools/list`. The
+`study` profile exposes 16 read-only tools, including `get_dictionary_entry`,
+`get_commentary_passage` and `get_topic`. It omits the generic API executor
+and developer tools. The server selects the profile for the whole domain.
+To restore the full set, set `GETBIBLE_MCP_PROFILE=full` in the same file and
+run `sudo getbible-api mcp update study.example.org`.
 
 ## Local upstream routing
 
@@ -137,7 +169,7 @@ Before the package is published, tests may install an explicitly supplied
 local release wheel:
 
 ```bash
-GB_TEST_MCP_WHEEL=/absolute/path/getbible_mcp-2.1.5-py3-none-any.whl tests/run.sh
+GB_TEST_MCP_WHEEL=/absolute/path/getbible_mcp-2.2.0-py3-none-any.whl tests/run.sh
 ```
 
 This test-only option does not change production requirements.

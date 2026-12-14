@@ -188,7 +188,9 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
                 cache=None,
             ) as session,
         ):
-            self.assertTrue((await session.list_tools()).tools)
+            tools = {tool.name for tool in (await session.list_tools()).tools}
+            self.assertIn("call_api_operation", tools)
+            self.assertIn("get_dictionary_entry", tools)
             self.assertTrue((await session.list_resources()).resources)
             self.assertEqual(upstream.requests, [])
             result = await session.call_tool("query_verses", {
@@ -203,6 +205,44 @@ class AppTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent.url.port, 8080)
         self.assertEqual(sent.headers["host"], "query.example.test")
         self.assertTrue(upstream.closed)
+
+    async def test_study_profile_reads_dictionary_from_the_configured_local_origin(self) -> None:
+        upstream = RecordingTransport()
+        upstream.payload = {
+            "schema": "getbible-dictionary-entry-v1", "dictionary": "easton",
+            "id": "mercy", "key": "Mercy", "text": "Fixture definition",
+        }
+        with patch.dict(os.environ, {
+            "GETBIBLE_MCP_PROFILE": "study",
+            "GETBIBLE_DICTIONARIES_BASE": "https://dictionary.example.test/v1",
+        }):
+            app = create_app(origin="http://127.0.0.1:8080", transport=upstream)
+        async with (
+            app.router.lifespan_context(app),
+            httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app), base_url="http://127.0.0.1",
+            ) as client,
+            Client(
+                streamable_http_client(
+                    "http://127.0.0.1/", http_client=client, terminate_on_close=False,
+                ),
+                cache=None,
+            ) as session,
+        ):
+            tools = {tool.name for tool in (await session.list_tools()).tools}
+            self.assertNotIn("call_api_operation", tools)
+            self.assertIn("get_dictionary_entry", tools)
+            self.assertEqual(upstream.requests, [])
+            result = await session.call_tool("get_dictionary_entry", {
+                "dictionary": "easton", "entry": "mercy",
+            })
+        self.assertFalse(result.is_error, result.content)
+        self.assertEqual(result.structured_content["data"], upstream.payload)
+        self.assertEqual(result.structured_content["source"]["url"],
+                         "https://dictionary.example.test/v1/easton/mercy.json")
+        self.assertEqual(len(upstream.requests), 1)
+        self.assertEqual(upstream.requests[0].url, "http://127.0.0.1:8080/v1/easton/mercy.json")
+        self.assertEqual(upstream.requests[0].headers["host"], "dictionary.example.test")
 
     async def test_upstream_redirect_remains_a_native_error_without_following_it(self) -> None:
         upstream = RecordingTransport(302, {"location": "https://unconfigured.example.test/secret"})
