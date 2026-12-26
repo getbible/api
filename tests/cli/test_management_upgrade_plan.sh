@@ -19,7 +19,8 @@ management_release finish --status current
 # service is running and no service action is allowed during plan inspection.
 sd_available() { return 0; }
 sd_is_active() { return 0; }
-dashboard_health() { printf '{"status":"ok"}\n'; }
+health='{"status":"ok"}'
+dashboard_health() { printf '%s\n' "$health"; }
 dashboard_route_matches() { return 0; }
 telemetry_db="$GB_VAR/telemetry/traffic.sqlite3"
 row="$TEST_ROOT/row.json"
@@ -51,6 +52,17 @@ assert row['eligible'] == (row['status'] == 'pending'), row
 PY
 }
 create_history "$schema"
+assert_plan current ready
+# A responsive dashboard alone cannot stand in for an enabled job broker.
+# A disabled dashboard remains independent of management socket availability.
+export GETBIBLE_DASHBOARD_ENABLED=true
+assert_plan pending unavailable
+grep -q 'getbible-admin.service' "$plan"
+health='{"status":"ok","management_reachable":false}'
+assert_plan pending unavailable
+health='{"status":"ok","management_reachable":true}'
+assert_plan current ready
+unset GETBIBLE_DASHBOARD_ENABLED
 assert_plan current ready
 fingerprint="$("$GB_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["desired_fingerprint"])' "$row")"
 # Actual prior-schema shape; unchanged code and a transient active collector

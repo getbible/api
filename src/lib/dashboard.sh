@@ -16,7 +16,19 @@ dashboard_health() {
     curl --silent --show-error --fail --max-time 3 \
         --unix-socket "$GB_PREFIX/run/getbible-dashboard/http.sock" \
         --header "Host: $(dashboard_domain)" --header 'X-GetBible-Client-IP: 127.0.0.1' \
-        http://localhost/health
+        --header 'X-GetBible-Management-Probe: 1' http://localhost/health
+}
+
+dashboard_management_ready() {
+    # An older dashboard can return HTTP 200 without testing its broker.
+    # Require positive evidence over the same Unix socket used by the UI.
+    dashboard_health | "$GB_PYTHON" -c '
+import json, sys
+try:
+    value = json.load(sys.stdin)
+    sys.exit(0 if value.get("status") == "ok" and value.get("management_reachable") is True else 1)
+except (ValueError, AttributeError):
+    sys.exit(1)'
 }
 
 dashboard_wait_current() {
@@ -30,14 +42,14 @@ from pathlib import Path
 import sys
 try:
     installed, response = (json.loads(Path(path).read_text()) for path in sys.argv[1:])
-    raise SystemExit(0 if installed == response.get("release") else 1)
+    raise SystemExit(0 if installed == response.get("release") and response.get("management_reachable") is True else 1)
 except (OSError, ValueError):
     raise SystemExit(1)
 PY
         then return 0; fi
         sleep 1
     done
-    gb_warn 'The dashboard did not confirm the installed release. Check getbible dashboard status and journalctl -u getbible-dashboard.service.'
+    gb_warn 'The dashboard did not confirm its installed release and broker connection. Check getbible dashboard status and journalctl -u getbible-admin.service -u getbible-dashboard.service.'
     return 1
 }
 
@@ -62,7 +74,7 @@ def read(path):
 status, source, installed, health = (read(path) for path in sys.argv[1:5])
 serving = health.get("release") or {}
 status.update(manager_release=source, installed_release=installed or None,
-              serving_release=serving or None,
+              serving_release=serving or None, management_reachable=health.get("management_reachable"),
               running_latest=bool(serving and source.get("fingerprint") == installed.get("fingerprint") == serving.get("fingerprint")),
               dashboard_service=sys.argv[5], telemetry_service=sys.argv[6])
 print(json.dumps(status, indent=2))

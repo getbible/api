@@ -23,6 +23,8 @@ let jobStatus = 'succeeded';
 let jobFailures = 0;
 let dashboardState = {state: 'awake', viewers: 1};
 let authenticated = false;
+const release = {serving_release: {version: '3.1.0'}, installed_release: {version: '3.1.1'}, manager_release: {version: '3.2.0'},
+  mode: 'docker', management: 'available', image: {version: '3.2.0', status: 'partial', applied_version: '3.0.0'}};
 let secretRevealed = false;
 let managementState = {refresh: {state: 'current', pending: false}, pending_jobs: 0, accepting_jobs: true};
 const now = Math.floor(Date.now() / 1000);
@@ -162,6 +164,7 @@ await page.route('**/*', async route => {
     else if (name === 'auth/token') {assert.equal(body.token, 'fixture-one-use-code'); authenticated = true; value = {authenticated: true, csrf_token: 'fixture-csrf'};}
     else if (name === 'dashboard/heartbeat') {heartbeatRequests.push(body); value = dashboardState;}
     else if (name === 'dashboard/state') value = dashboardState;
+    else if (name === 'dashboard/release') value = release;
     else if (name === 'overview') value = summary;
     else if (name === 'mcp') {assert.equal(url.searchParams.get('endpoint_kind'), 'mcp'); value = mcpReport(url.searchParams);}
     else if (name === 'audience') {const breakdowns = url.searchParams.get('endpoint_kind') === 'mcp' ? mcpReport(url.searchParams).breakdowns : summary.breakdowns; value = {referrers: breakdowns.referrer, user_agents: breakdowns.user_agent};}
@@ -205,6 +208,15 @@ try {
   await page.getByRole('heading', {name: 'Traffic & performance'}).waitFor();
   await page.getByText('12,000', {exact: true}).waitFor();
   await waitForFlow(100);
+  const header = page.locator('header.topbar');
+  await header.getByText('getBible dashboard 3.1.0', {exact: true}).waitFor();
+  await header.getByText('Docker image 3.2.0', {exact: true}).waitFor();
+  await header.getByText('Last applied 3.0.0 · partial', {exact: true}).waitFor();
+  await header.getByText('Review pending changes').click();
+  await header.getByText('Installed dashboard 3.1.1').waitFor();
+  await header.getByText('Reporting ready').waitFor();
+  await header.getByText('Review pending changes').click();
+  assert.equal(requests.includes('/api/upgrades'), false, 'Loading the header does not plan an upgrade');
   for (const label of ['Origin requests and errors by time', 'Anonymous, authenticated and rejected request breakdown']) {
     await page.getByRole('img', {name: label, exact: true}).locator('canvas').waitFor({state: 'visible'});
   }
@@ -501,3 +513,6 @@ try {
   await context.close();
   await browser.close();
 }
+
+// Run the transport and CLI acceptance path alongside the synthetic report suite.
+await import("./dashboard-management.mjs");

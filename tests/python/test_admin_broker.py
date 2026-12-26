@@ -426,6 +426,82 @@ class JobTests(unittest.TestCase):
         self.assertNotIn(b"private-token-content", self.app.database.read_bytes())
         self.assertNotIn("private-token-content", json.dumps(self.app.endpoints()))
 
+    def test_release_is_read_only_while_locked_and_exposes_only_safe_metadata(self):
+        (self.root / "VERSION").write_text("9.8.7\n")
+        installed = self.root / "opt/getbible/management/current/apps/dashboard"
+        installed.mkdir(parents=True)
+        marker = {"version": "9.8.6", "revision": "c" * 40, "fingerprint": "a" * 64}
+        (installed / "release.json").write_text(json.dumps({**marker, "secret": "private-value"}))
+        state = self.root / "var/lib/getbible/state/image-update.conf"
+        state.parent.mkdir(parents=True)
+        state.write_text("STATUS=partial\nAPPLIED_VERSION=9.8.5\nLAST_ERROR=private-value\n")
+        snapshot = self.app.database.read_bytes()
+        with self.management_lock(), patch.dict(os.environ, GETBIBLE_EXECUTION_MODE="docker"), \
+                patch.object(broker.subprocess, "Popen", side_effect=AssertionError("unexpected manager command")):
+            value = self.app.dispatch({"method": "release"}, 0)
+            self.assertEqual(value["mode"], "docker")
+            self.assertEqual(value["installed_release"], marker)
+            self.assertEqual(value["manager_release"], {"version": "9.8.7"})
+            self.assertEqual(value["image"], {"version": "9.8.7", "applied_version": "9.8.5", "status": "partial"})
+            self.assertNotIn("private-value", json.dumps(value))
+            with self.assertRaises(ValueError):
+                self.app.dispatch({"method": "release", "params": {"path": "/etc/shadow"}}, 0)
+            state.write_text("STATUS=private-value\nAPPLIED_VERSION=invalid\n")
+            self.assertEqual(self.app.release()["image"], {"version": "9.8.7", "applied_version": None, "status": None})
+            state.unlink()
+            self.assertIsNone(self.app.release()["image"]["status"])
+            self.assertFalse(state.exists())
+        self.assertEqual(self.app.database.read_bytes(), snapshot)
+        self.assertFalse((self.root / "etc/getbible").exists())
+
+    def test_native_actions_match_manager_ownership_and_docker_rejects_direct_submissions(self):
+        def catalogue():
+            return {item["id"]: item for item in self.app.catalogue()}
+        with patch.dict(os.environ, GETBIBLE_EXECUTION_MODE="auto"):
+            self.assertEqual(self.app.release()["mode"], "git")
+            self.assertIn("Git", catalogue()["system.self_update"]["title"])
+            (self.root / "DEBIAN_REVISION").write_text("b" * 40)
+            self.assertEqual(self.app.release()["mode"], "apt")
+            self.assertIn("APT", catalogue()["system.self_update"]["title"])
+            self.assertNotIn("image", self.app.release())
+            entrypoint = self.root / "docker/entrypoint.sh"
+            entrypoint.parent.mkdir()
+            entrypoint.touch(mode=0o755)
+            # GB_PREFIX alone never selects or simulates a container.
+            self.assertEqual(self.app.release()["mode"], "apt")
+            self.assertEqual(broker.installation_mode(self.manager, ""), "docker")
+        with patch.dict(os.environ, GETBIBLE_EXECUTION_MODE="docker"):
+            available = catalogue()
+            self.assertIn("system.update", available)
+            for name in ("system.self_update", "system.install_deps"):
+                self.assertNotIn(name, available)
+                with self.assertRaises(ValueError):
+                    self.app.submit({"operation": name, "confirm": True}, "operator")
+            self.assertEqual(self.app.jobs(), [])
+
+    def test_static_subfolder_is_read_from_source_path_and_verification_is_allowlisted(self):
+        registry = self.root / "etc/getbible/endpoints/api.example.test"
+        (registry / "versions").mkdir(parents=True)
+        (registry / "endpoint.conf").write_text("TYPE=static\nLIVE=true\n")
+        (registry / "versions/v3.conf").write_text(
+            "REPO_URL=git@example.test:team/data.git\nREPO_REF=main\nSOURCE_PATH=data/v3\n"
+            "REPO_PATH=stale\nSECRET=private-value\n")
+        state = self.root / "var/lib/getbible/state/api.example.test"
+        state.mkdir(parents=True)
+        (state / "state.conf").write_text("GOLIVE_VERIFICATION=pending\nLAST_ERROR=private-value\n")
+        inventory = self.app.endpoints()
+        settings = inventory["endpoints"][0]["endpoint_settings"]
+        self.assertEqual(settings["SOURCE_PATH"], "data/v3")
+        self.assertNotIn("REPO_PATH", settings)
+        self.assertNotIn("private-value", json.dumps(inventory))
+        self.assertEqual(inventory["domains"][0]["go_live_verification"], "pending")
+        spec = broker.OPS["endpoint.change_source"]
+        values = broker.validate_arguments(spec, {"domain": registry.name, "endpoint": "v3", "ref": "new",
+                                                 "repository": settings["REPO_URL"], "source_path": settings["SOURCE_PATH"]})
+        self.assertEqual(broker.command_arguments(spec, values), [
+            "version", "change", registry.name, "v3", "--repo", settings["REPO_URL"],
+            "--ref", "new", "--path", "data/v3", "--yes"])
+
     def test_runtime_settings_inventory_contains_every_editable_nonsecret_key(self):
         domain = self.root / "etc/getbible/endpoints/query.example.test"
         (domain / "versions").mkdir(parents=True)
