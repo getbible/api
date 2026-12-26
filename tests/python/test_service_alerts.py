@@ -41,6 +41,64 @@ class ServiceAlertsTest(unittest.TestCase):
     def observe(self, values=None, now=100, unit=UNIT, **kwargs):
         return self.incidents.observe(unit, values, now=now, monotonic=now, boot="boot-one", **kwargs)
 
+    def image_fixture(self):
+        root = self.root / "var"
+        self.incidents = ServiceIncidents(root / "telemetry/service-alerts")
+        state = root / "state/image-update.conf"
+        state.parent.mkdir(parents=True)
+        unit = "getbible-image-update.service"
+        values = {**observation(result="exit-code", code="1", status="1"), "Id": unit,
+                  "InvocationID": "failure-one", "ExecMainExitTimestamp": "Sat 2026-01-31 08:15:00 UTC"}
+        state.write_text("DESIRED_VERSION=2.0.0\nAPPLIED_VERSION=1.0.0\nSTATUS=failed\n"
+                         "PENDING_TARGET=runtime/query.example.test/v3\n")
+        return state, unit, values
+
+    def test_manual_repair_resolves_only_the_confirmed_failed_image_execution(self):
+        path, unit, values = self.image_fixture()
+        state, event = self.observe(values, unit=unit)
+        self.assertEqual(event, "onset")
+        self.assertIn("runtime/query.example.test/v3", state["message"])
+        self.assertIn("2026-01-31 08:15:00", state["message"])
+        self.assertIn("getbible update --plan", state["message"])
+        path.write_text("DESIRED_VERSION=2.0.0\nAPPLIED_VERSION=2.0.0\nSTATUS=current\n"
+                        "MANUAL_REPAIR=boot-one:100000000\nLAST_ERROR=\n")
+        with TelemetryStore(self.incidents.directory.parent / "traffic.sqlite3") as store:
+            collector = Collector(store, str(self.root))
+            with patch.object(collector, "_notify") as notify:
+                for now in (151, 206, 87000):
+                    sample = {"available": True, "sampled_at": now, "boot_id": "boot-one",
+                              "monotonic": now, "conditions": {"service:" + unit: {
+                                  "unhealthy": True, "unit_state": values}}}
+                    collector.health({"services": sample}, {}, now=now)
+                notify.assert_called_once()
+                self.assertIn("manual", notify.call_args.args[2].lower())
+                self.assertIn("systemd", notify.call_args.args[2])
+        self.assertFalse(self.incidents.snapshot()[unit]["active"])
+        path.write_text("STATUS=updating\n")
+        self.assertIsNone(self.observe(values, now=87050, unit=unit)[1])
+        newer = {**values, "ExecMainExitTimestampMonotonic": "87100000000", "InvocationID": "failure-two"}
+        self.assertEqual(self.observe(newer, now=87101, unit=unit)[1], "onset")
+        self.assertTrue(self.observe(values, now=87102, unit=unit)[0]["active"])
+
+    def test_missing_or_incompatible_image_evidence_keeps_failure_visible(self):
+        path, unit, values = self.image_fixture()
+        self.observe(values, unit=unit)
+        confirmed = "DESIRED_VERSION=2.0.0\nAPPLIED_VERSION=2.0.0\nSTATUS=current\nMANUAL_REPAIR=boot-one:100000000\nLAST_ERROR=\n"
+        for key, replacement in (("current", "updating"), ("current", "partial"), ("current", "failed"),
+                                 ("APPLIED_VERSION=2", "APPLIED_VERSION=1"), ("LAST_ERROR=", "LAST_ERROR=failed"),
+                                 ("boot-one", "different-boot"), ("100000000", "0"), ("100000000", "99999999"),
+                                 ("MANUAL_REPAIR", "MISSING")):
+            with self.subTest(key=key, replacement=replacement):
+                path.write_text(confirmed.replace(key, replacement))
+                self.assertTrue(self.observe(values, now=151, unit=unit)[0]["active"])
+        path.write_text(confirmed)
+        for changes in ({"LoadState": "not-found"}, {"ExecMainExitTimestampMonotonic": "0"},
+                        {"Result": "start-limit-hit"}, {"InvocationID": "later-invocation"},
+                        {"ExecMainStatus": "0"}, {"Type": "exec"}):
+            self.assertTrue(self.observe({**values, **changes}, now=155, unit=unit)[0]["active"])
+        path.unlink()
+        self.assertEqual(self.observe(values, now=90000, unit=unit)[1], "reminder")
+
     def test_immediate_failure_and_reminders_survive_new_process_state(self):
         state, event = self.observe(observation())
         self.assertEqual(event, "onset")
