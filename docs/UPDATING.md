@@ -83,6 +83,43 @@ image has already applied incompatible persisted configuration, restore the
 matching backup as well. Keep a consistent, numeric-ownership-preserving
 backup before updating; see [DOCKER.md](DOCKER.md).
 
+### A failed startup service after a manual retry
+
+A Telegram reminder can refer to the same startup attempt. In the container
+root shell, compare the failed unit's exit time with the current plan and the
+manager's last completion time. Keep journal output and target names private.
+
+```sh
+getbible status
+getbible update --plan
+systemctl show getbible-image-update.service -p ActiveState -p Result -p ExecMainExitTimestamp
+grep -E '^(UPDATED_AT|STATUS|PENDING_TARGET)=' /var/lib/getbible/state/image-update.conf
+journalctl -u getbible-image-update.service -n 80 --no-pager
+```
+
+Inspect the named pending target first. A retained generation can still answer
+requests after the replacement failed. Resolve the reported cause and review
+the plan again before running `getbible update --retry --yes` for previously
+failed or interrupted targets. If the cause blocked planning or no targets
+failed, review and run `getbible update --all --yes` for full reconciliation.
+Verify zero pending targets, the desired applied version and `current` status.
+
+Manual application leaves systemd's previous exit result intact. Under the
+management lock, the manager captures the failed oneshot's boot identity and
+monotonic exit time. It publishes that evidence as `MANUAL_REPAIR` with the
+verified release only when the final plan confirms every required target.
+The collector can then announce recovery once for that exact failed execution.
+A later failure, a missing service observation, a partial application or a
+matching version alone cannot establish recovery. Use the next fresh health
+sample to confirm the incident cleared. Do not use `systemctl reset-failed`
+as a substitute for successful application.
+
+The completion record is replaced atomically. An interruption can leave
+`updating` displayed with the previous applied release. Inspect the plan
+for interrupted work before retrying. A target that fails its inspection
+between selection and activation stays in the retry list even if it becomes
+readable immediately afterwards.
+
 ## Update the native manager
 
 For an APT installation, refresh the package index and upgrade the manager:

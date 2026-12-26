@@ -52,6 +52,12 @@ wait_image_update() {
     container bash -s -- "$1" "${2:-current}" < "$ROOT/tests/integration/wait-image-update.sh"
 }
 
+snapshot_service_owners() {
+    container /usr/bin/python3 - getbible-query getbible-search getbible-mcp www-data getbible-dashboard \
+        < "$ROOT/tests/integration/image_identities.py"
+    container stat -Lc "%u:%g" /srv/getbible/static.example.test/v2/test/1/1.json /var/log/getbible/mcp.example.test/app/mcp.log
+}
+
 runtime_generations() {
     # shellcheck disable=SC2016
     container bash -Eeuo pipefail -c 'for kind in query search; do
@@ -439,8 +445,7 @@ mcp_protocol > "$TEST_ROOT/mcp-token-call.json"
 mcp_telemetry_check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["request_id"])' "$TEST_ROOT/mcp-token-call.json")" discover_apis
 mcp_service_checks
 container /usr/local/lib/getbible/getbible-identities show > "$TEST_ROOT/identities-before.json"
-container bash -Eeuo pipefail -c 'id getbible-query; id getbible-search; id getbible-mcp; id www-data
-stat -Lc "%u:%g" /srv/getbible/static.example.test/v2/test/1/1.json /var/log/getbible/mcp.example.test/app/mcp.log' > "$TEST_ROOT/owners-before"
+snapshot_service_owners > "$TEST_ROOT/owners-before"
 container bash -Eeuo pipefail -c 'find /var/lib/getbible -name "*.pub" -type f -exec sha256sum {} +' > "$TEST_ROOT/keys-before"
 test -s "$TEST_ROOT/keys-before"
 container touch /var/log/getbible/recreation-sentinel
@@ -459,8 +464,7 @@ compose up -d --wait --wait-timeout 240
 CONTAINER="$(compose ps -q getbible)"
 wait_image_update "$BASE_VERSION"
 container /usr/local/lib/getbible/getbible-identities show > "$TEST_ROOT/identities-after.json"
-container bash -Eeuo pipefail -c 'id getbible-query; id getbible-search; id getbible-mcp; id www-data
-stat -Lc "%u:%g" /srv/getbible/static.example.test/v2/test/1/1.json /var/log/getbible/mcp.example.test/app/mcp.log' > "$TEST_ROOT/owners-after"
+snapshot_service_owners > "$TEST_ROOT/owners-after"
 container bash -Eeuo pipefail -c 'find /var/lib/getbible -name "*.pub" -type f -exec sha256sum {} +' > "$TEST_ROOT/keys-after"
 cmp "$TEST_ROOT/identities-before.json" "$TEST_ROOT/identities-after.json"
 cmp "$TEST_ROOT/owners-before" "$TEST_ROOT/owners-after"
@@ -559,6 +563,58 @@ request search.example.test /v3/test/beginning --fail >/dev/null
 mcp_protocol > /dev/null
 mcp_service_checks
 container /usr/share/getbible/api/docker/healthcheck.sh
+
+# The PR acceptance image uses a published manager. Apply the branch's repair
+# in this disposable failed fixture only, leaving the package upgrade checks
+# above and the next replacement image untouched.
+container /usr/bin/python3 - <<'PY'
+import json
+from pathlib import Path
+import time
+
+incident = Path("/var/lib/getbible/telemetry/service-alerts/getbible-image-update.service.json")
+deadline = time.monotonic() + 30
+while not incident.exists() or not json.loads(incident.read_text())["active"]:
+    if time.monotonic() >= deadline:
+        raise RuntimeError("Failed image did not open a service incident")
+    time.sleep(.2)
+PY
+for repair_file in src/lib/upgrades.sh src/apps/telemetry/getbible_telemetry/{collector,service_alerts}.py; do
+    docker cp "$ROOT/$repair_file" "$CONTAINER:/usr/lib/getbible-api/$repair_file"
+done
+container sed -i '/^ExecStartPre=\/bin\/false$/d' \
+    /usr/lib/getbible-api/src/types/runtime/templates/service.tmpl \
+    /usr/lib/getbible-api/src/systemd/getbible-mcp.service.tmpl
+manager update --all
+container systemctl is-failed --quiet getbible-image-update.service
+container /usr/bin/python3 - "$FAILED_VERSION" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+state = Path("/var/lib/getbible/state/image-update.conf")
+data = dict(line.split("=", 1) for line in state.read_text().splitlines() if "=" in line)
+assert data["STATUS"] == "current" and data["APPLIED_VERSION"] == data["DESIRED_VERSION"] == sys.argv[1]
+unit = "getbible-image-update.service"
+stamp = subprocess.check_output(["systemctl", "show", "-p", "ExecMainExitTimestampMonotonic",
+                                 "--value", unit], text=True).strip()
+assert int(stamp) > 0 and data["MANUAL_REPAIR"].endswith(":" + stamp)
+incident = state.parent.parent / "telemetry/service-alerts" / (unit + ".json")
+deadline = time.monotonic() + 150
+while True:
+    result = json.loads(incident.read_text())
+    if not result["active"]:
+        assert result["last_event"] == "recovered" and result["recovery"] == "manual"
+        break
+    if time.monotonic() >= deadline:
+        raise RuntimeError("The retained failed oneshot still reports an active incident")
+    time.sleep(1)
+PY
+request query.example.test /v3/test/Ge1:1 --fail -H "Authorization: Bearer $TOKEN" >/dev/null
+request search.example.test /v3/test/beginning --fail >/dev/null
+mcp_protocol >/dev/null
 
 # Exercise a versioned history migration with an earlier schema's actual
 # table shape. Existing records and collector positions must remain usable.

@@ -19,9 +19,10 @@ import time
 from typing import Any
 
 
+IMAGE_UNIT = "getbible-image-update.service"
 UNIT = re.compile(r"(?:getbible-[A-Za-z0-9_.@-]+|nginx)\.service")
 PROPERTIES = ("Id", "LoadState", "ActiveState", "SubState", "Type", "Result",
-              "ExecMainCode", "ExecMainStatus", "ExecMainExitTimestampMonotonic",
+              "ExecMainCode", "ExecMainStatus", "ExecMainExitTimestamp", "ExecMainExitTimestampMonotonic",
               "ActiveEnterTimestampMonotonic", "InvocationID")
 
 
@@ -41,9 +42,62 @@ def parse_units(text: str) -> dict[str, dict[str, str]]:
 def failure_message(unit: str, values: dict[str, Any]) -> str:
     result = values.get("Result") or "unknown"
     status = values.get("ExecMainStatus", "unknown")
+    if unit == IMAGE_UNIT:
+        target = values.get("pending_target", "")
+        detail = f" Pending target: {target}." if target else ""
+        when = values.get("ExecMainExitTimestamp") or "unavailable"
+        return (f"{unit}: result={result}, exit status={status}, exit time={when}.{detail} "
+                f"Check getbible update --plan and journalctl -u {unit} -n 80. "
+                "A reminder can refer to the same failed run.")
     return (f"{unit}: result={result}, exit status={status}, "
             f"state={values.get('ActiveState', 'unknown')}/{values.get('SubState', 'unknown')}. "
             f"Inspect journalctl -u {unit} --since '1 hour ago'.")
+
+
+def recovery_message(state: dict[str, Any]) -> str:
+    if state.get("recovery") == "manual":
+        return "A manual update verified every target. systemd still records the earlier failed run."
+    return "A successful execution after the failure has been confirmed."
+
+
+def image_result(directory: Path) -> dict[str, str]:
+    """Read the manager's raw key=value record without executing configuration."""
+    path = directory.parent.parent / "state/image-update.conf"
+    try:
+        return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+    except (OSError, ValueError):
+        return {}
+
+
+def manually_repaired(image: dict[str, str], values: dict[str, Any], incident: dict[str, Any], boot: str) -> bool:
+    """A failed oneshot retains its result after a successful out-of-band retry.
+
+    Require the exact failed execution captured by the manager under the writer
+    lock. A matching release alone might predate this failure.
+    """
+    stamp = values.get("ExecMainExitTimestampMonotonic", "")
+    if not (values.get("LoadState") == "loaded" and values.get("Type") == "oneshot"
+            and values.get("ActiveState") == "failed" and values.get("Result") == "exit-code"
+            and values.get("ExecMainCode") == "1"
+            and re.fullmatch(r"[1-9][0-9]*", str(values.get("ExecMainStatus", "")))
+            and re.fullmatch(r"[1-9][0-9]{0,19}", str(stamp))):
+        return False
+    # A delayed OnFailure or a cached sample must not clear a later incident.
+    invocation = values.get("InvocationID")
+    if values.get("failure_invocation") and values["failure_invocation"] != invocation:
+        return False
+    execution = f"{boot}:{stamp}"
+    # A later update may be in progress. The same historical failed unit
+    # must not reopen an incident already resolved for that exact execution.
+    if not incident.get("active") and incident.get("repaired_exit") == execution:
+        return True
+    if not (image.get("MANUAL_REPAIR") == execution and image.get("STATUS") == "current"
+            and image.get("LAST_ERROR") == "" and image.get("APPLIED_VERSION")
+            and image["APPLIED_VERSION"] == image.get("DESIRED_VERSION")):
+        return False
+    return not incident.get("active") or (
+        incident.get("boot_id") == boot and incident.get("failure_monotonic") == int(stamp) / 1_000_000
+        and (not incident.get("failure_invocation") or incident["failure_invocation"] == invocation))
 
 
 def successful(values: dict[str, Any]) -> float:
@@ -105,8 +159,22 @@ class ServiceIncidents:
             state.setdefault("active", False)
             event = None
             values = values or {}
-            if failed or values.get("ActiveState") == "failed":
+            repaired = False
+            if unit == IMAGE_UNIT and (failed or values.get("ActiveState") == "failed"):
+                image = image_result(self.directory)
+                target = image.get("PENDING_TARGET", "")
+                if image.get("STATUS") in {"failed", "partial"} and re.fullmatch(r"[a-z0-9./-]{1,300}", target):
+                    values = {**values, "pending_target": target}
+                repaired = manually_repaired(image, values, state, boot)
+            if repaired:
+                state["repaired_exit"] = f"{boot}:{values['ExecMainExitTimestampMonotonic']}"
+                if state["active"]:
+                    state.update(active=False, since=None, clear_since=None, recovered_at=now,
+                                 recovery="manual")
+                    event = "recovered"
+            elif failed or values.get("ActiveState") == "failed":
                 first = not state["active"]
+                state.pop("recovery", None)
                 state.update(active=True, clear_since=None, observed_at=now)
                 if values or not state.get("message"):
                     state["message"] = failure_message(unit, values)
@@ -204,7 +272,10 @@ def main() -> int:
     state, event = ServiceIncidents(args.directory).observe(
         args.unit, values, failed=True, now=time.time(), monotonic=time.monotonic(), boot=boot_id(),
         reminder=settings["ALERT_REMINDER_SECONDS"], cooldown=settings["ALERT_COOLDOWN_SECONDS"])
-    if event:
+    if event == "recovered":
+        subprocess.run([args.notify, "info", "getBible recovered: service:" + args.unit,
+                        recovery_message(state)], check=False, timeout=18)
+    elif event:
         subprocess.run([args.notify, "fail", "Service failed: " + args.unit,
                         state["message"] + (" Persistent incident reminder." if event == "reminder" else "")],
                        check=False, timeout=18)
