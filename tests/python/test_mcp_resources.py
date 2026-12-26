@@ -69,6 +69,25 @@ class McpResourcesTests(unittest.TestCase):
                 self.assertEqual(candidate, 256 * self.mib if enabled else 0)
                 self.assertEqual(live, [])
 
+    def test_two_versions_of_each_runtime_plus_mcp_straddle_the_budget_floor(self):
+        self.mcp_domain()
+        for kind in ("query", "search"):
+            for label in ("v2", "v3"):
+                self.fixture.endpoint(f"{kind}.example.test", kind, label)
+        # 1408 MiB steady runtime + 1024 MiB search overlap + 512 MiB
+        # for both MCP generations must fit inside 75% of the budget.
+        for mode in ("native", "docker"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, "cannot fit"):
+                    self.planner.plan(self.fixture.args(mode=mode, budget="3925M"))
+                for budget in ("3926M", "3927M", "4G"):
+                    result = self.planner.plan(self.fixture.args(mode=mode, budget=budget))
+                    self.assertEqual(len(result["endpoints"]), 4)
+                    self.assertEqual(result["mcp_reserve_bytes"], 512 * self.mib)
+                    self.assertGreaterEqual(result["candidate_reserve_bytes"], 1024 * self.mib)
+                    self.assertLessEqual(result["steady_runtime_bytes"] + result["candidate_reserve_bytes"]
+                                         + result["infrastructure_reserve_bytes"], result["budget_bytes"])
+
     def test_actual_ceilings_include_starting_serving_and_draining_generations(self):
         self.mcp_domain()
         live_units = []

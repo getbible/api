@@ -184,6 +184,16 @@ extract_deployment_files() (
 )
 
 BASE_IMAGE="$GETBIBLE_IMAGE_REPOSITORY:$GETBIBLE_IMAGE_TAG"
+# Measure a streaming, reproducible archive proxy without writing an image
+# tarball on the runner. This is not an estimate of registry delta downloads.
+image_bytes="$(docker image inspect --format '{{.Size}}' "$BASE_IMAGE")"
+printf 'disposable-image docker_reported_bytes=%s\n' "$image_bytes"
+if (( $(df -B1 --output=avail / | tail -1) > 2 * image_bytes + 1073741824 )); then
+    archive_bytes="$(docker image save "$BASE_IMAGE" | gzip -1nc | wc -c)"
+    printf 'disposable-image saved_gzip_1_bytes=%s\n' "$archive_bytes"
+else
+    echo 'disposable-image saved_gzip_1_bytes=unavailable (runner disk reserve)'
+fi
 extract_deployment_files "$BASE_IMAGE" "$TEST_ROOT/candidate"
 cmp "$ROOT/compose.yaml" "$TEST_ROOT/candidate/compose.yaml"
 cmp "$ROOT/.env.example" "$TEST_ROOT/candidate/.env"
@@ -206,6 +216,7 @@ container getbible --help >/dev/null
 container getbible.sh --help >/dev/null
 container test ! -d /usr/share/getbible/api/.git
 
+container python3 -I - docker-idle < "$ROOT/tests/performance/deployment.py"
 prepare_fixture_repository
 
 # After fixtures are local, remove the network before endpoint deployment.
@@ -337,7 +348,9 @@ assert plan["memory_budget"]["proposed"] == "auto" and not plan["memory_budget"]
 print(plan["plan_id"])
 PYREALIGN
 )"
-manager resources realign --expected-plan "$REALIGN_PLAN" --apply --json > "$TEST_ROOT/realign-applied.json"
+container env GB_UI=none GB_YES=true GB_VERIFY_PUBLIC=false python3 -I - docker-realignment \
+    getbible resources realign --expected-plan "$REALIGN_PLAN" --apply --json --yes \
+    < "$ROOT/tests/performance/deployment.py" > "$TEST_ROOT/realign-applied.json"
 manager resources realign --json > "$TEST_ROOT/realign-after.json"
 python3 - "$TEST_ROOT/realign-applied.json" "$TEST_ROOT/realign-after.json" <<'PYREALIGN'
 import json, sys
@@ -505,6 +518,7 @@ request query.example.test /v3/test/Ge1:1 --fail -H "Authorization: Bearer $TOKE
     | python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["test_1_1"]["verses"][0]["text"] == "In the beginning God created the heaven and the earth."'
 request search.example.test /v3/test/beginning --fail \
     | python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["query"]["kind"] == "search" and data["results"]'
+container python3 -I - docker-multiversion < "$ROOT/tests/performance/deployment.py"
 runtime_generations > "$TEST_ROOT/image-generations-before"
 container sha256sum /srv/getbible/static.example.test/v2/test/1/1.json > "$TEST_ROOT/static-before"
 

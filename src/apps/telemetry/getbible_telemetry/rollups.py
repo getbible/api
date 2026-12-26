@@ -289,7 +289,14 @@ class Rollups:
             raw.append((cursor, end))
         remaining = RAW_LIMIT
         current = math.floor(time.time() / HOUR) * HOUR
+        unresolved = []
         for left, right in raw:
+            # Empty hours never need a projection. Omit them from every
+            # breakdown, total and series using the same read snapshot.
+            if not self.db.execute("SELECT 1 FROM requests WHERE stamp>=? AND stamp<? LIMIT 1",
+                                   (left, right)).fetchone():
+                continue
+            unresolved.append((left, right))
             # Refresh can prepare only complete, closed hours. Exact boundary
             # fragments and the live hour always remain raw; reporting them as
             # preparing would otherwise create a retry that can never finish.
@@ -303,24 +310,24 @@ class Rollups:
                 raise ReportingPreparing(self.progress())
         if not covered:
             return None
-        return {"start": start, "end": end, "first": first, "last": last, "raw": raw,
+        # Reuse the exact set selected in this snapshot. Re-scanning all
+        # retained hours for every dimension made a short report costlier
+        # as unrelated history grew. Dense windows need a single range seek.
+        ready = ("t.hour>=? AND t.hour<?", [first, last])
+        if len(covered) * HOUR != last - first:
+            ready = ("t.hour IN (SELECT value FROM json_each(?))", [json.dumps(covered)])
+        return {"start": start, "end": end, "ready": ready, "raw": unresolved,
                 "scope": scoped, "endpoint": endpoint, "version": version, "filters": filters}
-
-    @staticmethod
-    def _ready(alias):
-        # Compute eligible hours once. Correlated checks repeat two index
-        # lookups for every dimension value in a high-cardinality report.
-        return (f"{alias}.hour IN (SELECT h.hour FROM reporting_hours h "
-                "WHERE h.hour NOT IN (SELECT hour FROM reporting_dirty))")
 
     def _totals(self, plan):
         from .store import _ERROR
         self.store._deadline()
         where, values = plan["scope"]
+        ready, hours = plan["ready"]
         select = [f"COALESCE(sum(t.{key}),0) AS {key}" for key in SUMS]
         select += ["max(t.max_duration_ms) AS max_duration_ms", "min(t.first_seen) AS first_seen", "max(t.last_seen) AS last_seen"]
         total = dict(self.db.execute("SELECT " + ",".join(select) + " FROM reporting_totals t JOIN reporting_scopes s ON s.id=t.scope_id "
-                     "WHERE t.hour>=? AND t.hour<? AND " + self._ready("t") + " AND " + where, [plan["first"], plan["last"], *values]).fetchone())
+                     "WHERE " + ready + " AND " + where, [*hours, *values]).fetchone())
         for left, right in plan["raw"]:
             raw_where, raw_values = self.store._where(left, right, plan["endpoint"], plan["version"], filters=plan["filters"])
             expressions = {"calls": "count(*)", "bytes": "sum(bytes)", "server_errors": "sum(status>=500)",
@@ -346,8 +353,10 @@ class Rollups:
         from .store import _DIMENSIONS, _MCP_DIMENSIONS, _USAGE, _ERROR, _dimension_sql
         # Use the canonical predicate builder for raw boundaries and its scoped
         # filter contract for the rolled interior; neither can replace a filter.
-        _, _, scoped = self.store._breakdown_spec(dimension, plan["start"], plan["end"], plan["endpoint"], plan["version"], plan["filters"])
+        raw_where, raw_values, scoped = self.store._breakdown_spec(
+            dimension, plan["start"], plan["end"], plan["endpoint"], plan["version"], plan["filters"])
         where, values = plan["scope"]
+        ready, hours = plan["ready"]
         extra = {key: value for key, value in scoped.items() if key not in (plan["filters"] or {}) or (plan["filters"] or {})[key] != value}
         extra_where, extra_values = self._scope_where(filters=extra)
         terms = [where, extra_where]
@@ -368,21 +377,34 @@ class Rollups:
             table = "reporting_values"
             columns = "t.value,t.calls,t.bytes,t.duration_total,t.errors,t.samples,t.label"
             terms.append("t.dimension=?")
-        statement = f"SELECT {columns} FROM {table} t JOIN reporting_scopes s ON s.id=t.scope_id WHERE t.hour>=? AND t.hour<? AND " + self._ready("t") + " AND " + " AND ".join(terms)
-        params = [plan["first"], plan["last"], *values, *extra_values]
+        statement = f"SELECT {columns} FROM {table} t JOIN reporting_scopes s ON s.id=t.scope_id WHERE " + ready + " AND " + " AND ".join(terms)
+        params = [*hours, *values, *extra_values]
         if dimension not in SCOPE:
             params.append(dimension)
-        queries = [statement]
-        for left, right in plan["raw"]:
-            raw_where, raw_values, _ = self.store._breakdown_spec(dimension, left, right, plan["endpoint"], plan["version"], plan["filters"])
-            if dimension == "book":
-                raw = "SELECT CAST(b.value AS TEXT) AS value,count(DISTINCT requests.id) AS calls,sum(bytes) AS bytes,sum(duration_ms) AS duration_total," + f"sum({_ERROR}) AS errors,count(*) AS samples," + "min((SELECT n.value FROM json_each(book_names) n WHERE n.key=CAST(b.value AS TEXT))) AS label FROM requests,json_each(CASE WHEN json_valid(book) AND substr(book,1,1)='[' THEN book ELSE json_array(book) END) b WHERE " + raw_where + " GROUP BY b.value"
-            else:
-                column = _dimension_sql(dimension)
-                raw = f"SELECT {column} AS value,count(*) AS calls,sum(bytes) AS bytes,sum(duration_ms) AS duration_total,sum({_ERROR}) AS errors,count(*) AS samples,NULL AS label FROM requests WHERE " + raw_where + " GROUP BY " + column
-            queries.append(raw)
-            params.extend(raw_values)
-        return " UNION ALL ".join(queries), params, scoped
+        if not plan["raw"]:
+            return statement, params, scoped
+        # One UNION arm per gap can exceed SQLite's compound SELECT limit.
+        # Drive indexed request lookups from disjoint intervals instead.
+        # Only the two outer boundaries can be fractional. Keep their exact
+        # bound parameters in raw_where, avoiding float conversion via JSON.
+        ranges = [(math.floor(left), math.ceil(right)) for left, right in plan["raw"]]
+        source = "json_each(?) AS gap CROSS JOIN requests"
+        predicate = ("requests.stamp>=json_extract(gap.value,'$[0]') AND "
+                     "requests.stamp<json_extract(gap.value,'$[1]') AND " + raw_where)
+        if dimension == "book":
+            source += (" CROSS JOIN json_each(CASE WHEN json_valid(book) AND substr(book,1,1)='[' "
+                       "THEN book ELSE json_array(book) END) b")
+            column = "b.value"
+            value = "CAST(b.value AS TEXT)"
+            calls = "count(DISTINCT requests.id)"
+            label = "min((SELECT n.value FROM json_each(book_names) n WHERE n.key=CAST(b.value AS TEXT)))"
+        else:
+            column = value = _dimension_sql(dimension)
+            calls, label = "count(*)", "NULL"
+        raw = (f"SELECT {value} AS value,{calls} AS calls,sum(bytes) AS bytes,sum(duration_ms) AS duration_total,"
+               f"sum({_ERROR}) AS errors,count(*) AS samples,{label} AS label "
+               f"FROM {source} WHERE {predicate} GROUP BY {column}")
+        return statement + " UNION ALL " + raw, [*params, json.dumps(ranges), *raw_values], scoped
 
     def breakdown(self, dimension, start, end, endpoint=None, version=None, top=20, filters=None, plan=None):
         from .store import _DIMENSIONS, _USAGE
@@ -449,10 +471,11 @@ class Rollups:
         self.store._deadline()
         fields = ("calls", "errors", "server_errors", "mcp_errors", "rate_limited", "bytes", "duration_total", "cache_hits")
         where, values = plan["scope"]
+        ready, hours = plan["ready"]
         rows = self.db.execute("SELECT CAST(t.hour / ? AS INTEGER)*? AS stamp," + ",".join("sum(t." + key + ") AS " + key for key in fields) +
                 ",max(t.max_duration_ms) AS max_duration_ms FROM reporting_totals t JOIN reporting_scopes s ON s.id=t.scope_id "
-                "WHERE t.hour>=? AND t.hour<? AND " + self._ready("t") + " AND " + where + " GROUP BY 1 HAVING sum(t.calls)>0",
-                [bucket, bucket, plan["first"], plan["last"], *values])
+                "WHERE " + ready + " AND " + where + " GROUP BY 1 HAVING sum(t.calls)>0",
+                [bucket, bucket, *hours, *values])
         series = {row["stamp"]: dict(row) for row in rows}
         for left, right in plan["raw"]:
             for row in self.store._series_raw(left, right, bucket, endpoint=endpoint, version=version, filters=filters):

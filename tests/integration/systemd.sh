@@ -406,7 +406,9 @@ print(plan["plan_id"])
 PYREALIGN
 )"
 start_probe
-"$GB" resources realign --memory-budget 6G --expected-plan "$REALIGN_PLAN" --apply --json > /srv/getbible-ci/realign-applied.json
+python3 -I "$ROOT/tests/performance/deployment.py" native-realignment \
+    "$GB" resources realign --memory-budget 6G --expected-plan "$REALIGN_PLAN" --apply --json \
+    > /srv/getbible-ci/realign-applied.json
 stop_probe
 "$GB" resources realign --memory-budget 6G --json > /srv/getbible-ci/realign-after.json
 /usr/bin/python3 - /srv/getbible-ci/realign-applied.json /srv/getbible-ci/realign-after.json <<'PYREALIGN'
@@ -430,6 +432,28 @@ check 'query enforces aligned fixture memory ceiling' 536870912 "$(systemctl sho
 check 'search enforces aligned fixture memory ceiling' 1073741824 "$(systemctl show --property=MemoryMax --value "$(unit search)")"
 check 'query remains ready after hardware alignment' '{"status":"ready"}' "$(request "$Q" /readyz | tr -d '\n')"
 check 'search remains ready after hardware alignment' '{"status":"ready"}' "$(request "$S" /readyz | tr -d '\n')"
+
+# A 1700-MiB plan fits the *target* minima plus overlap (1216 MiB).
+# After reserving 25%, its 1275 MiB cannot admit a candidate alongside
+# the currently serving 1536 MiB. Exercise live admission before saving.
+REALIGN_CONFIG="$(sha256sum /etc/getbible/getbible.conf)"
+REALIGN_QUERY_PID="$(main_pid query)"
+REALIGN_SEARCH_PID="$(main_pid search)"
+start_probe
+if "$GB" resources realign --memory-budget 1700M --apply --json \
+    > /srv/getbible-ci/realign-rejected.json 2> /srv/getbible-ci/realign-rejected.err; then
+    echo 'Hardware alignment ignored the running generations.' >&2
+    exit 1
+fi
+stop_probe
+grep -q 'Candidate admission' /srv/getbible-ci/realign-rejected.err
+check 'rejected budget preserves settings' "$REALIGN_CONFIG" "$(sha256sum /etc/getbible/getbible.conf)"
+check 'rejected budget preserves query generation' "$REALIGN_QUERY" "$(deployment query)"
+check 'rejected budget preserves search generation' "$REALIGN_SEARCH" "$(deployment search)"
+check 'rejected budget preserves query process' "$REALIGN_QUERY_PID" "$(main_pid query)"
+check 'rejected budget preserves search process' "$REALIGN_SEARCH_PID" "$(main_pid search)"
+check 'query serves after rejection' '{"status":"ready"}' "$(request "$Q" /readyz | tr -d '\n')"
+check 'search serves after rejection' '{"status":"ready"}' "$(request "$S" /readyz | tr -d '\n')"
 
 printf '\n== %d production deployment checks passed ==\n' "$PASS"
 
