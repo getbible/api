@@ -40,7 +40,7 @@ regex==2026.12.19
 requests==2.34.2
 rpds-py==2026.9.1
 sse-starlette==4.0.1
-starlette==1.11.1
+starlette==1.11.2
 truststore==0.10.5
 typing-inspection==0.4.5
 typing_extensions==4.16.0
