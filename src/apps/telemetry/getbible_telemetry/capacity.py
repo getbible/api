@@ -15,14 +15,85 @@ GIB = 1024**3
 MIB = 1024**2
 WINDOW = 24 * 3600
 HEADROOM = .25
+SOURCE_PROBLEMS = ("rotation_error", "source_error", "blocked_source")
+SINGLE_PROBLEMS = ("settings_error", "nginx_reopen_failed", "spool_cleanup", "service_alert_error")
+REASONS = {"writer_open", "writer_open_or_lease_unavailable", "lease_unsupported", "permission_denied",
+           "filesystem_error", "source_changed", "source_changed_or_opening", "source_missing",
+           "helper_failed", "not_a_transport_spool", "unknown"}
+
+
+def safe_problems(problems: dict[str, Any]) -> dict[str, Any]:
+    """Keep bounded diagnostic evidence, never paths, exception text or settings.
+
+    Older collectors used absolute filenames as metadata keys. Filter when
+    reading snapshots as well as before persisting new samples.
+    """
+    safe = {}
+    for key, value in problems.items():
+        if not isinstance(value, dict):
+            continue
+        kind = key.partition(":")[0]
+        if kind in SOURCE_PROBLEMS:
+            group = safe.setdefault(kind, {"count": 0, "failures": []})
+            group["count"] += int(finite(value.get("count")) or 1) if key == kind else 1
+            failures = value.get("failures", []) if key == kind else [value]
+            for item in failures[:8]:
+                if len(group["failures"]) >= 8 or not isinstance(item, dict):
+                    break
+                group["failures"].append({k: item[k] for k in ("time", "errno", "offset")
+                                          if finite(item.get(k)) is not None})
+        elif key == "spool_cleanup":
+            cleanup = {k: value[k] for k in ("time", "attempted", "removed", "retained", "awaiting_stability",
+                       "attempted_bytes", "removed_bytes", "retained_bytes") if finite(value.get(k)) is not None}
+            if isinstance(value.get("nginx_reopen_requested"), bool):
+                cleanup["nginx_reopen_requested"] = value["nginx_reopen_requested"]
+            reasons = value.get("reason_counts")
+            if not isinstance(reasons, dict) or not reasons:
+                reasons = {r: None for r in value.get("reasons", []) if isinstance(r, str)}
+            counts = {k: v if finite(v) is not None else None for k, v in reasons.items() if k in REASONS}
+            if value.get("error"):
+                counts.setdefault("helper_failed", None)
+            failures = []
+            for item in value.get("failures", [])[:8]:
+                if not isinstance(item, dict):
+                    continue
+                reason = item.get("reason")
+                entry = {"reason": reason if isinstance(reason, str) and reason in REASONS else "unknown"}
+                if finite(item.get("errno")) is not None:
+                    entry["errno"] = item["errno"]
+                if item.get("operation") in ("open", "set_owner", "restore_owner", "lease", "verify", "unlink"):
+                    entry["operation"] = item["operation"]
+                failures.append(entry)
+            safe[key] = {**cleanup, "reason_counts": counts, "reasons": sorted(counts), "failures": failures}
+        elif key in SINGLE_PROBLEMS:
+            safe[key] = {k: value[k] for k in ("time", "errno") if finite(value.get(k)) is not None}
+            if key == "nginx_reopen_failed":
+                safe[key]["spools_retained"] = True
+    return safe
+
+
+def diagnostic_problems(db) -> dict[str, Any]:
+    """Summarize errors by class without loading every failed source into memory."""
+    problems = {}
+    for kind in SOURCE_PROBLEMS:
+        pattern = kind + ":*"
+        count = db.execute("SELECT count(*) FROM metadata WHERE key GLOB ?", (pattern,)).fetchone()[0]
+        if count:
+            rows = db.execute("SELECT value FROM metadata WHERE key GLOB ? ORDER BY key LIMIT 8", (pattern,))
+            problems[kind] = {"count": count, "failures": [json.loads(row[0]) for row in rows]}
+    for kind in SINGLE_PROBLEMS:
+        row = db.execute("SELECT value FROM metadata WHERE key=?", (kind,)).fetchone()
+        if row:
+            problems[kind] = json.loads(row[0])
+    return safe_problems(problems)
 
 
 def reclamation_status(spool: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
     """Explain retained committed transport independently of unread collection."""
     now = time.time() if now is None else now
     committed = finite(spool.get("consumed_rotated_bytes"))
-    cleanup = spool.get("problems", {}).get("spool_cleanup", {})
-    reasons = cleanup.get("reason_counts") or {reason: None for reason in cleanup.get("reasons", [])}
+    cleanup = safe_problems({"spool_cleanup": spool.get("problems", {}).get("spool_cleanup")}).get("spool_cleanup", {})
+    reasons = cleanup.get("reason_counts", {})
     explanations = {
         "writer_open": "A producer still has a committed spool open; inspect nginx log reopening and idle runtime producers.",
         "writer_open_or_lease_unavailable": "A writer is open or the filesystem refused the safety lease.",
@@ -31,28 +102,52 @@ def reclamation_status(spool: dict[str, Any], *, now: float | None = None) -> di
         "filesystem_error": "The filesystem refused reclamation; inspect the recorded errno and collector journal.",
         "source_changed": "A source changed after collection; it is preserved for another ingestion pass.",
         "source_changed_or_opening": "A source changed or a writer reopened it during reclamation.",
+        "helper_failed": "The reclamation helper failed. Inspect the collector journal.",
     }
     if committed is None:
         state, reason = "unknown", "Committed transport usage has not been measured."
     elif not committed:
-        state, reason = "caught_up", "No committed closed transport spools remain."
-    elif finite(cleanup.get("time")) is not None and now - cleanup["time"] > 60:
+        state, reason = "caught_up", "No ingested transport spools await cleanup."
+    elif not finite(cleanup.get("time")) or cleanup["time"] > now:
+        state, reason = "unknown", "No valid cleanup timestamp. Check the collector release, clock and journal."
+    elif now - cleanup["time"] > 60:
         state, reason = "stale", "The last reclamation attempt is over 60 seconds old; inspect the collector journal."
-    elif cleanup.get("retained") or cleanup.get("error"):
+    elif cleanup.get("retained") or "helper_failed" in reasons:
         state = "blocked"
         reason = " ".join(explanations.get(key, key.replace("_", " ")) for key in reasons)
         reason = reason or "The reclamation helper failed; inspect spool_cleanup and the collector journal."
     else:
-        state, reason = "pending", "Committed closed transport spools await a safe cleanup pass."
+        state, reason = "pending", "Ingested spools await a safe cleanup pass. A writer may still be open."
     return {"state": state, "reason": reason, "attempted_at": cleanup.get("time"),
             "removed_bytes": cleanup.get("removed_bytes"), "retained_bytes": cleanup.get("retained_bytes"),
             "reason_counts": reasons}
+
+
+def cleanup_advice(cleanup: dict[str, Any]) -> dict[str, Any]:
+    return {"status": "investigate_cleanup", "value": None,
+            "reason": "Committed transport occupies the allowance but is already ingested. "
+                      + cleanup["reason"] + " Inspect spool_cleanup before increasing the budget."}
 
 
 def finite(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if math.isfinite(value) and value >= 0 else None
+
+
+def fresh(timestamp: Any, now: float) -> bool:
+    stamp = finite(timestamp)
+    return bool(stamp and 0 <= now - stamp <= 60)
+
+
+def transport_advice(problems: dict[str, Any]) -> dict[str, Any] | None:
+    if "rotation_error" in problems or "nginx_reopen_failed" in problems:
+        return {"status": "investigate_rotation", "value": None,
+                "reason": "Check log rotation, available disk space and nginx reopening before changing the limit."}
+    if "settings_error" in problems:
+        return {"status": "investigate_settings", "value": None,
+                "reason": "The collector kept its prior settings. Inspect the effective telemetry configuration."}
+    return None
 
 
 def incident_update(state: dict[str, Any], value: float, limit: float, *, now: float,
@@ -117,6 +212,7 @@ class CapacityTracker:
 
     def observe(self, sample: dict[str, Any], spool: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
+        problems = safe_problems(spool.get("problems", {}))
         old = self.history.get("previous", {})
         elapsed = now - old.get("stamp", now)
         # Missing time is not reported as either healthy or saturated time.
@@ -183,21 +279,27 @@ class CapacityTracker:
             current.append(row)
         rates = {"producer_bytes_per_second": None, "collector_bytes_per_second": None,
                  "backlog_growth_bytes_per_second": None, "collector_records_per_second": None}
-        same_instance = old.get("instance") == spool.get("collector_instance")
-        if duration and same_instance:
-            committed = spool.get("committed_bytes", 0) - old.get("committed_bytes", 0)
-            records = spool.get("committed_records", 0) - old.get("committed_records", 0)
-            growth = spool.get("unread_bytes", 0) - old.get("unread_bytes", 0)
+        counters = ("committed_bytes", "committed_records", "unread_bytes", "compressed_pending_bytes")
+        same_instance = bool(spool.get("collector_instance")) and old.get("instance") == spool.get("collector_instance")
+        continuous = duration and same_instance and all(
+            finite(snapshot.get(key)) is not None for snapshot in (spool, old) for key in counters)
+        if continuous:
+            committed = spool["committed_bytes"] - old["committed_bytes"]
+            records = spool["committed_records"] - old["committed_records"]
+            growth = spool["unread_bytes"] - old["unread_bytes"]
             if committed >= 0 and records >= 0:
                 rates.update(collector_bytes_per_second=committed / duration,
                              collector_records_per_second=records / duration,
                              backlog_growth_bytes_per_second=growth / duration)
                 if not spool.get("compressed_pending_bytes") and not old.get("compressed_pending_bytes"):
                     rates["producer_bytes_per_second"] = max(0, committed + growth) / duration
-        pending = bool(spool.get("unread_files"))
-        since = old.get("backlog_since") if duration and old.get("backlog_since") is not None else now
+        backlog = [finite(spool.get(k)) for k in ("unread_files", "unread_bytes", "compressed_pending_bytes")]
+        pending = any(backlog)
+        since = old.get("backlog_since") if continuous and old.get("backlog_since") is not None else now
         since = since if pending else None
         observations = self.history.setdefault("rates", [])
+        if not continuous:
+            observations.clear()
         observations[:] = [row for row in observations if now - 300 <= row["stamp"] <= now]
         observations.append({"stamp": now, **rates})
         # Bounded at the default five-second sampling interval; faster custom
@@ -209,24 +311,28 @@ class CapacityTracker:
         backlog_age = now - since if since is not None else 0
         collecting = rates["collector_bytes_per_second"]
         growth = rates["backlog_growth_bytes_per_second"]
-        state = "unknown" if collecting is None else "caught_up" if not pending else (
+        state = "unknown" if collecting is None or None in backlog else "caught_up" if not pending else (
             "stalled" if collecting == 0 and backlog_age >= 60 else "falling_behind" if growth and growth > 0 and backlog_age >= 60 else "catching_up")
         for row in current:
             if row["id"] == "telemetry_spool" and state in {"stalled", "falling_behind"}:
                 row["recommendation"] = {"status": "investigate_collection", "value": None,
                     "reason": "The backlog is not clearing. A larger spool only delays exhaustion; inspect collection throughput and blocked sources first."}
+            elif row["id"] == "telemetry_spool":
+                row["recommendation"] = transport_advice(problems) or row["recommendation"]
         result = {"sampled_at": now, "window_seconds": WINDOW, "headroom_fraction": HEADROOM,
                   "limits": current, "collection": {"state": state, "backlog_observed_seconds": backlog_age,
+                  "active_bytes": spool.get("active_bytes"), "active_files": spool.get("active_files"),
+                  "rotated_spool_bytes": spool.get("rotated_spool_bytes"),
+                  "pending_archive_bytes": spool.get("pending_archive_bytes"),
                   "unread_bytes": spool.get("unread_bytes"), "unread_files": spool.get("unread_files"),
                   "budgeted_spool_bytes": usage, "retained_archive_bytes": spool.get("retained_archive_bytes"),
                   "consumed_rotated_bytes": spool.get("consumed_rotated_bytes"),
                   "reclamation": reclamation_status(spool, now=now),
                   "compressed_pending_bytes": spool.get("compressed_pending_bytes"), "rate_window_seconds": 300,
-                  "rate_samples": len(observations), **rates}, "problems": spool.get("problems", {}),
+                  "rate_samples": len(observations), **rates}, "problems": problems,
                   "note": "Suggested values use observed peak / 0.75. Capped demand is a lower bound, not an ideal-value guarantee. No setting is changed automatically."}
         self.history["previous"] = {"stamp": now, "instance": spool.get("collector_instance"),
-            "committed_bytes": spool.get("committed_bytes", 0), "committed_records": spool.get("committed_records", 0),
-            "unread_bytes": spool.get("unread_bytes", 0), "compressed_pending_bytes": spool.get("compressed_pending_bytes", 0),
+            **{key: spool.get(key) for key in counters},
             "backlog_since": since, "above": {row["id"]: row.get("usage_fraction", 0) >= .9 for row in current}}
         self.store.set_metadata("capacity_internal:history", self.history)
         self.store.set_metadata("capacity", result)
@@ -236,11 +342,8 @@ class CapacityTracker:
     def _recommend(row: dict[str, Any], sample: dict[str, Any], spool: dict[str, Any],
                    *, now: float | None = None) -> dict[str, Any]:
         if row["id"] == "telemetry_spool":
-            if spool.get("consumed_rotated_bytes", 0) > spool.get("spool_max_bytes", GIB) * .25:
-                cleanup = reclamation_status(spool, now=now)
-                return {"status": "investigate_cleanup", "value": None,
-                        "reason": "Committed transport occupies the allowance but is already ingested. "
-                                  + cleanup["reason"] + " Inspect spool_cleanup before increasing the budget."}
+            if (finite(spool.get("consumed_rotated_bytes")) or 0) > spool.get("spool_max_bytes", GIB) * .25:
+                return cleanup_advice(reclamation_status(spool, now=now))
             seconds = row.get("sizing_observed_seconds", 0)
             samples = row.get("sizing_samples", 0)
         else:
@@ -272,7 +375,7 @@ class CapacityTracker:
                         "reason": "An increased container memory limit needs confirmed host headroom; reserve at least half of currently available host memory."}
         return {"status": "adequate" if desired <= row["effective_limit"] else "suggested",
                 "value": round(desired, 2), "reason": "Observed 24-hour peak with 25% headroom; never automatically lowers the current allowance."
-                    + (" Already committed closed transport is excluded from sizing demand."
+                    + (" Already ingested rotated transport is excluded from sizing demand."
                        if row["id"] == "telemetry_spool" else ""),
                 "assumptions": "Observed demand may be censored by current limits. Confirm workload and physical/provider capacity before applying."}
 
@@ -289,13 +392,22 @@ def capacity_report(store, *, now: float | None = None) -> dict[str, Any]:
     incident_state = json.loads(incidents[0]) if incidents else {}
     result["incidents"] = [{"id": key, **value} for key, value in incident_state.items()
                            if isinstance(value, dict) and value.get("active")]
-    result["age_seconds"] = max(0, now - result["sampled_at"])
-    result["stale"] = result["age_seconds"] > 60
+    stamp = finite(result.get("sampled_at"))
+    result["age_seconds"] = now - stamp if stamp and stamp <= now else None
+    result["stale"] = not fresh(stamp, now)
     result["state"] = "stale" if result["stale"] else "observed"
+    result["problems"] = safe_problems(result.get("problems", {}))
+    collection = result.setdefault("collection", {})
+    # A cleanup sample can expire between capacity snapshots.
+    if not result["stale"]:
+        collection["reclamation"] = reclamation_status(
+            {**collection, "problems": result.get("problems", {})}, now=now)
+        for row in result.get("limits", []):
+            if row.get("recommendation", {}).get("status") == "investigate_cleanup":
+                row["recommendation"] = cleanup_advice(collection["reclamation"])
     if result["stale"]:
-        collection = result.setdefault("collection", {})
         collection["state"] = "stale"
-        collection["reclamation"] = {**collection.get("reclamation", {}), "state": "stale",
+        collection["reclamation"] = {"state": "stale",
                                      "reason": "Collection is not providing current reclamation observations."}
         for item in result.get("limits", []):
             item["recommendation"] = {"status": "stale", "value": None, "reason": "Collection is not providing current observations."}

@@ -61,6 +61,12 @@ if [[ -z "$previous" && "$arch" == amd64 ]]; then
     exit 1
 fi
 
+verify_spool_check() {
+    local installed=/usr/lib/getbible-api/scripts/check-spools.sh
+    [[ -x "$installed" ]]
+    cmp -- scripts/check-spools.sh "$installed"
+}
+
 if "$candidate"; then
     prior=-
     if [[ -n "$previous" ]]; then
@@ -70,6 +76,7 @@ if "$candidate"; then
         prior=${prior_files[0]}
     fi
     sudo env GB_CI_DISPOSABLE_HOST=1 tests/packaging/deb.sh "$prior" "$deb"
+    verify_spool_check
     exit 0
 fi
 
@@ -93,4 +100,5 @@ fi
 [[ "$(dpkg-query -W -f='${Architecture}' "$name")" == all ]]
 [[ "$(/usr/bin/getbible-api --version)" == "$version" ]]
 [[ "$(< /usr/lib/getbible-api/DEBIAN_REVISION)" == "$GITHUB_SHA" ]]
+verify_spool_check
 sudo /usr/bin/getbible-api list

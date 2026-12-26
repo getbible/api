@@ -240,6 +240,42 @@ telemetry database.
 
 ## Capacity incidents and collector backlog
 
+### Check a Docker installation
+
+From the original Compose directory on the Docker host, run the
+[read-only spool check](../scripts/check-spools.sh) with Bash. Use
+`bash /usr/lib/getbible-api/scripts/check-spools.sh` if the signed
+manager package is installed on that host. For a Docker-only host, copy
+`scripts/check-spools.sh` from the reviewed source archive into that
+directory and run `bash check-spools.sh`. Both distributions include
+the script from 3.8.0 onward. You can inspect an older deployment without
+installing a new manager. The check requires Docker Compose v2, existing
+Docker access, GNU coreutils and jq 1.6 or newer.
+
+The check compares two observations 65 seconds apart. It reads release
+records, checks the telemetry service and runs the capacity reader under
+the dashboard account. It also measures free space for logs, history,
+backups and local Docker storage. These may share a filesystem. Never sum
+the free space figures. On a remote Docker connection, inspect Docker
+storage directly on the host. The script leaves that value unknown.
+
+| Exit | Interpretation |
+| --- | --- |
+| 0 | Both observations were complete and advanced. Inspect the values to determine whether the incident persists. |
+| 1 | The script could not verify a single stable service or complete the inspection safely. |
+| 2 | Evidence is incomplete. Older collectors can lack fields, or the samples may be stale or repeated. |
+
+Keep the JSON private. It excludes paths, hostnames, raw exceptions, journal
+entries, configuration contents and container IDs. A manager version can
+differ from the applied version after an update failure. A collector can
+retain an older version label when its implementation is unchanged. Check
+the [application status](DOCKER.md) separately. Before backing up or pulling
+an image, confirm adequate space on the affected filesystems. Verify a
+decline in retained bytes, reclaimed disk space, continued ingestion and
+a Telegram recovery before closing an incident.
+
+### Interpret capacity evidence
+
 Run `getbible capacity` or `getbible capacity --json` (root), or open the dashboard's
 Resources capacity panel. A spool alert is a capacity incident, not permission
 to delete unread logs. Inspection separates unread bytes/files, budgeted transport
@@ -256,9 +292,15 @@ reminder or sustained recovery rather than resending an unchanged message at
 every short cooldown. Missing/stale measurements never imply recovery. Inspect
 open incidents and the collector journal when capacity is still saturated.
 
-If unread bytes are zero while committed closed transport occupies the allowance,
-ingestion has caught up and reclamation needs attention. The capacity report shows
-these bytes separately and labels reclamation as pending, blocked or stale. The
+An older Telegram alert may round a partial record down to 0.0 MiB or call
+an ingested archive closed while a writer still holds it. Compare two fresh
+`getbible capacity --json` samples over at least a minute. Check `sampled_at`,
+`collection.unread_bytes`, `unread_files` and `compressed_pending_bytes` together.
+Only when all three counts are zero does the sample show no ingestion backlog.
+`consumed_rotated_bytes` measures committed data still on disk. It does not
+prove writer closure. Check free space on both log and history filesystems,
+and compare cleanup timestamps, counts and retained bytes across batches.
+Missing, future or stale timestamps cannot establish recovery. The
 last `spool_cleanup` observation records attempted/removed/retained bytes, reason
 counts and bounded failure details including errno. An open writer points to a
 producer that has not closed its rotated file; inspect nginx reopen failures.
@@ -272,13 +314,38 @@ with `getbible capacity --json` and `journalctl -u getbible-telemetry --since '1
 Safe cleanup retries automatically; do not delete a transport file merely because
 the unread count is zero, since a producer may still append to it.
 
+Use `collection.active_bytes` and `active_files` to identify live transport.
+The budget adds those active bytes, `rotated_spool_bytes` and
+`pending_archive_bytes`. Unread and already ingested counts describe
+overlapping subsets of this total. An empty or unavailable log mount
+requires independent verification.
+
+The dashboard, capacity command and reporting summaries omit paths and
+raw exception messages from collection diagnostics. `problems.rotation_error`
+reports the number of affected files and up to eight examples with timestamps
+and available OS error numbers. Check free space, permissions and the nginx
+PID file. `problems.settings_error` means an invalid or unreadable reload
+left the previous settings active. Correct the configuration at its source.
+The collector retries settings every 30 seconds. A successful retry clears
+the respective error. For file-level evidence, inspect
+`getbible-telemetry storage` locally under the operator account and never
+publish its unfiltered output.
+
+The collector alternates active and archived work, including after a slow
+transaction. Immediate catch-up passes reuse file discovery for at most one
+second while checking each file again at read time. Reclamation examines
+up to 512 cursor records per pass and sends at most 32 stable candidates
+to the helper. It verifies committed offsets, unchanged file identity and
+a Linux read lease before removing any file. A blocked writer or unavailable
+lease leaves the file in place.
+
 Recommendations use measured demand/high-water usage, saturation observations and
 available headroom, and explain their headroom assumptions. A growing or stalled
 unread backlog requires fixing collection before relying on a larger spool
 allowance. Advice is withheld when evidence/headroom is insufficient; no limit is
 automatically raised and no unread history is discarded to silence an alarm.
-Transport sizing uses the peak active/pending demand after subtracting committed
-closed spools; the total occupied high-water remains visible as pressure evidence.
+Transport sizing uses the peak active/pending demand after subtracting ingested
+rotated spools; the total occupied high-water remains visible as pressure evidence.
 Older observations that lack this distinction do not justify an increased
 allowance: sizing waits for at least 60 observed seconds and six new samples.
 Configured values controlled by deployment environment or host cgroups are shown

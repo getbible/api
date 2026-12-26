@@ -847,7 +847,9 @@ class TelemetryStore:
             yield {"endpoint": row["endpoint"], "request_id": row["request_id"], "stamp": row["stamp"],
                    "edge": json.loads(row["edge_json"] or "null"), "runtime": json.loads(row["runtime_json"] or "null")}
 
-    def storage(self) -> dict[str, Any]:
+    def storage(self, *, private: bool = False) -> dict[str, Any]:
+        from .capacity import SOURCE_PROBLEMS, SINGLE_PROBLEMS, diagnostic_problems, safe_problems
+
         self._deadline()
         sizes = {suffix or "database": self._size(str(self.path) + suffix) for suffix in ("", "-wal", "-shm")}
         page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
@@ -858,10 +860,26 @@ class TelemetryStore:
         bounds = self.db.execute("SELECT (SELECT min(stamp) FROM requests), "
                                  "(SELECT max(stamp) FROM requests)").fetchone()
         gaps = [dict(row) for row in self.db.execute("SELECT * FROM retention ORDER BY id DESC LIMIT 100")]
+        query = "SELECT key,value FROM metadata WHERE key NOT GLOB 'source_eof:*' AND key NOT GLOB 'capacity_internal:*'"
+        if not private:
+            query += "".join(f" AND key NOT GLOB '{kind}:*'" for kind in SOURCE_PROBLEMS)
+        metadata = {row[0]: json.loads(row[1]) for row in self.db.execute(query)}
+        if not private:
+            # Retention is part of every dashboard summary. Avoid leaking
+            # filesystem paths from old persisted records and raw exceptions.
+            for key in SINGLE_PROBLEMS:
+                metadata.pop(key, None)
+            for key, value in diagnostic_problems(self.db).items():
+                metadata[key + ":summary" if key in SOURCE_PROBLEMS else key] = value
+            for key in ("collector", "capacity"):
+                if isinstance(metadata.get(key), dict):
+                    metadata[key]["problems"] = safe_problems(metadata[key].get("problems", {}))
+            for gap in gaps:
+                if gap["reason"] == "source_replaced_or_truncated":
+                    gap["detail"] = "Source replaced or truncated. Unread data may have been lost before collection."
         return {"bytes": sum(sizes.values()), "files": sizes, "active_bytes": (pages-free)*page_size,
                 "reusable_bytes": free*page_size, "first_request": bounds[0], "last_request": bounds[1],
-                "retention_events": gaps,
-                "metadata": {row[0]: json.loads(row[1]) for row in self.db.execute("SELECT key,value FROM metadata WHERE key NOT LIKE 'source_eof:%' AND key NOT LIKE 'capacity_internal:%'")}}
+                "retention_events": gaps, "metadata": metadata}
 
     @staticmethod
     def _size(path: str) -> int:

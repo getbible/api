@@ -133,7 +133,9 @@ def main(argv: list[str] | None = None) -> int:
             from .capacity import capacity_report
             result = capacity_report(store)
         elif args.action == "storage":
-            result = store.storage()
+            # The explicit local operator command retains private paths for
+            # diagnosis. Dashboard summaries always use redacted metadata.
+            result = store.storage(private=True)
         elif args.action == "endpoints":
             result = store.endpoints()
         else:
