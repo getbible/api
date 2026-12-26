@@ -28,7 +28,7 @@ from .health import HealthInspector
 from .store import TelemetryStore
 from .settings import SETTING_NAMES, numeric_setting
 from .capacity import CapacityTracker, incident_update
-from .service_alerts import ServiceIncidents, boot_id
+from .service_alerts import ServiceIncidents, boot_id, recovery_message
 
 
 def read_settings(path: str) -> dict[str, int]:
@@ -621,8 +621,7 @@ class Collector:
                     reminder=self.alert_settings["ALERT_REMINDER_SECONDS"], legacy=alerts.get(key))
                 alerts[key] = current
                 if event == "recovered":
-                    self._notify("info", "getBible recovered: " + key,
-                                 "A successful execution after the failure has been confirmed.")
+                    self._notify("info", "getBible recovered: " + key, recovery_message(current))
                 elif event:
                     self._notify("fail", "Service failed: " + unit, current["message"]
                                  + (" Persistent incident reminder." if event == "reminder" else ""))

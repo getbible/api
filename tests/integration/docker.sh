@@ -546,6 +546,58 @@ mcp_protocol > /dev/null
 mcp_service_checks
 container /usr/share/getbible/api/docker/healthcheck.sh
 
+# The PR acceptance image uses a published manager. Apply the branch's repair
+# in this disposable failed fixture only, leaving the package upgrade checks
+# above and the next replacement image untouched.
+container /usr/bin/python3 - <<'PY'
+import json
+from pathlib import Path
+import time
+
+incident = Path("/var/lib/getbible/telemetry/service-alerts/getbible-image-update.service.json")
+deadline = time.monotonic() + 30
+while not incident.exists() or not json.loads(incident.read_text())["active"]:
+    if time.monotonic() >= deadline:
+        raise RuntimeError("Failed image did not open a service incident")
+    time.sleep(.2)
+PY
+for repair_file in src/lib/upgrades.sh src/apps/telemetry/getbible_telemetry/{collector,service_alerts}.py; do
+    docker cp "$ROOT/$repair_file" "$CONTAINER:/usr/lib/getbible-api/$repair_file"
+done
+container sed -i '/^ExecStartPre=\/bin\/false$/d' \
+    /usr/lib/getbible-api/src/types/runtime/templates/service.tmpl \
+    /usr/lib/getbible-api/src/systemd/getbible-mcp.service.tmpl
+manager update --all
+container systemctl is-failed --quiet getbible-image-update.service
+container /usr/bin/python3 - "$FAILED_VERSION" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+state = Path("/var/lib/getbible/state/image-update.conf")
+data = dict(line.split("=", 1) for line in state.read_text().splitlines() if "=" in line)
+assert data["STATUS"] == "current" and data["APPLIED_VERSION"] == data["DESIRED_VERSION"] == sys.argv[1]
+unit = "getbible-image-update.service"
+stamp = subprocess.check_output(["systemctl", "show", "-p", "ExecMainExitTimestampMonotonic",
+                                 "--value", unit], text=True).strip()
+assert int(stamp) > 0 and data["MANUAL_REPAIR"].endswith(":" + stamp)
+incident = state.parent.parent / "telemetry/service-alerts" / (unit + ".json")
+deadline = time.monotonic() + 150
+while True:
+    result = json.loads(incident.read_text())
+    if not result["active"]:
+        assert result["last_event"] == "recovered" and result["recovery"] == "manual"
+        break
+    if time.monotonic() >= deadline:
+        raise RuntimeError("The retained failed oneshot still reports an active incident")
+    time.sleep(1)
+PY
+request query.example.test /v3/test/Ge1:1 --fail -H "Authorization: Bearer $TOKEN" >/dev/null
+request search.example.test /v3/test/beginning --fail >/dev/null
+mcp_protocol >/dev/null
+
 # Exercise a versioned history migration with an earlier schema's actual
 # table shape. Existing records and collector positions must remain usable.
 container systemctl stop getbible-telemetry.service getbible-logrotate.timer getbible-logrotate.service

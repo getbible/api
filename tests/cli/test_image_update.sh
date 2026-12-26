@@ -62,11 +62,38 @@ if update_image >/dev/null; then echo 'Management failure was hidden' >&2; exit 
 [[ "$(wc -l < "$calls")" == 4 ]]
 grep -qx 'mcp/mcp.example.test' "$calls"
 grep -qx 'runtime/query.example.test/v2' "$calls"
+[[ "$(cfg_get "$(update_image_state)" PENDING_TARGET)" == management ]]
+# A direct manual retry does not rewrite systemd's failed result. Record the
+# failed execution only after the real planner verifies the complete inventory.
+GB_SYSTEMCTL="$TEST_ROOT/systemctl"
+cat > "$GB_SYSTEMCTL" <<'SYSTEMCTL'
+#!/usr/bin/env bash
+[[ "$1" == show && "$2" == getbible-image-update.service ]] || exit 1
+printf 'ActiveState=failed\nResult=exit-code\nExecMainExitTimestampMonotonic=100000000\n'
+SYSTEMCTL
+chmod +x "$GB_SYSTEMCTL"
+sd_available() { return 0; }
+[[ -z "$(GB_IMAGE_UPDATE_WAIT=true upgrade_failed_image_run)" ]]
+[[ -z "$(GB_SYSTEMCTL=/bin/false upgrade_failed_image_run)" ]]
 FAIL=''; : > "$calls"
-update_image >/dev/null
+upgrade_cli --all >/dev/null
+[[ "$(cfg_get "$(update_image_state)" MANUAL_REPAIR)" == "$(cat /proc/sys/kernel/random/boot_id):100000000" ]]
+[[ -z "$(cfg_get "$(update_image_state)" PENDING_TARGET)" ]]
+sd_available() { return 1; }
 [[ "$(cat "$calls")" == management ]]
 [[ "$(cfg_get "$(update_image_state)" STATUS)" == current && "$(cfg_get "$(update_image_state)" APPLIED_VERSION)" == 3.0.0 ]]
 [[ -z "$(cfg_get "$(update_image_state)" LAST_ERROR)" ]]
+# Simulate failure of the last write after a new version was staged. The old
+# version and updating state must still be visible, never a torn success.
+cfg_set "$(update_image_state)" STATUS updating
+(
+    original="$(declare -f cfg_set)"
+    eval "${original/cfg_set/cfg_set_saved}"
+    cfg_set() { [[ "$2" != MANUAL_REPAIR ]] && cfg_set_saved "$@"; }
+    if upgrade_image_result "$(update_image_state)" 4.0.0 current 0 0 '' ''; then exit 1; fi
+)
+[[ "$(cfg_get "$(update_image_state)" STATUS)" == updating ]]
+[[ "$(cfg_get "$(update_image_state)" APPLIED_VERSION)" == 3.0.0 ]]
 # An interrupted global marker reconciles journalled targets, not every worker.
 cfg_set "$(update_image_state)" STATUS updating
 : > "$calls"

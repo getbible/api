@@ -308,20 +308,67 @@ upgrade_apply_target() {
     esac
 }
 
+# Capture a real failed oneshot before application. A subsequent failure has a
+# different kernel timestamp. Unavailable service state cannot prove recovery.
+upgrade_failed_image_run() {
+    local snapshot boot stamp
+    [[ "${GB_IMAGE_UPDATE_WAIT:-false}" != true ]] || return 0
+    declare -F sd_available >/dev/null && sd_available || return 0
+    snapshot="$(timeout 3 "$GB_SYSTEMCTL" show getbible-image-update.service --no-pager \
+        --property=ActiveState,Result,ExecMainExitTimestampMonotonic 2>/dev/null)" || return 0
+    grep -Fxq 'ActiveState=failed' <<< "$snapshot" && grep -Fxq 'Result=exit-code' <<< "$snapshot" || return 0
+    stamp="$(sed -n 's/^ExecMainExitTimestampMonotonic=//p' <<< "$snapshot")"
+    [[ "$stamp" =~ ^[1-9][0-9]*$ ]] || return 0
+    read -r boot < /proc/sys/kernel/random/boot_id || return 0
+    printf '%s:%s\n' "$boot" "$stamp"
+}
+
+# Publish status, applied version and recovery evidence together. A failure
+# before the final rename must leave the previous version visibly updating.
+upgrade_image_result() (
+    local state="$1" version="$2" desired="$3" failed="$4" pending="$5" plan="$6" repair="$7"
+    local staged target='' error=''
+    staged="$(mktemp "$state.result.XXXXXXXX")" || return 1
+    trap 'rm -f -- "$staged" "$staged.tmp.$$"' EXIT
+    cp -p -- "$state" "$staged" || return 1
+    if [[ "$desired" == current ]]; then
+        cfg_set "$staged" APPLIED_VERSION "$version" || return 1
+    else
+        repair=''
+        target="$("$GB_PYTHON" -c '
+import json, sys
+rows = [r for r in json.load(open(sys.argv[1]))["targets"] if r["required"]]
+print(next((r["id"] for r in rows if r["outcome"] == "failed"), rows[0]["id"] if rows else ""))
+' "$plan")" || return 1
+        error="$pending target(s) remain pending; $failed selected target(s) failed. ${target:+Inspect $target. }Run getbible update --plan."
+    fi
+    cfg_set "$staged" UPDATED_AT "$(gb_timestamp)" && cfg_set "$staged" STATUS "$desired" &&
+        cfg_set "$staged" LAST_ERROR "$error" && cfg_set "$staged" PENDING_TARGET "$target" &&
+        cfg_set "$staged" MANUAL_REPAIR "$repair" && mv -f -- "$staged" "$state"
+)
+
 upgrade_apply_selection() {
     local plan="$1" selection="$2" force="$3" id before after fingerprint result=0 failed=0 pending state version desired detail domain reviewed
-    local complete_scope="${4:-true}"
+    local complete_scope="${4:-true}" repair=''
     local GB_LOCAL_APPLY=true
     before="$(gb_tmpdir)/upgrade-before.json"; after="$(gb_tmpdir)/upgrade-after.json"
     version="$(cat "$GB_REPO_DIR/VERSION")" || return 1
     state="$(update_image_state)"
     if gb_is_docker && [[ "$GB_DRY_RUN" != true ]]; then
-        cfg_set "$state" DESIRED_VERSION "$version" && cfg_set "$state" STATUS updating || return 1
+        repair="$(upgrade_failed_image_run)" || return 1
+        cfg_set "$state" STATUS updating && cfg_set "$state" DESIRED_VERSION "$version" || return 1
     fi
     while IFS= read -r id; do
         [[ -n "$id" ]] || continue
         if [[ "$GB_DRY_RUN" == true ]]; then gb_log "Would upgrade $id (force=$force)."; continue; fi
-        upgrade_describe "$id" > "$before" || { failed=$((failed + 1)); continue; }
+        if ! upgrade_describe "$id" > "$before"; then
+            failed=$((failed + 1))
+            detail='Pre-update inspection failed; inspect getbible update --plan before retrying.'
+            upgrade_helper row --target "$id" --error "$detail" > "$before" || return 1
+            upgrade_helper record --row "$before" --outcome failed --owner "$$" --detail "$detail" || return 1
+            tg_notify fail "Upgrade target incomplete: $id" "$detail"
+            continue
+        fi
         fingerprint="$("$GB_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["desired_fingerprint"])' "$before")" || return 1
         reviewed="$("$GB_PYTHON" -c 'import json,sys; p=json.load(open(sys.argv[1])); print(next(r["desired_fingerprint"] for r in p["targets"] if r["id"]==sys.argv[2]))' "$plan" "$id")" || return 1
         if [[ "$fingerprint" != "$reviewed" ]]; then
@@ -373,12 +420,7 @@ upgrade_apply_selection() {
     (( pending == 0 )) || desired=partial
     (( failed == 0 )) || desired=failed
     if gb_is_docker; then
-        cfg_set "$state" UPDATED_AT "$(gb_timestamp)" && cfg_set "$state" STATUS "$desired" || return 1
-        if [[ "$desired" == current ]]; then
-            cfg_set "$state" APPLIED_VERSION "$version" && cfg_set "$state" LAST_ERROR '' || return 1
-        else
-            cfg_set "$state" LAST_ERROR "$pending target(s) remain pending; $failed selected target(s) failed. Inspect getbible update --plan." || return 1
-        fi
+        upgrade_image_result "$state" "$version" "$desired" "$failed" "$pending" "$plan" "$repair" || return 1
     fi
     gb_log "Upgrade result: $desired; $pending target(s) pending; $failed selected target(s) failed."
     (( failed == 0 )) || return 1
