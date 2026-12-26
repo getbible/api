@@ -261,6 +261,44 @@ telemetry spool is not necessarily closed: `getbible capacity --json` reports
 the reclamation reason before any safe removal. Keep unread files and files
 with writable descriptors intact.
 
+## Measuring reporting cost
+
+On a **disposable host** with free space for a temporary database, start with
+a small synthetic history. Increase the number of rows only after checking
+available space and the database, WAL and temporary file sizes. The default
+nine-million-request fixture can require many GiB. Do not run it on a live
+installation or use its history as a fixture.
+
+```sh
+python3 tests/performance/reporting.py --rows-per-day 1000 --days 30
+python3 tests/performance/reporting.py --rows-per-day 10000 --days 30 --repeat 3
+```
+
+Both runs cover Live (900 seconds), 24 hours, seven days and 30 days while
+another connection ingests requests. Each report ends at a fixed boundary
+before the new writes so its expected totals are deterministic. Check
+`ok`, failures, late joins and ingestion progress before comparing timings.
+Reader CPU seconds exclude the ingest thread. Elapsed seconds include waits.
+Process peak RSS includes fixture creation, backfill, reads and writes together.
+History file sizes include the database, WAL and shared memory at the end of
+backfill. These are separate from transport spools, backup space and image
+layers. Repeat each revision under equivalent limits, storage and competing
+load. Keep the per-report timeout fixed.
+
+A sparse history can contain hundreds of gaps. Reports reuse just the ready
+hours in the requested snapshot, skip gaps with no records and read late or
+partial intervals directly from canonical history. This avoids SQLite's limit
+on compound queries and preserves exact distinct counts across intervals.
+Existing schema 3 data needs no conversion. An older release that fails with
+`too many terms in compound SELECT` can use a shorter window until the
+updated reporting code is installed and applied. Keep the existing history.
+
+The planner tests check allocation at the admission boundary. A plan that
+fits the desired ceilings can still be blocked during replacement if live
+workers and the candidate cannot coexist. Inspect the serving generations,
+allow retiring workers to drain and review the budget again. Never count a
+target ceiling as measured RSS or add worker RSS to estimate unique memory.
+
 ## Verification
 
 The CI suite checks allocation and update overlap, environment precedence,

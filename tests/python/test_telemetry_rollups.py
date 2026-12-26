@@ -174,6 +174,59 @@ class TelemetryRollupTests(unittest.TestCase):
                     self.store.breakdown(dimension, START, END, top=2),
                     self.store._breakdown_raw(dimension, START, END, top=2))
 
+    def test_sparse_and_late_intervals_do_not_exhaust_sqlite_compound_selects(self):
+        # The standard SQLite compound SELECT limit is 500. Alternate clean
+        # and empty hours, then fill the gaps without refreshing projections.
+        count = 502
+        end = START + 2 * count * HOUR
+        with self.store.db as db:
+            for index in range(count):
+                self.insert(db, self.record(f"clean-{index}", START + 2 * index * HOUR + 1))
+        self.refresh()
+        self.assertEqual(self.check_summary(START, end)["calls"], count)
+        with self.store.db as db:
+            for index in range(count):
+                stamp = START + (2 * index + 1) * HOUR + 1
+                self.insert(db, self.record(f"late-{index}", stamp, remote_addr="192.0.2.2",
+                                            token_id="reader", book='["43","43"]'))
+            self.insert(db, self.record("fractional", end - 0.25))
+            self.insert(db, self.record("edge", START + 1.25))
+        report = self.check_summary(START + 1.25, end - 0.25, filters={"endpoint_kind": "static"})
+        self.assertEqual(report["calls"], 2 * count)
+        self.assertEqual(report["unique_ips"], 2)
+        self.assertEqual(report["unique_tokens"], 1)
+        series = self.store.series(START + 1.25, end - 0.25, bucket_seconds=HOUR)
+        self.assertEqual(sum(row["calls"] for row in series), report["calls"])
+
+    def test_one_hour_report_work_does_not_scale_with_unrelated_history(self):
+        with self.store.db as db:
+            self.insert(db, self.record("one", START + 1))
+        self.refresh()
+        # Count SQLite work, not elapsed time, to keep the test independent
+        # of CI machine speed. Retaining empty markers is sufficient to
+        # expose an unbounded scan in the summary and its breakdowns.
+        def work():
+            steps = 0
+
+            def tick():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            with patch.object(self.store, "_deadline"):
+                db.set_progress_handler(tick, 100)
+                try:
+                    self.assertEqual(self.store.summary(START, START + HOUR)["calls"], 1)
+                finally:
+                    db.set_progress_handler(None, 0)
+            return steps
+
+        baseline = work()
+        with db:
+            db.executemany("INSERT INTO reporting_hours(hour) VALUES(?)",
+                           ((START + i * HOUR,) for i in range(1, 24 * 180 + 1)))
+        self.assertLess(work(), baseline * 2 + 100)
+
     def test_partial_hours_and_half_open_boundaries_match_raw(self):
         self.populate()
         self.refresh()
