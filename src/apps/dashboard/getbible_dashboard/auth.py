@@ -5,7 +5,7 @@ password failures and one-use code consumption. Password hashing and Telegram
 delivery take place outside database transactions.
 """
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import hmac
 import ipaddress
@@ -63,6 +63,32 @@ def password_matches(password, encoded):
 
 
 class AuthStore:
+    @staticmethod
+    def inspect(state_dir):
+        """Read counts without initializing authentication or expiring records."""
+        path = Path(state_dir) / "auth.sqlite3"
+        try:
+            if not path.exists():
+                return {"sessions": 0, "blocked_addresses": 0}
+            # A normal read-only connection to a quiescent WAL database can
+            # create sidecars. Only use the live WAL reader with an existing
+            # index. Never ignore uncheckpointed records in an active WAL.
+            wal = path.with_name(path.name + "-wal")
+            uri = path.absolute().as_uri() + "?mode=ro"
+            if not wal.exists():
+                uri += "&immutable=1"
+            elif not path.with_name(path.name + "-shm").exists():
+                return {"sessions": None, "blocked_addresses": None}
+            with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+                sessions, blocks = db.execute("""
+                    SELECT (SELECT count(*) FROM sessions WHERE expires_at > ?),
+                           (SELECT count(*) FROM clients WHERE blocked_at IS NOT NULL)
+                """, (time.time(),)).fetchone()
+            return {"sessions": sessions, "blocked_addresses": blocks}
+        except (OSError, sqlite3.Error):
+            # Unavailable counts must not hide service or release diagnostics.
+            return {"sessions": None, "blocked_addresses": None}
+
     def __init__(self, state_dir, *, session_seconds=30 * 86400,
                  token_seconds=60, clock=None, audit=None):
         self.state_dir = Path(state_dir)

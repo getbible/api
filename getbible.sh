@@ -60,7 +60,7 @@ Domains
   apply DOMAIN                           re-render and re-install one domain
   capacity [--json]                      show effective limits and measured sizing advice
   update [DOMAIN] [--plan] [--json]       inspect/apply eligible software targets; no corpus sync
-  update --select                       choose targets interactively (changed targets default on)
+  update --select [--retry] [--force]   review eligible targets in the requested scope
   update --target ID [--target ID ...]   apply a subset from update --plan
   update --targets ID,ID [--force]       CSV subset; an empty list applies nothing
   update --all [--retry] [--force]       changed targets, retry failures, or explicitly redeploy
@@ -562,7 +562,13 @@ main() {
             # acquire the deployment lock or save defaults merely to inspect.
             if [[ "${1:-}" != realign ]]; then gb_system_init; fi
             resources_cli "$@" ;;
-        dashboard) gb_system_init; dashboard_cli "$@" ;;
+        dashboard)
+            if [[ "${1:-status}" == status ]]; then
+                gb_require_root
+            else
+                gb_system_init
+            fi
+            dashboard_cli "$@" ;;
         mcp) gb_system_init; mcp_cli "$@" ;;
         list) ep_list ;;
         status)

@@ -430,64 +430,110 @@ upgrade_apply_selection() {
     [[ "$complete_scope" != true || "$pending" == 0 ]]
 }
 
-upgrade_menu() {
-    local plan selected id expected
+upgrade_menu() { upgrade_cli --select; }
+
+upgrade_review() {
+    local plan="$1" force="$2" retry="$3" selected id expected checklist index message
+    shift 3
     local -a items=() args=() selection=()
-    plan="$(gb_tmpdir)/upgrade-menu.json"
-    upgrade_plan > "$plan" || return 1
-    mapfile -t items < <(upgrade_helper render --plan "$plan" --format checklist)
-    (( ${#items[@]} )) || { ui_msg 'Upgrades' 'No selectable targets. Inspect getbible update --plan for blockers.'; return 0; }
-    selected="$(ui_checklist 'Upgrade targets' 'Changed targets are selected. Static data sync is separate. Uncheck targets to leave them running; enter none in the plain terminal to skip everything.' "${items[@]}")" || return 0
-    [[ "$selected" != none ]] || selected=''
-    if [[ -z "$selected" ]]; then gb_log 'No targets selected; no upgrade was applied.'; return 0; fi
+    # Keep the renderer's exit status: a blocked retry is an error, not an
+    # empty checklist. The helper enforces exactly the noninteractive scope.
+    checklist="$(upgrade_helper render "$@" --format checklist)" || return 1
+    if [[ -z "$checklist" ]]; then
+        ui_msg 'Upgrades' 'No selectable targets. Inspect getbible update --plan for blockers.'
+        return 0
+    fi
+    mapfile -t items <<< "$checklist"
+    message='Changed targets are selected.'
+    if [[ "$force" == true ]]; then
+        message='Force is enabled. Selected targets will be redeployed even if current.'
+        args+=(--force)
+    fi
+    [[ "$retry" != true ]] || args+=(--retry)
+    selected="$(ui_checklist 'Upgrade targets' "$message Static data sync is separate. Uncheck targets to skip them or enter none in the plain terminal to skip everything." "${items[@]}")" || return 0
     IFS=' ' read -r -a selection <<< "$selected"
+    if [[ "$selected" == none || ${#selection[@]} == 0 ]]; then
+        gb_log 'No targets selected; no upgrade was applied.'
+        return 0
+    fi
+    # Plain terminals accept free text. Never admit IDs outside the reviewed
+    # checklist, even if they would be valid targets elsewhere in the plan.
+    for id in "${selection[@]}"; do
+        for ((index=0; index<${#items[@]}; index+=3)); do
+            [[ "${items[index]}" != "$id" ]] || break
+        done
+        (( index < ${#items[@]} )) || { gb_warn 'Choose only targets shown in this checklist.'; return 1; }
+        args+=(--target "$id")
+    done
     expected="$("$GB_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["plan_id"])' "$plan")" || return 1
-    for id in "${selection[@]}"; do [[ -z "$id" ]] || args+=(--target "$id"); done
     ui_run 'Apply selected upgrades' upgrade_cli --expected-plan "$expected" "${args[@]}"
 }
 
 upgrade_cli() {
     local plan_only=false json=false force=false retry=false interactive=false domain='' expected='' plan selection item explicit=false
+    local all=false csv=false format=text
     local -a requested=() args=()
     while (( $# )); do
         case "$1" in
             --plan) plan_only=true; shift ;;
-            --json) json=true; shift ;;
+            --json) json=true; format=json; shift ;;
             --force) force=true; shift ;;
             --retry) retry=true; shift ;;
             --select) interactive=true; shift ;;
-            --all) shift ;;
+            --all) all=true; shift ;;
             --target|--expected-plan)
-                [[ $# -ge 2 && -n "$2" ]] || { gb_warn "$1 requires a value"; return 1; }
-                if [[ "$1" == --target ]]; then requested+=("$2"); explicit=true; else expected="$2"; fi
+                [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { gb_warn "$1 requires a value"; return 1; }
+                if [[ "$1" == --target ]]; then
+                    [[ "$csv" != true ]] || { gb_warn 'Use repeated --target options or one --targets list.'; return 1; }
+                    requested+=("$2"); explicit=true
+                else
+                    [[ -z "$expected" ]] || { gb_warn 'Only one reviewed plan may be supplied.'; return 1; }
+                    expected="$2"
+                fi
                 shift 2 ;;
             --targets)
-                [[ $# -ge 2 ]] || return 1
-                explicit=true
+                [[ $# -ge 2 && "$2" != --* ]] || { gb_warn '--targets requires a list or an explicit empty string.'; return 1; }
+                [[ "$explicit" != true ]] || { gb_warn 'Use repeated --target options or one --targets list.'; return 1; }
+                csv=true; explicit=true
                 if [[ -n "$2" ]]; then IFS=',' read -r -a requested <<< "$2"; fi
                 shift 2 ;;
             --*) gb_warn "Unsupported upgrade option: $1"; return 1 ;;
             *) [[ -z "$domain" ]] && gb_valid_domain "$1" || { gb_warn 'update accepts one domain or explicit --target values'; return 1; }; domain="$1"; shift ;;
         esac
     done
-    [[ -z "$domain" || "$explicit" != true ]] || { gb_warn 'Choose a domain or explicit targets, not both.'; return 1; }
+    if [[ ( -n "$domain" && "$explicit" == true ) || ( "$all" == true && ( -n "$domain" || "$explicit" == true ) ) ]]; then
+        gb_warn 'Choose one scope: --all, a domain or explicit targets.'
+        return 1
+    fi
+    if [[ "$plan_only" == true && ( "$interactive" == true || "$force" == true ) ]]; then
+        printf '%s\n' '--plan cannot be combined with --select or --force.' >&2
+        return 1
+    fi
+    if [[ "$plan_only" != true && "$explicit" != true && -z "$domain" && "$GB_YES" != true && -t 0 && -t 1 ]]; then
+        interactive=true
+    fi
+    if [[ "$interactive" == true && ( "$GB_YES" == true || "$json" == true || "${GB_UI:-}" == none || ! -t 0 || ! -t 1 ) ]]; then
+        gb_warn 'Interactive selection requires a terminal without --yes or --json. Use --plan --json to inspect or --yes --json to apply.'
+        return 1
+    fi
     gb_require_root || return 1
     gb_environment_validate || return 1
-    if [[ "$interactive" == true || ( "$plan_only" != true && "$explicit" != true && -z "$domain" && "$GB_YES" != true && -t 0 && -t 1 ) ]]; then
-        upgrade_menu; return "$?"
-    fi
-    [[ "$plan_only" == true ]] || gb_management_lock || return "$?"
+    [[ "$plan_only" == true || "$interactive" == true ]] || gb_management_lock || return "$?"
     plan="$(mktemp "$(gb_tmpdir)/upgrade-plan.XXXXXXXX")" || return 1
     upgrade_plan > "$plan" || return 1
-    if [[ "$plan_only" == true ]]; then
-        if [[ "$json" == true ]]; then cat "$plan"; else upgrade_helper render --plan "$plan" --format text; fi
-        return 0
-    fi
     args=(--plan "$plan" --domain "$domain" --expected-plan "$expected")
     [[ "$force" != true ]] || args+=(--force)
     [[ "$retry" != true ]] || args+=(--retry)
     [[ "$explicit" != true ]] || args+=(--explicit)
     for item in "${requested[@]}"; do args+=(--target "$item"); done
+    if [[ "$plan_only" == true ]]; then
+        upgrade_helper render "${args[@]}" --format "$format"
+        return "$?"
+    fi
+    if [[ "$interactive" == true ]]; then
+        upgrade_review "$plan" "$force" "$retry" "${args[@]}"
+        return "$?"
+    fi
     selection="$(mktemp "$(gb_tmpdir)/upgrade-selection.XXXXXXXX")" || return 1
     upgrade_helper select "${args[@]}" > "$selection" || return 1
     local status=0 complete_scope=true
