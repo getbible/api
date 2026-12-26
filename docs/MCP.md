@@ -20,6 +20,19 @@ Publish and verify the pinned MCP wheel on PyPI before deploying the service
 or building its production image. Production deployments install the released
 package; they do not install MCP from Git or another checkout.
 
+The 2.2.0 parent requires `mcp==2.3.0`. Keep `mcp-types` at the same
+version. Installing SDK 2.4.0 alongside this parent fails during dependency
+resolution. Starlette can be updated independently in both the host manifest
+and its lock file.
+
+For the next SDK upgrade, first test and publish a compatible
+[getbible-mcp release](https://github.com/getbible/mcp). Then update the parent
+in `src/apps/mcp/pyproject.toml` and resolve the parent, SDK and types together
+in `src/apps/mcp/requirements.txt`. Verify the full supported Python matrix,
+`pip check`, the MCP integration test and both offline image bundles before
+release. Dependabot skips routine standalone SDK and types version proposals.
+Security updates and the daily dependency audit remain enabled.
+
 The examples use the native APT command. In a Docker root shell use `getbible`;
 in the native source checkout use `sudo ./getbible.sh` with the same arguments.
 

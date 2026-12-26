@@ -22,6 +22,8 @@ if [[ $1 != - ]]; then
     before=$(dpkg-deb -f "$prior" Version)
     dpkg --compare-versions "$before" lt "$after" || fail "Expected an upgrade from $before to $after."
 fi
+integration="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/../integration"
+https=(bash "$integration/fixture-https.sh" /usr/lib/getbible-api)
 cd /
 
 export DEBIAN_FRONTEND=noninteractive GB_YES=true GB_UI=none
@@ -58,7 +60,7 @@ git -C "$fixture/corpus" -c user.name=Fixture -c user.email=fixture@example.test
 git clone --quiet --bare "$fixture/corpus" "$fixture/remote.git"
 
 "$manager" settings deploy-mode staged
-"$manager" deploy static --domain "$domain" --version v2 --staged --access open \
+"${https[@]}" bash "$integration/observe-nginx.sh" "$manager" deploy static --domain "$domain" --version v2 --staged --access open \
     --repo "file://$fixture/remote.git" --ref main
 sync_user=$(systemctl show --property=User --value getbible-sync-package_example_test-v2.service)
 [[ -n $sync_user ]] || fail 'Static deployment did not create the expected sync service.'
@@ -86,7 +88,7 @@ preview=$("$manager" self-update --dry-run 2>&1)
 check_domain
 
 # Explicitly apply the new manager, then exercise the service it rendered from packaged files.
-"$manager" apply "$domain"
+"${https[@]}" "$manager" apply "$domain"
 "$manager" sync "$domain" v2
 check_domain
 printf 'Verified getbible-api %s -> %s, configuration, deploy key and serving domain.\n' "${before:-fresh install}" "$after"

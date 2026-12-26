@@ -52,8 +52,8 @@ jobs:
         run: tests/run.sh
       - name: Integration tests (real nginx, gunicorn and SSH)
         run: |
-          sudo -E env "PATH=$PATH" tests/integration/static.sh
-          sudo -E env "PATH=$PATH" tests/integration/runtime.sh
+          sudo -E env "PATH=$PATH" bash tests/integration/fixture-https.sh "$PWD" tests/integration/static.sh
+          sudo -E env "PATH=$PATH" bash tests/integration/fixture-https.sh "$PWD" tests/integration/runtime.sh
           sudo -E env "PATH=$PATH" bash tests/integration/runtime_rollback.sh
           sudo -E env "PATH=$PATH" bash tests/integration/deploy_keys.sh
           sudo -E env "PATH=$PATH" bash tests/integration/external_proxy.sh
@@ -85,7 +85,7 @@ jobs:
       - name: Actual systemd deployment, upgrades, permissions and recovery
         shell: bash
         run: |
-          sudo env GB_CI_DISPOSABLE_HOST=1 tests/integration/systemd.sh 2>&1 | tee /tmp/getbible-systemd-test.log
+          sudo env GB_CI_DISPOSABLE_HOST=1 bash tests/integration/fixture-https.sh "$PWD" tests/integration/systemd.sh 2>&1 | tee /tmp/getbible-systemd-test.log
       - name: Capture the service journal on failure
         if: failure()
         run: sudo journalctl -u 'getbible-*' --no-pager -n 500 > /tmp/getbible-systemd-journal.log
