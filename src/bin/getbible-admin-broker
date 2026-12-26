@@ -790,14 +790,16 @@ class Broker:
             if not re.fullmatch(DOMAIN, name):
                 continue
             verification = read_config(self.prefix + f"/var/lib/getbible/state/{name}/state.conf").get("GOLIVE_VERIFICATION")
-            domains.append({"domain": name, "go_live_verification": verification if verification in {"passed", "pending"} else None, "type": config.get("TYPE"), "kind": config.get("KIND", "static"),
+            enabled = config.get("ENABLED", "true") == "true"
+            domains.append({"domain": name, "enabled": enabled, "go_live_verification": verification if verification in {"passed", "pending"} else None, "type": config.get("TYPE"), "kind": config.get("KIND", "static"),
                             "live": config.get("LIVE") == "true", "settings": {k: v for k, v in config.items() if k in safe_keys}})
             versions = []
             for version in sorted((path.parent / "versions").glob("*.conf")):
                 values = read_config(version)
                 # A positive allowlist excludes credential fields by design.
                 allowed = {"LABEL", "VERSION", "APP_VERSION", "REPO_URL", "REPO_REF", "SOURCE_PATH", "SCHEDULE", "PYTHON_VERSION"} | set(RUNTIME_KEYS.split("|"))
-                versions.append({"label": version.stem, "settings": {k: v for k, v in values.items() if k in allowed}})
+                versions.append({"label": version.stem, "enabled": enabled and values.get("ENABLED", "true") == "true",
+                                 "settings": {k: v for k, v in values.items() if k in allowed}})
             for version in versions:
                 values = version["settings"]
                 state_paths = list(Path(self.prefix + "/var/lib/getbible/sync").glob(f"*/state/{version['label']}.conf"))
@@ -807,7 +809,8 @@ class Broker:
                     if state_path.parent.parent.name == config.get("SYNC_USER"):
                         state = read_config(state_path)
                         break
-                rows.append({"domain": name, "label": version["label"], "type": config.get("TYPE"), "kind": config.get("KIND", "static"), "live": config.get("LIVE") == "true", "repository": values.get("REPOSITORY", values.get("REPO_URL")), "branch": values.get("REPO_REF"), "last_check": state.get("LAST_CHECK"), "last_sync": state.get("LAST_SYNC"), "last_error": state.get("LAST_ERROR"), "settings": {k: v for k, v in config.items() if k in safe_keys}, "endpoint_settings": values})
+                rows.append({"domain": name, "label": version["label"], "enabled": version["enabled"],
+                             "type": config.get("TYPE"), "kind": config.get("KIND", "static"), "live": config.get("LIVE") == "true", "repository": values.get("REPOSITORY", values.get("REPO_URL")), "branch": values.get("REPO_REF"), "last_check": state.get("LAST_CHECK"), "last_sync": state.get("LAST_SYNC"), "last_error": state.get("LAST_ERROR"), "settings": {k: v for k, v in config.items() if k in safe_keys}, "endpoint_settings": values})
         return {"domains": domains, "endpoints": rows}
 
     def storage(self, refresh=False):

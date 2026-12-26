@@ -159,6 +159,28 @@ class TelemetryRollupTests(unittest.TestCase):
         self.assert_equivalent(actual, expected)
         return actual
 
+    def test_errors_only_matches_the_origin_metric_across_raw_and_rolled_windows(self):
+        # Exercise partial boundary, prepared interior, MCP HTTP 200 failure,
+        # HTTP+MCP double failure and a service record without a matching edge.
+        with self.store.db as db:
+            for i, (status, outcome) in enumerate(((404, ""), (200, "tool_error"), (500, "transport_error"),
+                                                   (302, ""), (200, "success"), (200, "protocol_error"))):
+                self.insert(db, self.record(f"case-{i}", START + 10 + i * HOUR, status=status,
+                                           endpoint_kind="mcp" if outcome else "static",
+                                           runtime_json=json.dumps({"mcp_outcome": outcome}) if outcome else None,
+                                           edge_json=None if i == 5 else "{}"))
+        self.refresh()
+        filters = {"errors_only": "true", "origin_only": "true"}
+        start = START + 5
+        report = self.check_summary(start, END, filters=filters)
+        self.assertEqual((report["calls"], report["errors"], report["mcp_errors"]), (3, 3, 2))
+        self.assertEqual(sum(b["calls"] for b in self.store.series(start, END, filters=filters)), 3)
+        items = self.store.requests(start, END, filters=filters)["items"]
+        self.assertEqual([r["request_id"] for r in items], ["case-2", "case-1", "case-0"])
+        self.assertEqual(self.check_summary(filters={"errors_only": "false"})["calls"], 5)
+        with self.assertRaises(ValueError):
+            self.store.requests(start, END, filters={"errors_only": "perhaps"})
+
     def test_summary_and_rankings_preserve_all_canonical_dimensions(self):
         self.populate()
         self.refresh()

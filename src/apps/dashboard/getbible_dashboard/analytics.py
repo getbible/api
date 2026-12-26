@@ -23,7 +23,7 @@ class ReportPreparing(Exception):
 
 FILTERS = frozenset({"endpoint", "version", "status", "auth", "ip", "path", "translation",
                      "book", "search", "reference", "cache", "method", "token", "user_agent", "operation",
-                     "endpoint_kind", "referrer", "successful", "origin_only", "usage", "q",
+                     "endpoint_kind", "referrer", "successful", "origin_only", "errors_only", "usage", "q",
                      "mcp_method", "mcp_tool", "mcp_client_name", "mcp_client_version", "mcp_outcome",
                      "upstream_service", "upstream_api_version", "upstream_operation",
                      "referrer_contains", "user_agent_contains", "path_contains"})

@@ -568,11 +568,16 @@ class TelemetryStore:
                 else:
                     terms.append("operation IN ('static','scripture','search','reference')")
                 continue
-            if name in {"successful", "origin_only"}:
+            if name in {"successful", "origin_only", "errors_only"}:
                 if str(value).lower() not in {"true", "false", "1", "0"}:
                     raise ValueError(name + " must be true or false")
                 if str(value).lower() in {"true", "1"}:
-                    terms.append("(status BETWEEN 200 AND 299 OR status=304) AND NOT COALESCE(" + _MCP_FAILURE + ",0)" if name == "successful" else "edge_json IS NOT NULL")
+                    if name == "errors_only":
+                        terms.append(_ERROR)
+                    elif name == "successful":
+                        terms.append("(status BETWEEN 200 AND 299 OR status=304) AND NOT COALESCE(" + _MCP_FAILURE + ",0)")
+                    else:
+                        terms.append("edge_json IS NOT NULL")
                 continue
             if name in {"q", "referrer_contains", "user_agent_contains", "path_contains"}:
                 columns = ["requests." + column for column in ["path", "query", "translation", "reference", "search", "remote_addr", "referrer", "user_agent", "book_names", "operation"]] + [_dimension_sql(name) for name in sorted(_MCP_DIMENSIONS)] if name == "q" else ["requests." + name.removesuffix("_contains")]
