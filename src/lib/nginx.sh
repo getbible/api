@@ -65,12 +65,18 @@ nginx_validate_proxy_settings() {
     fi
 }
 
-# Keep each applied stage until the endpoint passes its service health check.
-# Replaying backups in reverse restores both HTTP and TLS stages correctly.
+# Keep every write, including partial stages, until the endpoint passes its
+# service health check. Reverse order also unwinds successive HTTP/TLS stages.
 nginx_transaction_begin() {
     NG_TRANSACTION_FILES=()
     NG_TRANSACTION_SETS=()
     NG_TRANSACTION_ACTIVE=true
+}
+
+nginx_transaction_backup() {
+    gb_backup_file "$1" "$2" || return 1
+    NG_TRANSACTION_FILES+=("$1")
+    NG_TRANSACTION_SETS+=("$2")
 }
 
 nginx_transaction_commit() {
@@ -84,11 +90,17 @@ nginx_transaction_rollback() {
     NG_TRANSACTION_ACTIVE=false
     for ((index=${#NG_TRANSACTION_FILES[@]} - 1; index>=0; index--)); do
         target="${NG_TRANSACTION_FILES[index]}"
-        gb_restore_file "$target" "${NG_TRANSACTION_SETS[index]}" || failed=1
-        if [[ -e "$target" ]]; then gb_ledger_record "$target"; else gb_ledger_forget "$target"; fi
+        gb_restore_file "$target" "${NG_TRANSACTION_SETS[index]}" || { failed=1; continue; }
+        # Site links are backed up as links, never as managed file content.
+        [[ "$target" == "$GB_NGINX/sites-enabled/"* ]] && continue
+        if [[ -e "$target" ]]; then
+            gb_ledger_record "$target" || gb_warn "Could not record restored nginx file $target in the ledger."
+        else
+            gb_ledger_forget "$target" || gb_warn "Could not remove $target from the nginx ledger."
+        fi
     done
     nginx_harden_token_files || failed=1
-    if ! nginx_test || ! nginx_reload; then failed=1; fi
+    if (( failed != 0 )) || ! nginx_test || ! nginx_reload; then failed=1; fi
     nginx_transaction_commit
     return "$failed"
 }
@@ -267,8 +279,6 @@ nginx_render_endpoint() {
 }
 
 # --- staged installation -----------------------------------------------------
-# nginx_apply_stage STAGE NAME: install every staged file with backup, then
-# test nginx and reload; restore everything if validation or reload fails.
 nginx_harden_token_files() {
     [[ "$GB_DRY_RUN" == true ]] && return 0
     local directory file backup_set="${1:-}"
@@ -286,11 +296,27 @@ nginx_harden_token_files() {
     done
 }
 
+# nginx_apply_stage STAGE NAME [SITE]. Endpoint callers own rollback so they
+# can snapshot workers before restoring routing and validate the complete
+# pre-deployment state once. Standalone updates own just this one stage.
 nginx_apply_stage() {
-    local stage="$1" name="$2"
-    local backup_set changed=0 file rel target status mode failed=false
-    backup_set="$(gb_new_backup_set "nginx-$name")"
-    local -a installed=()
+    if [[ "$NG_TRANSACTION_ACTIVE" == true ]]; then
+        nginx_install_stage "$@"
+        return $?
+    fi
+    nginx_transaction_begin
+    if nginx_install_stage "$@"; then
+        nginx_transaction_commit
+        return 0
+    fi
+    nginx_transaction_rollback || gb_warn "nginx recovery failed; inspect the service before retrying the deployment."
+    return 1
+}
+
+nginx_install_stage() {
+    local stage="$1" name="$2" site="${3:-}" start="${#NG_TRANSACTION_FILES[@]}"
+    local backup_set file rel target status mode failed=false
+    backup_set="$(gb_new_backup_set "nginx-$name")" || return 1
     # Repair old 0644 maps even when their contents are already up to date.
     nginx_harden_token_files "$backup_set" || return 1
 
@@ -314,37 +340,25 @@ nginx_apply_stage() {
                 fi
                 ;;
         esac
-        gb_backup_file "$target" "$backup_set" || { failed=true; break; }
-        installed+=("$target")
+        nginx_transaction_backup "$target" "$backup_set" || { failed=true; break; }
         gb_install_file "$file" "$target" "$mode" || { failed=true; break; }
         gb_ledger_record "$target" || { failed=true; break; }
-        changed=$((changed + 1))
         gb_log "Installed $target ($status)"
     done < <(find "$stage" -type f | sort)
 
     nginx_harden_token_files || failed=true
-    if [[ "$failed" == false ]] && (( changed == 0 )); then
+    # Install the link last so its target exists, and roll it back first.
+    if [[ "$failed" == false && -n "$site" ]]; then
+        nginx_enable_site "$site" "$backup_set" || failed=true
+    fi
+    if [[ "$failed" == false ]] && (( ${#NG_TRANSACTION_FILES[@]} == start )); then
         gb_log "nginx configuration already current."
         rmdir "$backup_set" 2>/dev/null || true
         return 0
     fi
     if [[ "$failed" == true ]] || ! nginx_test || ! nginx_reload; then
         gb_warn "nginx installation, validation or reload failed; restoring the previous files."
-        for target in "${installed[@]}"; do
-            gb_restore_file "$target" "$backup_set"
-            if [[ -e "$target" ]]; then gb_ledger_record "$target"; else gb_ledger_forget "$target"; fi
-        done
-        nginx_harden_token_files || true
-        if ! nginx_test || ! nginx_reload; then
-            gb_warn "nginx recovery failed; inspect the service before retrying the deployment."
-        fi
         return 1
-    fi
-    if [[ "$NG_TRANSACTION_ACTIVE" == true ]]; then
-        for target in "${installed[@]}"; do
-            NG_TRANSACTION_FILES+=("$target")
-            NG_TRANSACTION_SETS+=("$backup_set")
-        done
     fi
     gb_prune_backups "nginx-$name" 10
     return 0
@@ -446,10 +460,16 @@ nginx_reload() {
 }
 
 nginx_enable_site() {
-    local domain="$1"
-    gb_ensure_dir "$GB_NGINX/sites-enabled" 0755
+    local site="$1" backup_set="$2" available enabled
     [[ "$GB_DRY_RUN" == true ]] && return 0
-    ln -sfn "$(nginx_site_file "$domain")" "$(nginx_enabled_file "$domain")"
+    available="$(nginx_site_file "$site")"
+    enabled="$(nginx_enabled_file "$site")"
+    [[ -f "$available" ]] || return 1
+    [[ ! -d "$enabled" ]] || { gb_warn "Expected a site link at $enabled, found a directory."; return 1; }
+    [[ -L "$enabled" && "$(readlink "$enabled")" == "$available" ]] && return 0
+    gb_ensure_dir "$GB_NGINX/sites-enabled" 0755 || return 1
+    nginx_transaction_backup "$enabled" "$backup_set" || return 1
+    gb_switch_link "$available" "$enabled"
 }
 
 # Other files declaring the same server_name would shadow ours.
