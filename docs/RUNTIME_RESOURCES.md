@@ -292,6 +292,15 @@ backfill. These are separate from transport spools, backup space and image
 layers. Repeat each revision under equivalent limits, storage and competing
 load. Keep the per-report timeout fixed.
 
+In the [initial 3.8.0 reporting run](https://github.com/getbible/api/actions/runs/52025351460/job/160858953015),
+the nine-million-row fixture used 8.04 GiB including WAL and shared memory.
+The benchmark process peaked at 44.2 MiB RSS. All 32 checks passed with
+99.96 concurrent inserts per second. The mixed p95 was 1.55 seconds and
+the slowest report took 1.99 seconds. This fixture repeats 64 distinct
+profiles. It cannot predict storage for high-cardinality client populations,
+resident corpus caches or a production container. Keep space for temporary
+files and backups in addition to the database and transport logs.
+
 A sparse history can contain hundreds of gaps. Reports reuse just the ready
 hours in the requested snapshot, skip gaps with no records and read late or
 partial intervals directly from canonical history. This avoids SQLite's limit

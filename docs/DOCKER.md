@@ -410,6 +410,14 @@ sync timers retain their existing schedules.
 
 ## 7. Updates, backup and recovery
 
+If the collector reports spool pressure or the image update failed, use the
+[read-only Compose check](../scripts/check-spools.sh) from the original project
+directory before pulling and again after the upgraded services settle. See
+[collection diagnostics](LOGGING.md) for installation and exit codes. Check
+free space on every relevant filesystem before creating backups. Preserve
+unread files and any open writers. Confirm that ingestion continues, occupied
+space declines and the original alert resolves before declaring recovery.
+
 Keep the numbered `GETBIBLE_IMAGE_TAG` from the release template until you
 choose an upgrade. Back up the deployment as described below. Select the new
 numbered tag in `.env` during a maintenance window, or deliberately select

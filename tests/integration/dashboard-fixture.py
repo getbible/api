@@ -31,7 +31,8 @@ def fixture(root):
     with store.db:
         for n, status in enumerate([200, 200, 503]):
             store.append({"time": time.time() - 90, "request_id": f"r{n}", "method": "GET",
-                          "uri": "/v3/kjv/43/3.json", "status": status, "request_time": .02,
+                          "uri": "/v3/", "status": status, "request_time": .02,
+                          "resolved_endpoint_kind": "query", "resolved_operation": "scripture",
                           "remote_addr": f"192.0.2.{1 + n % 2}", "cache": "HIT" if n == 0 else "MISS"},
                          endpoint="query.example.test", source="edge", record_key=f"fixture-{n}")
     store.close()
