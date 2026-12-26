@@ -52,6 +52,12 @@ wait_image_update() {
     container bash -s -- "$1" "${2:-current}" < "$ROOT/tests/integration/wait-image-update.sh"
 }
 
+snapshot_service_owners() {
+    container /usr/bin/python3 - getbible-query getbible-search getbible-mcp www-data getbible-dashboard \
+        < "$ROOT/tests/integration/image_identities.py"
+    container stat -Lc "%u:%g" /srv/getbible/static.example.test/v2/test/1/1.json /var/log/getbible/mcp.example.test/app/mcp.log
+}
+
 runtime_generations() {
     # shellcheck disable=SC2016
     container bash -Eeuo pipefail -c 'for kind in query search; do
@@ -426,8 +432,7 @@ mcp_protocol > "$TEST_ROOT/mcp-token-call.json"
 mcp_telemetry_check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["request_id"])' "$TEST_ROOT/mcp-token-call.json")" discover_apis
 mcp_service_checks
 container /usr/local/lib/getbible/getbible-identities show > "$TEST_ROOT/identities-before.json"
-container bash -Eeuo pipefail -c 'id getbible-query; id getbible-search; id getbible-mcp; id www-data
-stat -Lc "%u:%g" /srv/getbible/static.example.test/v2/test/1/1.json /var/log/getbible/mcp.example.test/app/mcp.log' > "$TEST_ROOT/owners-before"
+snapshot_service_owners > "$TEST_ROOT/owners-before"
 container bash -Eeuo pipefail -c 'find /var/lib/getbible -name "*.pub" -type f -exec sha256sum {} +' > "$TEST_ROOT/keys-before"
 test -s "$TEST_ROOT/keys-before"
 container touch /var/log/getbible/recreation-sentinel
@@ -446,8 +451,7 @@ compose up -d --wait --wait-timeout 240
 CONTAINER="$(compose ps -q getbible)"
 wait_image_update "$BASE_VERSION"
 container /usr/local/lib/getbible/getbible-identities show > "$TEST_ROOT/identities-after.json"
-container bash -Eeuo pipefail -c 'id getbible-query; id getbible-search; id getbible-mcp; id www-data
-stat -Lc "%u:%g" /srv/getbible/static.example.test/v2/test/1/1.json /var/log/getbible/mcp.example.test/app/mcp.log' > "$TEST_ROOT/owners-after"
+snapshot_service_owners > "$TEST_ROOT/owners-after"
 container bash -Eeuo pipefail -c 'find /var/lib/getbible -name "*.pub" -type f -exec sha256sum {} +' > "$TEST_ROOT/keys-after"
 cmp "$TEST_ROOT/identities-before.json" "$TEST_ROOT/identities-after.json"
 cmp "$TEST_ROOT/owners-before" "$TEST_ROOT/owners-after"

@@ -82,17 +82,15 @@ PY
 }
 
 released_domain_state() {
-    local label
+    local label sync_account
     # Compare the identities, credentials and corpus selected by the old image.
+    sync_account="$(container sed -n 's/^SYNC_USER=//p' /etc/getbible/endpoints/static.example.test/endpoint.conf)"
+    container /usr/bin/python3 - "$sync_account" getbible-query getbible-search getbible-mcp getbible-dashboard \
+        < "$ROOT/tests/integration/image_identities.py"
     # shellcheck disable=SC2016
     container bash -Eeuo pipefail -c '
         domain=/etc/getbible/endpoints/static.example.test
-        user=$(sed -n "s/^SYNC_USER=//p" "$domain/endpoint.conf")
-        id "$user"
-        id getbible-query
-        id getbible-search
-        id getbible-mcp
-        id getbible-dashboard
+        user=$1
         for name in static query search mcp; do
             grep -qx LIVE=false "/etc/getbible/endpoints/$name.example.test/endpoint.conf"
         done
@@ -105,7 +103,7 @@ released_domain_state() {
         sha256sum "$domain"/{endpoint.conf,versions/v2.conf} /var/lib/getbible/machine-id \
             /var/lib/getbible/sync/"$user"/.ssh/keys/v2/*/id_ed25519
         readlink /srv/getbible/static.example.test/v2
-        curl --fail --silent --show-error -H "Host: static.example.test" http://127.0.0.1/v2/test/1/1.json'
+        curl --fail --silent --show-error -H "Host: static.example.test" http://127.0.0.1/v2/test/1/1.json' -- "$sync_account"
     [[ "$(container curl --silent -o /dev/null -w '%{http_code}' -H 'Host: query.example.test' http://127.0.0.1/v2/test/Ge1:1)" == 401 ]]
     for label in v2 v3; do
         container curl --fail --silent --show-error -H 'Host: query.example.test' \
