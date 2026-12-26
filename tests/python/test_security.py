@@ -161,6 +161,81 @@ nginx_transaction_rollback example.test
 [[ "$(cat "$GB_NGINX/conf.d/endpoint.conf")" == original ]]
 ''')
 
+    def test_endpoint_reload_failure_recovers_link_and_files_before_first_validation(self):
+        self.shell('''
+source "$GB_LIB/endpoint.sh"
+domain=static.example.test
+EP_TYPE=fixture
+EP_SLUG=static_example_test
+route="$(nginx_site_file "$domain")"
+link="$(nginx_enabled_file "$domain")"
+shared="$GB_NGINX/conf.d/shared.conf"
+mkdir -p "$GB_NGINX"/{conf.d,sites-available,sites-enabled}
+printf original > "$shared"
+ep_load() { :; }
+endpoint_source_type() { :; }
+ep_is_live() { return 1; }
+nginx_validate_proxy_settings() { :; }
+nginx_external_tls() { return 0; }
+gb_ensure_base_dirs() { :; }
+logs_ensure_endpoint_dir() { :; }
+type_fixture_prepare() { :; }
+pages_publish() { :; }
+ep_state_set() { :; }
+tg_notify() { :; }
+nginx_render_global() { mkdir -p "$1/conf.d"; printf candidate > "$1/conf.d/shared.conf"; }
+nginx_render_endpoint() { mkdir -p "$1/sites-available"; printf candidate > "$1/sites-available/$domain.conf"; }
+type_fixture_before_abort() {
+    # Worker capture must still see the candidate before routing is restored.
+    [[ "$(cat "$link")" == candidate && "$events" == test-reload- ]] || exit 2
+    events+=snapshot-
+}
+nginx_test() {
+    if [[ -z "$events" ]]; then
+        [[ "$(cat "$link")" == candidate && "$(cat "$shared")" == candidate ]] || exit 3
+    else
+        [[ "$(cat "$shared")" == original ]] || exit 4
+        if [[ "$deployment" == initial ]]; then
+            [[ ! -L "$link" && ! -e "$link" && ! -e "$route" ]] || exit 5
+        else
+            [[ "$(readlink "$link")" == "../sites-available/$domain.conf" && "$(cat "$link")" == serving ]] || exit 6
+        fi
+    fi
+    events+=test-
+}
+nginx_reload() {
+    events+=reload-
+    [[ "$events" != test-reload- ]]
+}
+for deployment in initial existing; do
+    if [[ "$deployment" == existing ]]; then
+        printf serving > "$route"
+        ln -s "../sites-available/$domain.conf" "$link"
+    fi
+    events=""
+    if endpoint_apply "$domain"; then exit 7; fi
+    [[ "$events" == test-reload-snapshot-test-reload- ]]
+    [[ "$EP_APPLY_RECOVERY_SAFE" == true && "$NG_TRANSACTION_ACTIVE" == false ]]
+done
+''')
+
+    def test_standalone_link_only_change_is_validated_and_reverted(self):
+        self.shell('''
+stage="$GB_TMP/stage"
+mkdir -p "$stage/sites-available" "$GB_NGINX/sites-available"
+printf dashboard > "$stage/sites-available/getbible-dashboard.conf"
+cp "$stage/sites-available/getbible-dashboard.conf" "$GB_NGINX/sites-available/"
+link="$(nginx_enabled_file getbible-dashboard)"
+events=""
+nginx_test() {
+    if [[ -L "$link" ]]; then events+=enabled-; else events+=disabled-; fi
+}
+nginx_reload() { [[ ! -L "$link" ]]; }
+if nginx_apply_stage "$stage" dashboard getbible-dashboard; then exit 2; fi
+[[ "$events" == enabled-disabled- && ! -L "$link" && "$NG_TRANSACTION_ACTIVE" == false ]]
+[[ "$(cat "$GB_NGINX/sites-available/getbible-dashboard.conf")" == dashboard ]]
+''')
+
     def test_declined_route_edit_rejects_stage_and_restores_prior_writes(self):
         self.shell('''
 stage="$GB_TMP/stage"
@@ -184,6 +259,7 @@ nginx_reload() {
 }
 nginx_transaction_begin query.example.test
 if nginx_apply_stage "$stage" edited-route; then exit 2; fi
+nginx_transaction_rollback query.example.test
 [[ "$(cat "$shared")" == original-shared ]]
 [[ "$(cat "$site")" == hand-edited-old-backend ]]
 [[ "$(gb_ledger_get "$shared")" == "$(gb_sha256_file "$shared")" ]]

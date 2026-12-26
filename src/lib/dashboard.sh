@@ -313,7 +313,7 @@ dashboard_route_matches() {
 # Only changed routing is installed. Backend release activation is a separate
 # transaction; an nginx failure retains the prior route and remains retryable.
 dashboard_route_apply() {
-    local domain="${1:-$(dashboard_domain)}" stage link old="" conflicts
+    local domain="${1:-$(dashboard_domain)}" stage conflicts
     dashboard_require_telegram || return 1
     gb_valid_domain "$domain" || { gb_warn 'Set a valid dashboard domain.'; return 1; }
     ep_exists "$domain" && { gb_warn 'The dashboard requires its own hostname, separate from API domains.'; return 1; }
@@ -322,16 +322,8 @@ dashboard_route_apply() {
     if dashboard_route_matches "$domain"; then return 0; fi
     stage="$(gb_tmpdir)/dashboard-nginx"
     dashboard_render "$stage" "$domain" || return 1
-    link="$GB_NGINX/sites-enabled/getbible-dashboard.conf"
-    [[ ! -L "$link" ]] || old="$(readlink "$link")"
-    gb_ensure_dir "$GB_NGINX/sites-enabled" 0755 || return 1
     [[ "$GB_DRY_RUN" != true ]] || { gb_log '(dry-run) dashboard route rendered'; return 0; }
-    ln -sfn "$GB_NGINX/sites-available/getbible-dashboard.conf" "$link" || return 1
-    if ! nginx_apply_stage "$stage" dashboard; then
-        if [[ -n "$old" ]]; then ln -sfn "$old" "$link"; else rm -f "$link"; fi
-        nginx_test && nginx_reload || true
-        return 1
-    fi
+    nginx_apply_stage "$stage" dashboard getbible-dashboard
 }
 
 dashboard_apply() {
