@@ -22,6 +22,7 @@ if [[ $1 != - ]]; then
     before=$(dpkg-deb -f "$prior" Version)
     dpkg --compare-versions "$before" lt "$after" || fail "Expected an upgrade from $before to $after."
 fi
+observer="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/../integration/observe-nginx.sh"
 cd /
 
 export DEBIAN_FRONTEND=noninteractive GB_YES=true GB_UI=none
@@ -58,7 +59,7 @@ git -C "$fixture/corpus" -c user.name=Fixture -c user.email=fixture@example.test
 git clone --quiet --bare "$fixture/corpus" "$fixture/remote.git"
 
 "$manager" settings deploy-mode staged
-"$manager" deploy static --domain "$domain" --version v2 --staged --access open \
+bash "$observer" "$manager" deploy static --domain "$domain" --version v2 --staged --access open \
     --repo "file://$fixture/remote.git" --ref main
 sync_user=$(systemctl show --property=User --value getbible-sync-package_example_test-v2.service)
 [[ -n $sync_user ]] || fail 'Static deployment did not create the expected sync service.'

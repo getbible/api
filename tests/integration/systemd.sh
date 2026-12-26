@@ -129,7 +129,8 @@ for kind in query search; do
     domain="$kind.ci.example.test"
     if [[ "$kind" == query ]]; then
         preseed_certificate "$domain"
-        "$GB" deploy runtime --domain "$domain" --kind "$kind" --repository /srv/getbible-ci/repository \
+        bash "$ROOT/tests/integration/observe-nginx.sh" "$GB" deploy runtime \
+            --domain "$domain" --kind "$kind" --repository /srv/getbible-ci/repository \
             --default-translation test --default-reference Ge1:1 --warm test --access open
     else
         "$GB" deploy runtime --domain "$domain" --kind "$kind" --repository /srv/getbible-ci/repository \
