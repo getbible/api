@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import runpy
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -29,6 +30,27 @@ def registry():
             "users": {"getbible-sync-demo": {"uid": 973, "group": "getbible-sync-demo",
                       "home": "/var/lib/getbible/sync/demo", "shell": "/usr/sbin/nologin",
                       "supplementary_groups": ["getbible-readers"]}}}
+
+
+class ImageSnapshotTest(unittest.TestCase):
+    def test_only_enumeration_order_is_ignored(self):
+        snapshot = runpy.run_path(str(ROOT / "tests/integration/image_identities.py"))["account"]
+        name = "getbible-dashboard"
+        names = {33: "www-data", 995: "getbible-notify", 994: "getbible-dashboard"}
+
+        def observe(members, uid=990, primary=33):
+            with patch("pwd.getpwnam", return_value=user(name, uid, primary)), \
+                    patch("os.getgrouplist", return_value=members), \
+                    patch("grp.getgrgid", side_effect=lambda gid: group(names[gid], gid)):
+                return snapshot(name)
+
+        before = observe([33, 995, 994])
+        self.assertEqual(before, observe([33, 994, 995]))
+        self.assertNotEqual(before, observe([33, 994]))
+        self.assertNotEqual(before, observe([33, 994, 995], uid=989))
+        self.assertNotEqual(before, observe([33, 994, 995], primary=994))
+        names[994] = "wrong-group"
+        self.assertNotEqual(before, observe([33, 994, 995]))
 
 
 class IdentitiesTest(unittest.TestCase):

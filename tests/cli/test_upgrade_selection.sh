@@ -26,6 +26,11 @@ upgrade_describe() {
     kind="${id%%/*}"; domain="${id#*/}"; domain="${domain%%/*}"; label="${id##*/}"
     [[ "$kind" != management ]] || domain=''
     [[ "$kind" == runtime ]] || label=''
+    # Simulate a transient inspection error *after* the plan was built.
+    if [[ "$id" == management && "${INSPECT_FAIL:-false}" == true && "$(cfg_get "$(update_image_state)" STATUS)" == updating && ! -f "$TEST_ROOT/failed-inspection" ]]; then
+        touch "$TEST_ROOT/failed-inspection"
+        return 1
+    fi
     generation="$(cat "$TEST_ROOT/targets/${id//\//_}")"
     [[ "$generation" != "$DESIRED" ]] || flags+=(--matches)
     [[ "$id" != "$BLOCK" ]] || flags+=(--error 'Required offline bundle is absent')
@@ -99,6 +104,19 @@ before="$(sha256sum "$GB_STATE/upgrades.json" "$(update_image_state)")"
 GB_DRY_RUN=true upgrade_cli --all --force --json > /dev/null
 upgrade_cli --targets '' --json >/dev/null
 [[ "$before" == "$(sha256sum "$GB_STATE/upgrades.json" "$(update_image_state)")" && "$(wc -l < "$calls")" == 12 ]]
+# A transient pre-apply failure must remain failed even if inspection works
+# again immediately. Other selected APIs still run. Retry targets only the failure.
+if INSPECT_FAIL=true upgrade_cli --force --target management --target runtime/query.example.test/v3 --json > "$TEST_ROOT/inspect.json"; then exit 1; fi
+[[ "$(cfg_get "$(update_image_state)" STATUS)" == failed ]]
+[[ "$(cfg_get "$(update_image_state)" PENDING_TARGET)" == management ]]
+[[ "$(tail -1 "$calls")" == 'runtime/query.example.test/v3 force=true' ]]
+"$GB_PYTHON" - "$TEST_ROOT/inspect.json" <<'PYTHON'
+import json, sys
+plan = json.load(open(sys.argv[1]))
+assert plan["pending"] == 1 and plan["targets"][0]["outcome"] == "failed", plan
+PYTHON
+upgrade_cli --retry --json > /dev/null
+[[ "$(tail -1 "$calls")" == 'management force=false' ]]
 # Code/configuration changing during the operation is not silently blessed.
 CHANGE_DURING_APPLY=management
 if upgrade_cli --target management --force --json > "$TEST_ROOT/raced.json"; then exit 1; fi

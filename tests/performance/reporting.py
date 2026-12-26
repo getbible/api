@@ -322,26 +322,35 @@ def run(args: argparse.Namespace, path: Path) -> dict[str, Any]:
         profiles, result["seed_seconds"] = seed(store, args, seed_start)
         progress("Refreshing derived hourly reporting data")
         result["backfill"] = refresh(store, args.rollup_timeout)
-        result["database_bytes"] = store.storage()["bytes"]
+        history = store.storage()
+        result["database_bytes"] = history["bytes"]
+        result["history_files_bytes"] = history["files"]
+        result["history_active_bytes"] = history["active_bytes"]
     ingestor = Ingestor(path, end + 1, args.ingest_rate)
     ingestor.start()
     try:
         if not ingestor.started_event.wait(10) or ingestor.error:
             raise RuntimeError("Concurrent ingestion could not start: " + ingestor.error)
-        windows = sorted({min(args.days, days) for days in (1, 7, 30)})
+        # The dashboard's Live preset covers 900 seconds. Keep the same
+        # exclusive end across all reports so concurrent writes cannot
+        # introduce a race into the independent expected totals.
+        windows = [900, *sorted({min(args.days, days) * DAY for days in (1, 7, 30)})]
         scopes = (("all", {}), ("endpoint", {"endpoint": profiles[0]["endpoint"]}),
                   ("service", {"endpoint_kind": "mcp"}),
                   ("translation", {"translation": profiles[0]["translation"]}),
                   ("partial-hour", {}))
         for repeat in range(args.repeat):
-            for days in windows:
+            for seconds in windows:
+                days = seconds / DAY if seconds < DAY else seconds // DAY
+                label = "live" if seconds < DAY else f"{days}d"
                 for name, filters in scopes:
-                    start, until = end - days * DAY, end
+                    start, until = end - seconds, end
                     if name == "partial-hour":
                         start, until = start + 137, until - 211
                     totals = expected(profiles, args, seed_start, start, until, filters)
                     began = time.perf_counter()
-                    report: dict[str, Any] = {"days": days, "scope": name, "repeat": repeat + 1}
+                    cpu = time.thread_time()
+                    report: dict[str, Any] = {"days": days, "window_seconds": seconds, "scope": name, "repeat": repeat + 1}
                     try:
                         with TelemetryStore(path, readonly=True, query_timeout=args.query_timeout) as reader:
                             reader.db.execute("BEGIN")
@@ -352,12 +361,14 @@ def run(args: argparse.Namespace, path: Path) -> dict[str, Any]:
                         report.update(seconds=time.perf_counter() - began, correct=False,
                                       error=f"{type(error).__name__}: {error}")
                         result["failures"].append(report)
+                    report["reader_cpu_seconds"] = time.thread_time() - cpu
                     result["reports"].append(report)
-                    progress(f"{days}d {name}: {report['seconds']:.3f}s; correct={report['correct']}")
+                    progress(f"{label} {name}: {report['seconds']:.3f}s; correct={report['correct']}")
                 began = time.perf_counter()
-                report = {"days": days, "scope": "partial-hour-series", "repeat": repeat + 1}
+                cpu = time.thread_time()
+                report = {"days": days, "window_seconds": seconds, "scope": "partial-hour-series", "repeat": repeat + 1}
                 try:
-                    start, until = end - days * DAY + 137, end - 211
+                    start, until = end - seconds + 137, end - 211
                     with TelemetryStore(path, readonly=True, query_timeout=args.query_timeout) as reader:
                         reader.db.execute("BEGIN")
                         series = reader.series(start, until, bucket_seconds=60)
@@ -368,8 +379,9 @@ def run(args: argparse.Namespace, path: Path) -> dict[str, Any]:
                     report.update(seconds=time.perf_counter() - began, correct=False,
                                   error=f"{type(error).__name__}: {error}")
                     result["failures"].append(report)
+                report["reader_cpu_seconds"] = time.thread_time() - cpu
                 result["reports"].append(report)
-                progress(f"{days}d series: {report['seconds']:.3f}s; correct={report['correct']}")
+                progress(f"{label} series: {report['seconds']:.3f}s; correct={report['correct']}")
     finally:
         ingestor.stop_event.set()
         ingestor.join(timeout=30)
@@ -389,10 +401,12 @@ def run(args: argparse.Namespace, path: Path) -> dict[str, Any]:
 def main() -> int:
     args = arguments()
     began = time.perf_counter()
+    cpu = time.process_time()
     with tempfile.TemporaryDirectory(prefix="getbible-reporting-benchmark-", dir=args.work_dir) as directory:
         progress(f"Disposable benchmark: {args.rows_per_day * args.days:,} rows; {args.dimensions} profiles")
         result = run(args, Path(directory) / "traffic.sqlite3")
     result["total_seconds"] = time.perf_counter() - began
+    result["process_cpu_seconds"] = time.process_time() - cpu
     result["process_peak_rss_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result["ok"] else 1

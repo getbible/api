@@ -52,6 +52,12 @@ wait_image_update() {
     container bash -s -- "$1" "${2:-current}" < "$ROOT/tests/integration/wait-image-update.sh"
 }
 
+snapshot_service_owners() {
+    container /usr/bin/python3 - getbible-query getbible-search getbible-mcp www-data getbible-dashboard \
+        < "$ROOT/tests/integration/image_identities.py"
+    container stat -Lc "%u:%g" /srv/getbible/static.example.test/v2/test/1/1.json /var/log/getbible/mcp.example.test/app/mcp.log
+}
+
 runtime_generations() {
     # shellcheck disable=SC2016
     container bash -Eeuo pipefail -c 'for kind in query search; do
@@ -178,6 +184,16 @@ extract_deployment_files() (
 )
 
 BASE_IMAGE="$GETBIBLE_IMAGE_REPOSITORY:$GETBIBLE_IMAGE_TAG"
+# Measure a streaming, reproducible archive proxy without writing an image
+# tarball on the runner. This is not an estimate of registry delta downloads.
+image_bytes="$(docker image inspect --format '{{.Size}}' "$BASE_IMAGE")"
+printf 'disposable-image docker_reported_bytes=%s\n' "$image_bytes"
+if (( $(df -B1 --output=avail / | tail -1) > 2 * image_bytes + 1073741824 )); then
+    archive_bytes="$(docker image save "$BASE_IMAGE" | gzip -1nc | wc -c)"
+    printf 'disposable-image saved_gzip_1_bytes=%s\n' "$archive_bytes"
+else
+    echo 'disposable-image saved_gzip_1_bytes=unavailable (runner disk reserve)'
+fi
 extract_deployment_files "$BASE_IMAGE" "$TEST_ROOT/candidate"
 cmp "$ROOT/compose.yaml" "$TEST_ROOT/candidate/compose.yaml"
 cmp "$ROOT/.env.example" "$TEST_ROOT/candidate/.env"
@@ -200,6 +216,7 @@ container getbible --help >/dev/null
 container getbible.sh --help >/dev/null
 container test ! -d /usr/share/getbible/api/.git
 
+container python3 -I - docker-idle < "$ROOT/tests/performance/deployment.py"
 prepare_fixture_repository
 
 # After fixtures are local, remove the network before endpoint deployment.
@@ -331,7 +348,9 @@ assert plan["memory_budget"]["proposed"] == "auto" and not plan["memory_budget"]
 print(plan["plan_id"])
 PYREALIGN
 )"
-manager resources realign --expected-plan "$REALIGN_PLAN" --apply --json > "$TEST_ROOT/realign-applied.json"
+container env GB_UI=none GB_YES=true GB_VERIFY_PUBLIC=false python3 -I - docker-realignment \
+    getbible resources realign --expected-plan "$REALIGN_PLAN" --apply --json --yes \
+    < "$ROOT/tests/performance/deployment.py" > "$TEST_ROOT/realign-applied.json"
 manager resources realign --json > "$TEST_ROOT/realign-after.json"
 python3 - "$TEST_ROOT/realign-applied.json" "$TEST_ROOT/realign-after.json" <<'PYREALIGN'
 import json, sys
@@ -426,8 +445,7 @@ mcp_protocol > "$TEST_ROOT/mcp-token-call.json"
 mcp_telemetry_check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["request_id"])' "$TEST_ROOT/mcp-token-call.json")" discover_apis
 mcp_service_checks
 container /usr/local/lib/getbible/getbible-identities show > "$TEST_ROOT/identities-before.json"
-container bash -Eeuo pipefail -c 'id getbible-query; id getbible-search; id getbible-mcp; id www-data
-stat -Lc "%u:%g" /srv/getbible/static.example.test/v2/test/1/1.json /var/log/getbible/mcp.example.test/app/mcp.log' > "$TEST_ROOT/owners-before"
+snapshot_service_owners > "$TEST_ROOT/owners-before"
 container bash -Eeuo pipefail -c 'find /var/lib/getbible -name "*.pub" -type f -exec sha256sum {} +' > "$TEST_ROOT/keys-before"
 test -s "$TEST_ROOT/keys-before"
 container touch /var/log/getbible/recreation-sentinel
@@ -446,8 +464,7 @@ compose up -d --wait --wait-timeout 240
 CONTAINER="$(compose ps -q getbible)"
 wait_image_update "$BASE_VERSION"
 container /usr/local/lib/getbible/getbible-identities show > "$TEST_ROOT/identities-after.json"
-container bash -Eeuo pipefail -c 'id getbible-query; id getbible-search; id getbible-mcp; id www-data
-stat -Lc "%u:%g" /srv/getbible/static.example.test/v2/test/1/1.json /var/log/getbible/mcp.example.test/app/mcp.log' > "$TEST_ROOT/owners-after"
+snapshot_service_owners > "$TEST_ROOT/owners-after"
 container bash -Eeuo pipefail -c 'find /var/lib/getbible -name "*.pub" -type f -exec sha256sum {} +' > "$TEST_ROOT/keys-after"
 cmp "$TEST_ROOT/identities-before.json" "$TEST_ROOT/identities-after.json"
 cmp "$TEST_ROOT/owners-before" "$TEST_ROOT/owners-after"
@@ -501,6 +518,7 @@ request query.example.test /v3/test/Ge1:1 --fail -H "Authorization: Bearer $TOKE
     | python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["test_1_1"]["verses"][0]["text"] == "In the beginning God created the heaven and the earth."'
 request search.example.test /v3/test/beginning --fail \
     | python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["query"]["kind"] == "search" and data["results"]'
+container python3 -I - docker-multiversion < "$ROOT/tests/performance/deployment.py"
 runtime_generations > "$TEST_ROOT/image-generations-before"
 container sha256sum /srv/getbible/static.example.test/v2/test/1/1.json > "$TEST_ROOT/static-before"
 
@@ -545,6 +563,58 @@ request search.example.test /v3/test/beginning --fail >/dev/null
 mcp_protocol > /dev/null
 mcp_service_checks
 container /usr/share/getbible/api/docker/healthcheck.sh
+
+# The PR acceptance image uses a published manager. Apply the branch's repair
+# in this disposable failed fixture only, leaving the package upgrade checks
+# above and the next replacement image untouched.
+container /usr/bin/python3 - <<'PY'
+import json
+from pathlib import Path
+import time
+
+incident = Path("/var/lib/getbible/telemetry/service-alerts/getbible-image-update.service.json")
+deadline = time.monotonic() + 30
+while not incident.exists() or not json.loads(incident.read_text())["active"]:
+    if time.monotonic() >= deadline:
+        raise RuntimeError("Failed image did not open a service incident")
+    time.sleep(.2)
+PY
+for repair_file in src/lib/upgrades.sh src/apps/telemetry/getbible_telemetry/{collector,service_alerts}.py; do
+    docker cp "$ROOT/$repair_file" "$CONTAINER:/usr/lib/getbible-api/$repair_file"
+done
+container sed -i '/^ExecStartPre=\/bin\/false$/d' \
+    /usr/lib/getbible-api/src/types/runtime/templates/service.tmpl \
+    /usr/lib/getbible-api/src/systemd/getbible-mcp.service.tmpl
+manager update --all
+container systemctl is-failed --quiet getbible-image-update.service
+container /usr/bin/python3 - "$FAILED_VERSION" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+state = Path("/var/lib/getbible/state/image-update.conf")
+data = dict(line.split("=", 1) for line in state.read_text().splitlines() if "=" in line)
+assert data["STATUS"] == "current" and data["APPLIED_VERSION"] == data["DESIRED_VERSION"] == sys.argv[1]
+unit = "getbible-image-update.service"
+stamp = subprocess.check_output(["systemctl", "show", "-p", "ExecMainExitTimestampMonotonic",
+                                 "--value", unit], text=True).strip()
+assert int(stamp) > 0 and data["MANUAL_REPAIR"].endswith(":" + stamp)
+incident = state.parent.parent / "telemetry/service-alerts" / (unit + ".json")
+deadline = time.monotonic() + 150
+while True:
+    result = json.loads(incident.read_text())
+    if not result["active"]:
+        assert result["last_event"] == "recovered" and result["recovery"] == "manual"
+        break
+    if time.monotonic() >= deadline:
+        raise RuntimeError("The retained failed oneshot still reports an active incident")
+    time.sleep(1)
+PY
+request query.example.test /v3/test/Ge1:1 --fail -H "Authorization: Bearer $TOKEN" >/dev/null
+request search.example.test /v3/test/beginning --fail >/dev/null
+mcp_protocol >/dev/null
 
 # Exercise a versioned history migration with an earlier schema's actual
 # table shape. Existing records and collector positions must remain usable.

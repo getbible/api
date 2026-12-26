@@ -261,6 +261,44 @@ telemetry spool is not necessarily closed: `getbible capacity --json` reports
 the reclamation reason before any safe removal. Keep unread files and files
 with writable descriptors intact.
 
+## Measuring reporting cost
+
+On a **disposable host** with free space for a temporary database, start with
+a small synthetic history. Increase the number of rows only after checking
+available space and the database, WAL and temporary file sizes. The default
+nine-million-request fixture can require many GiB. Do not run it on a live
+installation or use its history as a fixture.
+
+```sh
+python3 tests/performance/reporting.py --rows-per-day 1000 --days 30
+python3 tests/performance/reporting.py --rows-per-day 10000 --days 30 --repeat 3
+```
+
+Both runs cover Live (900 seconds), 24 hours, seven days and 30 days while
+another connection ingests requests. Each report ends at a fixed boundary
+before the new writes so its expected totals are deterministic. Check
+`ok`, failures, late joins and ingestion progress before comparing timings.
+Reader CPU seconds exclude the ingest thread. Elapsed seconds include waits.
+Process peak RSS includes fixture creation, backfill, reads and writes together.
+History file sizes include the database, WAL and shared memory at the end of
+backfill. These are separate from transport spools, backup space and image
+layers. Repeat each revision under equivalent limits, storage and competing
+load. Keep the per-report timeout fixed.
+
+A sparse history can contain hundreds of gaps. Reports reuse just the ready
+hours in the requested snapshot, skip gaps with no records and read late or
+partial intervals directly from canonical history. This avoids SQLite's limit
+on compound queries and preserves exact distinct counts across intervals.
+Existing schema 3 data needs no conversion. An older release that fails with
+`too many terms in compound SELECT` can use a shorter window until the
+updated reporting code is installed and applied. Keep the existing history.
+
+The planner tests check allocation at the admission boundary. A plan that
+fits the desired ceilings can still be blocked during replacement if live
+workers and the candidate cannot coexist. Inspect the serving generations,
+allow retiring workers to drain and review the budget again. Never count a
+target ceiling as measured RSS or add worker RSS to estimate unique memory.
+
 ## Verification
 
 The CI suite checks allocation and update overlap, environment precedence,
@@ -269,3 +307,24 @@ adaptive hysteresis, storage reservations and hard-link accounting. Disposable
 Ubuntu acceptance tests exercise real Unix sockets, systemd services, nginx,
 candidate readiness, graceful drain and rollback. Docker acceptance checks
 cgroup limits, offline deployment and restoration after container recreation.
+
+### Reading disposable deployment measurements
+
+The existing Ubuntu and Compose acceptance jobs print
+`disposable-resource-sample` JSON on stderr. During the existing realignment
+transaction a sampler observes cgroup v2 every 250 ms and for a further second
+after exit. It records aggregate and per-service memory, Gunicorn processes,
+service counts and CPU, throttling, pressure and OOM counters. Service peaks
+combine coexisting generations **at each observation**. Compare the first and
+last counters only if membership is stable. On native hosts a root cgroup
+without a memory counter reports null. A missing service or counter is unknown.
+Sampling includes the observer itself and can miss short peaks.
+
+The Docker job additionally measures idle and warmed multi-version fixtures,
+reports the Docker image size and, with sufficient runner storage, a gzip
+level 1 archive of `docker image save`. Registry compression and reused layers
+can give different transfer sizes. The allocated-byte snapshots include offline
+interpreters, wheels, deployed and retained releases, caches, telemetry, logs,
+backups and free backup space. Spools are a subset of logs. Never add free
+space to allocated sizes. These observations use disposable fixtures only
+and cannot establish an operator's sizing profile.
