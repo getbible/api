@@ -23,10 +23,10 @@ endpoint_apply_abort() {
     if declare -F "type_${EP_TYPE}_before_abort" >/dev/null; then
         "type_${EP_TYPE}_before_abort" "$domain" || recovery=false
     fi
-    if [[ -n "${EP_ENABLE_BACKUP:-}" ]]; then
-        gb_restore_file "$(nginx_enabled_file "$domain")" "$EP_ENABLE_BACKUP" || recovery=false
+    if ! nginx_transaction_rollback "$domain"; then
+        gb_warn "nginx recovery failed; inspect the service before retrying the deployment."
+        recovery=false
     fi
-    nginx_transaction_rollback "$domain" || recovery=false
     if declare -F "type_${EP_TYPE}_abort" >/dev/null; then
         if [[ "$recovery" == true ]]; then
             "type_${EP_TYPE}_abort" "$domain" || recovery=false
@@ -86,8 +86,6 @@ endpoint_apply_transaction() {
         tg_notify fail "Domain update failed: $domain" "Certificate renewal hook installation failed; services and routing were not changed."
         return 1
     fi
-    EP_ENABLE_BACKUP="$(gb_new_backup_set "site-enable-$EP_SLUG")" || return 1
-    gb_backup_file "$(nginx_enabled_file "$domain")" "$EP_ENABLE_BACKUP" || return 1
     nginx_transaction_begin "$domain" || return 1
     if [[ "$local_apply" != true && "$live" == true ]] && declare -F cloudflare_protect_access >/dev/null; then
         cloudflare_protect_access "$domain" || { endpoint_apply_abort "$domain" "Could not protect shared-cache access"; return 1; }
@@ -102,18 +100,17 @@ endpoint_apply_transaction() {
     fi
 
     stage="$(gb_tmpdir)/stage-$EP_SLUG"
-    rm -rf -- "$stage" || return 1
+    rm -rf -- "$stage" || { endpoint_apply_abort "$domain" "Could not clear the nginx staging directory"; return 1; }
     nginx_render_global "$stage" && nginx_render_endpoint "$stage" || { endpoint_apply_abort "$domain" "nginx rendering failed"; return 1; }
-    nginx_enable_site "$domain" || { endpoint_apply_abort "$domain" "Could not enable the nginx site"; return 1; }
     if declare -F "type_${EP_TYPE}_before_switch" >/dev/null; then
         "type_${EP_TYPE}_before_switch" "$domain" || { endpoint_apply_abort "$domain" "Could not prepare the traffic switch"; return 1; }
     fi
     configuration_transaction_phase "$domain" switching || { endpoint_apply_abort "$domain" "Could not retain the traffic-switch journal"; return 1; }
-    nginx_apply_stage "$stage" "$EP_SLUG" || { endpoint_apply_abort "$domain" "nginx rejected the endpoint configuration"; return 1; }
+    nginx_apply_stage "$stage" "$EP_SLUG" "$domain" || { endpoint_apply_abort "$domain" "nginx rejected the endpoint configuration"; return 1; }
 
     if [[ "$local_apply" != true && "$live" == true ]] && ! nginx_external_tls && ! nginx_cert_exists "$domain"; then
         if certs_obtain "$domain"; then
-            rm -rf -- "$stage" || return 1
+            rm -rf -- "$stage" || { endpoint_apply_abort "$domain" "Could not clear the nginx staging directory for TLS"; return 1; }
             nginx_render_global "$stage" && nginx_render_endpoint "$stage" || { endpoint_apply_abort "$domain" "TLS configuration rendering failed"; return 1; }
             nginx_apply_stage "$stage" "$EP_SLUG" || { endpoint_apply_abort "$domain" "nginx rejected the TLS configuration"; return 1; }
         else
@@ -128,7 +125,6 @@ endpoint_apply_transaction() {
     nginx_transaction_commit "$domain" || return 1
     _EP_ORIGIN_COMMITTED=true
     configuration_transaction_phase "$domain" origin-committed || { gb_warn "The origin is committed; its configuration journal needs reconciliation."; return 1; }
-    EP_ENABLE_BACKUP=""
     # Go-live verifies this origin before changing public DNS. The committed
     # runtime stays active if this check fails; the caller records the failure.
     if [[ "${GOLIVE_CHECK_ORIGIN:-false}" == true ]]; then
