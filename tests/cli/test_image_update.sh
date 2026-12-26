@@ -25,6 +25,7 @@ calls="$TEST_ROOT/calls"; : > "$calls"
 CODE=a
 FAIL=''
 resources_plan() { :; }
+# shellcheck disable=SC2317 # Called by the sourced upgrade planner.
 sd_available() { return 1; }
 tg_notify() { :; }
 upgrade_describe() {
@@ -72,6 +73,7 @@ cat > "$GB_SYSTEMCTL" <<'SYSTEMCTL'
 printf 'ActiveState=failed\nResult=exit-code\nExecMainExitTimestampMonotonic=100000000\n'
 SYSTEMCTL
 chmod +x "$GB_SYSTEMCTL"
+# shellcheck disable=SC2317 # Called by the sourced upgrade planner.
 sd_available() { return 0; }
 [[ -z "$(GB_IMAGE_UPDATE_WAIT=true upgrade_failed_image_run)" ]]
 [[ -z "$(GB_SYSTEMCTL=/bin/false upgrade_failed_image_run)" ]]
@@ -79,6 +81,7 @@ FAIL=''; : > "$calls"
 upgrade_cli --all >/dev/null
 [[ "$(cfg_get "$(update_image_state)" MANUAL_REPAIR)" == "$(cat /proc/sys/kernel/random/boot_id):100000000" ]]
 [[ -z "$(cfg_get "$(update_image_state)" PENDING_TARGET)" ]]
+# shellcheck disable=SC2317 # Called by the sourced upgrade planner.
 sd_available() { return 1; }
 [[ "$(cat "$calls")" == management ]]
 [[ "$(cfg_get "$(update_image_state)" STATUS)" == current && "$(cfg_get "$(update_image_state)" APPLIED_VERSION)" == 3.0.0 ]]
@@ -89,6 +92,7 @@ cfg_set "$(update_image_state)" STATUS updating
 (
     original="$(declare -f cfg_set)"
     eval "${original/cfg_set/cfg_set_saved}"
+    # shellcheck disable=SC2317 # Called by the sourced atomic result writer.
     cfg_set() { [[ "$2" != MANUAL_REPAIR ]] && cfg_set_saved "$@"; }
     if upgrade_image_result "$(update_image_state)" 4.0.0 current 0 0 '' ''; then exit 1; fi
 )
