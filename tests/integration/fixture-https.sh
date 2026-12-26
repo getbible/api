@@ -18,8 +18,8 @@ fixture=$(mktemp)
 trap 'rm -f -- "$fixture"' EXIT
 sed 's/^    listen 443 ssl/    listen 127.0.0.1:443 ssl/' "$template" > "$fixture"
 grep -q '^    listen 127\.0\.0\.1:443 ssl' "$fixture"
-unshare --mount --propagation private bash -ec '
+unshare --mount --propagation private bash -se -- "$fixture" "$template" "$@" <<'BASH'
     mount --bind "$1" "$2"
     shift 2
     exec "$@"
-' -- "$fixture" "$template" "$@"
+BASH
