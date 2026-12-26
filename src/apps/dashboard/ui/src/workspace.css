@@ -1,0 +1,54 @@
+.api-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(125px, 1fr) minmax(120px, 1fr);
+    align-items: end;
+    gap: 12px 18px;
+    padding: 16px 32px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+}
+.api-toolbar label { display: grid; gap: 5px; min-width: 0; color: var(--muted); font-size: .77rem; font-weight: 550 }
+.api-toolbar .form-select { font-weight: 500; min-width: 0; text-overflow: ellipsis }
+.api-toolbar .custom-range { grid-column: 1 / -1; padding: 0 }
+.api-toolbar .custom-range input { margin: 0; max-width: 100%; min-width: 0 }
+.scope-links { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
+.panel > .scope-links { padding: 4px 20px 18px }
+.scope-summary { color: var(--muted); font-size: .83rem; overflow-wrap: anywhere; margin: 6px 0 0 }
+.api-row { display: grid; grid-template-columns: minmax(180px, 2fr) .65fr .7fr 1.5fr; align-items: center; gap: 12px;
+    border: 0; border-top: 1px solid var(--line); background: transparent; width: 100%; padding: 15px 20px;
+    font-size: .86rem; color: var(--muted); text-align: left; overflow-wrap: anywhere }
+.api-row strong { color: var(--accent); font-weight: 600 }
+.api-row > * { justify-self: start }
+.api-row:hover { background: var(--surface2) }
+.scope-caption { font-size: .82rem; color: var(--muted); margin-bottom: 18px }
+.scope-caption strong { color: var(--text) }
+button.metric { text-align: left; color: var(--text); cursor: pointer; width: 100% }
+button.metric:hover { border-color: var(--accent) }
+button.metric > span::after { content: ' ↗'; color: var(--accent) }
+.sidebar nav .workspace-label { display: block; margin: 16px 12px 6px; font-size: .69rem; text-transform: uppercase; letter-spacing: .11em }
+.sidebar nav svg { flex-shrink: 0 }
+.quick-nav { display: none }
+.scope-target { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 14px 20px;
+    border-bottom: 1px solid var(--line); overflow-wrap: anywhere; color: var(--muted); font-size: .82rem }
+.scope-target strong { color: var(--text); font-size: .95rem }
+.fact-list > div > strong, .panel-title > div { min-width: 0; overflow-wrap: anywhere }
+@media (max-width: 1200px) { .api-toolbar { padding-inline: 24px } }
+@media (max-width: 960px) {
+    .api-row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 14px }
+    .api-row > :last-child { grid-column: 1; grid-row: 2; font-size: .76rem }
+    .api-toolbar { gap: 10px }
+    .page-heading { flex-wrap: wrap; gap: 12px }
+}
+@media (max-width: 760px) {
+    .api-toolbar { padding: 12px 16px; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+    .api-toolbar > label:first-child { grid-column: 1 / -1 }
+    .api-toolbar .custom-range label { width: 100% }
+    .quick-nav { position: fixed; z-index: 100; inset: auto 0 0; display: grid; grid-template-columns: repeat(4, 1fr); background: var(--surface);
+        border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom) }
+    .quick-nav button { display: grid; justify-items: center; align-content: center; gap: 4px; padding: 9px 0; font-size: .72rem; border: 0;
+        background: none; color: var(--muted); min-height: 54px }
+    .quick-nav button.active { color: var(--accent); background: var(--accent-soft); font-weight: 650 }
+    .console .main-area .content { padding-bottom: calc(72px + env(safe-area-inset-bottom)) }
+    .api-row { padding: 14px 16px }
+    .scope-links { gap: 6px }
+}

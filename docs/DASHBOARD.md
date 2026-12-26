@@ -85,8 +85,12 @@ installed management release and the Docker image, APT package or Git checkout.
 An API endpoint such as `v3` has its own version. The Docker status also shows
 the last fully applied image. A partial or failed update can leave an older
 generation serving. Select **Check pending targets** for the current plan,
-including each target's serving state and reason. A version label alone does
-not prove that code changed. No upgrade runs without review and confirmation.
+including each target's serving state and reason. The header compares installed
+and serving fingerprints. A reused dashboard can have an older version label
+than the manager. A different fingerprint, an unapplied Docker image, or a
+recorded pending, updating, partial or failed image state needs review.
+Incomplete evidence shows **Release alignment unknown**. Matching dashboard
+code does not certify individual endpoints. No upgrade runs without review and confirmation.
 
 The header reads local release markers through the broker. It does not call
 `dashboard status`, initialize an installation, take the management lock, or
@@ -151,6 +155,32 @@ nginx overwrites the dashboard's client-address header using its verified
 forwarded identity. Configure HAProxy to overwrite its forwarded address from a
 verified Cloudflare connection; do not trust arbitrary public headers. IP blocking
 affects every person sharing that public address, so keep CLI access available.
+
+## Follow an API from traffic to management
+
+Start with **All APIs** and choose an API domain. For a domain with several
+versions, select an endpoint to narrow the report. **Inspect APIs** lists
+registered services even when no traffic was recorded. Select one to check
+publication, readiness, the latest upgrade attempt and its traffic. Events
+cover the entire domain. Runtime translation memory can be narrowed to a
+specific version.
+
+Select **View errors** in the overview to see the matching origin requests,
+including MCP failures returned over HTTP 200. Open a request and choose
+**Manage this target** to inspect its registered endpoint. Review the domain,
+version and arguments before submitting. Static roots use the management label
+`root`. MCP services use their domain alone. Neither adds a synthetic version
+to a traffic query. Removed or disabled targets cannot run scoped actions.
+
+**Back to overview** keeps the chosen API, interval and common filters.
+Browser Back, Forward and reload restore the view within the same authenticated
+session. Fixed intervals retain their exact boundaries. **Live** moves with
+the current time. Select **All APIs** to widen the API scope and **Clear all**
+to remove request filters.
+
+Use **Open server management** for actions that affect a whole domain or
+host. The API selection stays visible for your return. Server management,
+operation history, Resources, Storage, Sessions and Audit are server-wide.
 
 ## Live reports and retained history
 

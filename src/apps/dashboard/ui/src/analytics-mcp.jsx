@@ -19,7 +19,7 @@ const breakdowns = [
     ['status', 'HTTP responses', 'Includes rejected and malformed origin requests', 'HTTP status'],
 ];
 
-export default function McpTraffic({filters, range, live, refresh, onFilter, onError, onZoom}) {
+export default function McpTraffic({filters, range, live, refresh, onFilter, onError, onZoom, onErrors}) {
     const scoped = useMemo(() => mcpReportFilters(filters), [filters]);
     const {mcp} = useReports({page: 'MCP traffic', range, live, filters: scoped, refresh, onError});
     const report = mcp.data;
@@ -39,7 +39,11 @@ export default function McpTraffic({filters, range, live, refresh, onFilter, onE
     durationChart.xAxis.axisLabel = {hideOverlap: true};
     return <><ReportState report={mcp} label="MCP traffic"/>
         <p className="text-secondary">MCP origin requests are counted once, including requests rejected before protocol handling. Protocol methods and outcomes appear when captured; user agents remain available independently of declared client metadata.</p>
-        <div className="metric-grid">{cards.map(([name, value, detail]) => <div className="metric panel" key={name}><span>{name}</span><strong>{value}</strong><small>{detail}</small></div>)}</div>
+        <div className="metric-grid">{cards.map(([name, value, detail]) => {
+            const content = <><span>{name}</span><strong>{value}</strong><small>{detail}</small></>;
+            return name === 'Errors' ? <button key={name} className="metric panel" aria-label="View errors" onClick={onErrors}>{content}</button> :
+                <div className="metric panel" key={name}>{content}</div>;
+        })}</div>
         <div className="overview-grid">
             <Panel className="flow-panel" title="MCP requests and errors" detail="HTTP failures and captured MCP failures" actions={<button className="btn btn-sm btn-outline-secondary" onClick={() => inspect('endpoint_kind', 'mcp', scoped)}>Explore requests</button>}>
                 <Chart label="MCP requests and errors over time" height={300} onZoom={onZoom} option={lineOption(report.series || [], [['calls', 'Requests'], ['errors', 'Errors']], {zoom: true})}/>

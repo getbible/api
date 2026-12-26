@@ -96,6 +96,7 @@ try {
     assert.equal(result.operation, value === undefined ? 'settings.show' : 'settings.set');
     assert.equal(result.exit_code === 0, expected === 'succeeded');
     await button('Close details').click();
+    await button('Back to overview').click();
     await page.reload();
     assert.deepEqual(await overview(), before);
     console.log(result.operation, result.status);
@@ -120,6 +121,34 @@ try {
   await button('Refresh all').click();
   await button(/^Settings Environment/).waitFor();
   await page.getByText('Management available', {exact: true}).waitFor();
+  // The journal reader reports its actual label even without systemd under
+  // the disposable prefix. A missing argument would enumerate both siblings.
+  await button('Back to overview').click();
+  await page.getByLabel('Time range', {exact: true}).selectOption('7 days');
+  await page.getByLabel('API domain', {exact: true}).selectOption('query.example.test');
+  await page.getByLabel('API endpoint', {exact: true}).selectOption('v3');
+  await overview();
+  const selected = await page.evaluate(() => history.state.getBible);
+  await button('View errors').click();
+  const failed = page.getByRole('row').filter({has: page.getByRole('cell', {name: '503', exact: true})});
+  await failed.getByRole('button').first().click();
+  await button('Manage this target').click();
+  await button(/^View service journal/).click();
+  await button('Review operation').click();
+  await page.getByRole('dialog').getByText('query.example.test/v3/', {exact: true}).waitFor();
+  const result = page.waitForResponse(async response => response.url().startsWith(origin + '/api/jobs/') &&
+    (await response.json()).status === 'succeeded');
+  await button('Run operation').click();
+  const checked = await (await result).json();
+  assert.equal(checked.operation, 'logs.view');
+  assert.equal(checked.arguments.endpoint, 'v3');
+  assert.equal(checked.arguments.kind, 'journal');
+  assert.match(checked.output, /== query\.example\.test v3 ==/);
+  assert.doesNotMatch(checked.output, / v2 /);
+  await button('Close details').click();
+  await button('Back to overview').click();
+  assert.deepEqual(await overview(), before);
+  assert.deepEqual(await page.evaluate(() => history.state.getBible), selected);
   assert.deepEqual(errors, []);
   console.log('Management recovered. Reporting stable.');
 } catch (error) {

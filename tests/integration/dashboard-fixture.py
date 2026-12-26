@@ -19,6 +19,13 @@ def fixture(root):
     # All manager commands inherit only the broker's disposable prefix.
     (root / "var/log/getbible/management/app").mkdir(parents=True)
     (root / "var/lib/getbible").mkdir(parents=True)
+    registry = root / "etc/getbible/endpoints/query.example.test"
+    (registry / "versions").mkdir(parents=True)
+    (registry / "endpoint.conf").write_text(
+        "DOMAIN=query.example.test\nKIND=query\nTYPE=runtime\nLIVE=true\nENABLED=true\n")
+    for label in ("v2", "v3"):
+        (registry / "versions" / (label + ".conf")).write_text(
+            f"LABEL={label}\nAPP_VERSION={label}\nENABLED=true\n")
     history = root / "traffic.sqlite3"
     store = TelemetryStore(history)
     with store.db:
@@ -29,14 +36,14 @@ def fixture(root):
                          endpoint="query.example.test", source="edge", record_key=f"fixture-{n}")
     store.close()
     release = root / "release.json"
-    release.write_text(json.dumps({"version": "3.7.1", "revision": "fixture"}))
+    release.write_text(json.dumps({"version": "3.7.1", "revision": "fixture", "fingerprint": "a" * 64}))
     config = Config(enabled=True, domain="dashboard.example.test", state_dir=str(root / "sessions"),
                     socket_path=str(root / "http.sock"), broker_socket=str(root / "broker.sock"),
                     static_dir=str(ROOT / "src/apps/dashboard/static"), telemetry_db=str(history),
                     release_file=str(release))
     installed = root / "usr/local/lib/getbible/apps/dashboard/release.json"
     installed.parent.mkdir(parents=True)
-    installed.write_text(json.dumps({"version": "3.7.2"}))
+    installed.write_text(json.dumps({"version": "3.7.2", "fingerprint": "b" * 64}))
     telegram = FakeTelegram()
     app = Dashboard(config, telegram=telegram)
     app.auth.set_password("Synthetic test password only")
