@@ -405,7 +405,9 @@ print(plan["plan_id"])
 PYREALIGN
 )"
 start_probe
-"$GB" resources realign --memory-budget 6G --expected-plan "$REALIGN_PLAN" --apply --json > /srv/getbible-ci/realign-applied.json
+python3 -I "$ROOT/tests/performance/deployment.py" native-realignment \
+    "$GB" resources realign --memory-budget 6G --expected-plan "$REALIGN_PLAN" --apply --json \
+    > /srv/getbible-ci/realign-applied.json
 stop_probe
 "$GB" resources realign --memory-budget 6G --json > /srv/getbible-ci/realign-after.json
 /usr/bin/python3 - /srv/getbible-ci/realign-applied.json /srv/getbible-ci/realign-after.json <<'PYREALIGN'
