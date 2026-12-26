@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "src/apps/dashboard"))
 sys.path.insert(0, str(ROOT / "src/apps/telemetry"))
 
 from getbible_dashboard.auth import AuthStore
+from getbible_dashboard.broker import BrokerClient, BrokerError
 from getbible_dashboard.config import Config
 from getbible_dashboard.lifecycle import ReportingUnavailable, ViewerLifecycle
 from getbible_dashboard.server import Dashboard, DashboardHTTPServer, DashboardHandler
@@ -191,6 +192,60 @@ class HTTPTests(unittest.TestCase):
         self.app.reconfigure(config)
         self.assertEqual(self.request("GET", "/health")[2]["release"], original)
         self.assertEqual(self.request("POST", "/health")[0], 405)
+
+    def test_broker_outage_leaves_release_and_reports_available_until_recovery(self):
+        probe = {"X-GetBible-Management-Probe": "1"}
+        self.app.release = {"version": "3.1.0", "fingerprint": "c" * 64}
+        self.assertNotIn("management_reachable", self.request("GET", "/health")[2])
+        self.assertEqual(self.broker.calls, [])
+        self.assertEqual(self.request("GET", "/api/dashboard/release")[0], 401)
+        self.login()
+        self.heartbeat()
+        with patch.object(self.broker, "call", side_effect=BrokerError("sensitive socket error")):
+            self.assertIs(self.request("GET", "/health", headers=probe)[2]["management_reachable"], False)
+            status, headers, result = self.request("GET", "/api/dashboard/release")
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertNotIn("sensitive", json.dumps(result))
+            self.assertEqual(result["serving_release"]["version"], "3.1.0")
+            self.assertIsNone(result["installed_release"])
+            self.assertIsNone(result["manager_release"])
+            self.assertEqual(result["management"], "unavailable")
+            self.assertEqual(result["public_apis"], "unchecked")
+            self.assertEqual(self.request("GET", "/api/overview")[2]["calls"], 42)
+            self.assertEqual(self.request("GET", "/api/operations")[0], 503)
+        self.assertIs(self.request("GET", "/health", headers=probe)[2]["management_reachable"], True)
+        with patch.object(self.broker, "call", return_value={
+                "mode": "docker", "manager_release": {"version": "3.2.0"}, "installed_release": {"version": "3.1.1"},
+                "accepting_jobs": True, "image": {"status": "partial", "applied_version": "3.0.0", "version": "3.2.0"}}):
+            result = self.request("GET", "/api/dashboard/release")[2]
+            self.assertEqual(result["management"], "available")
+            self.assertEqual(result["image"]["status"], "partial")
+            self.assertEqual(result["serving_release"]["version"], "3.1.0")
+            self.assertEqual(result["installed_release"]["version"], "3.1.1")
+        self.assertEqual(self.request("GET", "/api/dashboard/release?force=true")[0], 400)
+        self.assertEqual(self.request("GET", "/api/overview")[2]["calls"], 42)
+
+    def test_management_reads_do_not_race_heartbeat_or_wait_for_reports(self):
+        self.login()
+        with patch.object(self.app.lifecycle, "report", side_effect=AssertionError("Unexpected reporting work")):
+            for path in ("operations", "endpoints", "jobs", "jobs/job-123", "management/state"):
+                self.assertEqual(self.request("GET", "/api/" + path)[0], 200, path)
+        self.assertEqual(self.analytics.calls, [])
+
+    def test_broker_probes_limit_time_and_response_size(self):
+        client = BrokerClient("/test/socket", timeout=10)
+        with patch("getbible_dashboard.broker.socket.socket") as factory:
+            connection = factory.return_value.__enter__.return_value
+            connection.recv.return_value = b"x" * 8193
+            for method in ("release", "state"):
+                with self.assertRaises(BrokerError):
+                    client.call(method)
+                connection.settimeout.assert_any_call(1)
+                connection.recv.assert_called_with(8193)
+            connection.recv.side_effect = TimeoutError()
+            with self.assertRaises(BrokerError):
+                client.call("state")
 
     def test_private_reports_and_actions_require_authentication(self):
         for path in ("/api/overview", "/api/history", "/api/requests", "/api/events", "/api/endpoints", "/api/mcp",

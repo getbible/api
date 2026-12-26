@@ -48,6 +48,31 @@ class Dashboard:
         self._stop = threading.Event()
         self._watcher = None
 
+    def management_reachable(self):
+        # The existing state method also works during an upgrade from a
+        # previous broker generation. Draining is different from disconnected.
+        try:
+            state = self.broker.call("state", {})
+            return isinstance(state, dict) and isinstance(state.get("accepting_jobs"), bool)
+        except BrokerError:
+            return False
+
+    def release_status(self):
+        result = {"serving_release": self.release or None, "management": "unavailable",
+                  "manager_release": None, "installed_release": None, "mode": None, "image": None,
+                  "reporting": self.lifecycle.state()["state"], "public_apis": "unchecked"}
+        try:
+            metadata = self.broker.call("release", {})
+            if isinstance(metadata, dict) and isinstance(metadata.get("accepting_jobs"), bool):
+                result["management"] = "available" if metadata["accepting_jobs"] else "refreshing"
+                for key in ("mode", "manager_release", "installed_release", "image"):
+                    result[key] = metadata.get(key)
+        except BrokerError as exc:
+            # An older broker can still serve accepted jobs during replacement.
+            if exc.code == "invalid_request" and self.management_reachable():
+                result["management"] = "metadata unavailable"
+        return result
+
     def _sleep_notice(self):
         if hasattr(self.analytics, "clear"):
             self.analytics.clear()
@@ -232,7 +257,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if path == "/health":
                 if self.command not in {"GET", "HEAD"}:
                     raise AuthError("method_not_allowed", "Use GET to check dashboard health", 405)
-                return self._json(200, {"status": "ok", "service": "dashboard", "release": self.app.release})
+                health = {"status": "ok", "service": "dashboard", "release": self.app.release}
+                if self.headers.get("X-GetBible-Management-Probe") == "1":
+                    health["management_reachable"] = self.app.management_reachable()
+                return self._json(200, health)
             if not path.startswith("/api/"):
                 if self.command not in {"GET", "HEAD"}:
                     raise AuthError("method_not_allowed", "Use GET to open the dashboard", 405)
@@ -313,6 +341,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _get(self, path, query, session):
         name = path.removeprefix("/api/")
+        if name == "dashboard/release":
+            if query:
+                raise ValueError("Release inspection does not accept query parameters")
+            return self._json(200, self.app.release_status())
         if name == "dashboard/state":
             return self._json(200, self.app.lifecycle.state())
         if name in {"capacity", "upgrades"}:
@@ -328,9 +360,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if name == "overview":
                 result["dashboard"] = self.app.lifecycle.state()
             return self._json(200, result)
-        if name in {"endpoints", "translations", "operations", "jobs"}:
+        if name in {"endpoints", "operations", "jobs", "translations"}:
             params = {**query, "actor": {"session_id": session["id"]}}
-            result = self.app.lifecycle.report(session["id"], self.app.broker.call, name, params)
+            # Opening Manage must not race the first heartbeat or queue a
+            # durable job's progress behind expensive reporting queries.
+            if name == "translations":
+                result = self.app.lifecycle.report(session["id"], self.app.broker.call, name, params)
+            else:
+                result = self.app.broker.call(name, params)
             return self._json(200, result)
         if name == "storage":
             result = self.app.lifecycle.report(session["id"], self.app.broker.call, "storage", {
@@ -344,7 +381,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if match:
             # Ordinary polling must never consume a newly generated API token.
             # The owner explicitly reveals it once through a CSRF-protected POST.
-            result = self.app.lifecycle.report(session["id"], self.app.broker.call, "job", {
+            result = self.app.broker.call("job", {
                 "job_id": match[1], "actor": {"session_id": session["id"]},
             })
             return self._json(200, result)

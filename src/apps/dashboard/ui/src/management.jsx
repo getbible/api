@@ -65,7 +65,8 @@ export default function Management({execute, onError, onDetail, refresh, initial
     const [loadError, setLoadError] = useState(null);
     const [jobs, setJobs] = useState(null);
     const [management, setManagement] = useState(null);
-    const [navigation, setNavigation] = useState({section: initialSection, domain: '', group: '', operation: '', endpoint: undefined});
+    const [navigation, setNavigation] = useState({section: initialSection, domain: '', group: '',
+        operation: initialSection === 'update' ? 'system.update' : '', endpoint: undefined});
     const [values, setValues] = useState({});
     useEffect(() => {
         let stopped = false;
@@ -106,7 +107,7 @@ export default function Management({execute, onError, onDetail, refresh, initial
     const domainFirst = ['domains', 'go-live'].includes(navigation.section);
     const choosingDomain = Boolean(navigation.section && !navigation.domain && (domainFirst || (spec && needsExistingDomain(spec))));
     const choosingEndpoint = Boolean(spec && !choosingDomain && needsExistingEndpoint(spec) && navigation.endpoint === undefined);
-    const paused = management?.accepting_jobs === false;
+    const paused = management?.accepting_jobs === false || Boolean(loadError);
     const domainMissing = Boolean(navigation.domain && inventory && !selectedDomain);
     const endpointMissing = Boolean(navigation.endpoint && inventory && !selectedEndpoint);
     const visibleFields = fields.filter(field => !(field.name === 'domain' && navigation.domain) &&
@@ -143,12 +144,15 @@ export default function Management({execute, onError, onDetail, refresh, initial
     let content;
     if (!catalogue) content = loadError ? <Empty>Management actions could not be loaded. Use Refresh all to retry.</Empty> : <Busy/>;
     else if (!operations.length) content = <Empty>No management operations were returned by the broker.</Empty>;
-    else if (!section) content = <MenuCards items={sections.filter(item => sectionGroups(operations, item.id).length)} onSelect={chooseSection}/>;
+    else if (!section) content = <MenuCards items={sections.filter(item => sectionGroups(operations, item.id).length)
+        .map(item => item.id === 'self-update' ? {...item, detail: operations.find(spec => operationId(spec) === 'system.self_update')?.title} : item)} onSelect={chooseSection}/>;
     else if (domainMissing || endpointMissing) content = <Empty>This {domainMissing ? 'domain' : 'endpoint'} is no longer registered. Select another from the menu above.</Empty>;
     else if (choosingDomain) {
         const available = domains.filter(domain => navigation.section === 'go-live' ? !domain.live : !spec || supportsDomain(spec, domain));
         content = !inventory ? loadError ? <Empty>The domain inventory could not be loaded. Use Refresh all to retry.</Empty> : <Busy>Loading registered domains…</Busy> : available.length ?
-            <MenuCards items={available.map(domain => ({id: domain.domain, title: domain.domain, detail: `${domain.type === 'mcp' ? 'MCP at /' : `${domain.kind || domain.type} · ${domain.endpoints.length} endpoints`} · ${domain.settings?.ACCESS_MODE || 'access not reported'}`, badge: domain.live ? 'Live' : 'Staged', tone: domain.live ? 'success' : 'info'}))} onSelect={chooseDomain}/> : <Empty>{navigation.section === 'go-live' ? 'No staged domains are waiting to go live.' : 'No matching domains are registered. Choose Deploy a new domain from Manage to begin.'}</Empty>;
+            <MenuCards items={available.map(domain => ({id: domain.domain, title: domain.domain, detail: `${domain.type === 'mcp' ? 'MCP at /' : `${domain.kind || domain.type} · ${domain.endpoints.length} endpoints`} · ${domain.settings?.ACCESS_MODE || 'access not reported'}${domain.live ? ` · Go-live check ${domain.go_live_verification || 'unavailable'}` : ''}`, badge: domain.live ? 'Live' : 'Staged', tone: domain.live ? 'success' : 'info'}))} onSelect={chooseDomain}/> : <Empty>{navigation.section === 'go-live' ? 'No staged domains are waiting to go live.' : 'No matching domains are registered. Choose Deploy a new domain from Manage to begin.'}</Empty>;
+    } else if (spec && operationId(spec) === 'system.update') {
+        content = <Upgrades execute={execute} refresh={refresh} paused={paused}/>;
     } else if (!navigation.group) {
         content = <MenuCards items={groups.map(group => ({id: group.title, title: group.title, detail: group.operations.map(item => item.title).join(' · ')}))} onSelect={item => {
             const group = groups.find(group => group.title === item.id);
@@ -161,8 +165,6 @@ export default function Management({execute, onError, onDetail, refresh, initial
         const items = (selectedDomain?.endpoints || []).map(endpoint => ({id: endpoint.label, title: endpoint.label === 'root' ? 'Domain root' : `/${endpoint.label}/`, detail: endpoint.repository || `${endpoint.kind} endpoint`}));
         if (!field.required) items.unshift({id: '', title: endpointScopeLabel(spec), detail: 'Use the domain scope for this operation'});
         content = items.length ? <MenuCards items={items} onSelect={item => navigate({...navigation, endpoint: item.id})}/> : <Empty>No endpoints are registered for this domain. Add an endpoint from Endpoints and repositories.</Empty>;
-    } else if (operationId(spec) === 'system.update') {
-        content = <Upgrades execute={execute} refresh={refresh} paused={paused}/>;
     } else {
         content = <form className="management-form" onSubmit={submit}>
             {spec.description && <p className="text-secondary">{spec.description}</p>}

@@ -78,6 +78,31 @@ compares against the local manager, so update the native manager with `self-upda
 or replace the Docker image first. The dashboard-only update command does not
 redeploy public runtimes.
 
+### Release and service checks
+
+Expand the signed-in header to compare the dashboard process with the
+installed management release and the Docker image, APT package or Git checkout.
+An API endpoint such as `v3` has its own version. The Docker status also shows
+the last fully applied image. A partial or failed update can leave an older
+generation serving. Select **Check pending targets** for the current plan,
+including each target's serving state and reason. A version label alone does
+not prove that code changed. No upgrade runs without review and confirmation.
+
+The header reads local release markers through the broker. It does not call
+`dashboard status`, initialize an installation, take the management lock, or
+calculate a plan. If the broker is unavailable, the running dashboard still
+shows its own version and serves traffic reports. Check reporting separately.
+**Inspect domain checks** shows each saved go-live verification result. To
+check current availability, choose a live domain, then **Status and health**
+and **Verify origin and public route**. The header makes no outbound probes.
+
+With the dashboard enabled, upgrade readiness checks broker connectivity from
+the unprivileged dashboard over its normal socket. The check uses a read-only
+state request with a one-second timeout. A draining broker can still return job
+results. The nginx vhost clears the internal probe header from client requests.
+Docker omits and rejects native dependency installation and self-update jobs.
+Replace the image on the host. **Upgrade targets** applies installed software.
+
 If reporting is unavailable, inspect
 `journalctl -u getbible-telemetry.service -n 80 --no-pager` from the root shell.
 The dashboard retries temporary storage failures while a viewer remains active
@@ -229,6 +254,23 @@ states. An open interactive CLI menu holds that lock for its session; close an
 idle menu to let a waiting dashboard job proceed. The original CLI process
 waits and acquires the lock once, so a failed operation is never blindly retried
 after it may have changed the server. Ordinary CLI timeout behaviour is retained.
+
+For a failed management action, note the time, operation and job ID privately.
+Check **Operation history** for the submitted, started and finished times, exit
+status and redacted output. If the browser lost the response, look for an
+accepted job before retrying. If no job appears, check the response code for
+`POST /api/actions` and check the services from a root shell on the installation.
+
+```sh
+systemctl status getbible-dashboard.service getbible-admin.service --no-pager
+journalctl -u getbible-dashboard.service -u getbible-admin.service -n 80 --no-pager
+```
+
+Keep logs, request bodies, cookies and tokens private. A failed or interrupted
+job may have saved some settings. Refresh and verify the selected target before
+retrying. For a static source, the form shows the saved `SOURCE_PATH`. Changing
+only the reference retains that folder and the endpoint's deployment key. The
+next sync publishes the new reference.
 
 New API bearer tokens are displayed only to the issuing session through an
 explicit reveal action for up to five minutes. Their plaintext is never written

@@ -2,7 +2,7 @@ export const sections = [
     {id: 'domains', title: 'Domains', detail: 'Status, endpoints, pages, access and runtime settings'},
     {id: 'deploy', title: 'Deploy a new domain', detail: 'Prepare a static, runtime or MCP domain'},
     {id: 'go-live', title: 'Go live', detail: 'Activate a staged domain'},
-    {id: 'self-update', title: 'Update manager', detail: 'Update the native manager checkout'},
+    {id: 'self-update', title: 'Update manager', detail: 'Obtain new manager software'},
     {id: 'update', title: 'Upgrade targets', detail: 'Review changes, select targets and retry incomplete upgrades'},
     {id: 'analytics', title: 'Traffic analytics', detail: 'Run a traffic report'},
     {id: 'dashboard', title: 'Private dashboard', detail: 'Domain, password, sessions and blocked addresses'},
@@ -22,7 +22,7 @@ export function operationLocations(spec) {
     const id = operationId(spec);
     if (id.startsWith('domain.deploy_')) return [['deploy', 'New domain']];
     if (id === 'domain.go_live') return [['go-live', 'Activation'], ['domains', 'Publication']];
-    if (id === 'system.self_update') return [['self-update', 'Manager checkout']];
+    if (id === 'system.self_update') return [['self-update', 'Native manager']];
     if (id === 'system.update') return [['update', 'Review eligible targets']];
     if (id === 'analytics') return [['analytics', 'Traffic report']];
     if (id.startsWith('dashboard.')) {
@@ -167,7 +167,7 @@ export function operationDefaults(spec, {domain, endpoint} = {}) {
     const id = operationId(spec);
     const currentFields = id === 'access.mode' ? {mode: settings.ACCESS_MODE} :
         id === 'access.limits' ? {rate: settings.RATE_PER_SECOND, burst: settings.RATE_BURST, hour: settings.QUOTA_HOUR, day: settings.QUOTA_DAY, connections: settings.CONN_LIMIT} :
-        id === 'endpoint.change_source' ? {repository: endpointSettings.REPO_URL, ref: endpointSettings.REPO_REF, source_path: endpointSettings.REPO_PATH} :
+        id === 'endpoint.change_source' ? {repository: endpointSettings.REPO_URL, ref: endpointSettings.REPO_REF, source_path: endpointSettings.SOURCE_PATH} :
         id === 'cloudflare.mode' ? {value: settings.CLOUDFLARE_MODE} :
         id === 'cloudflare.cache' ? {value: settings.CLOUDFLARE_CACHE} : {};
     const defaults = {...values, ...Object.fromEntries(Object.entries(currentFields).filter(([, value]) => value !== undefined))};
@@ -180,4 +180,20 @@ export function submittedArguments(spec, values) {
     // Restrict submissions to the current action; preserve intentional empty settings.
     return Object.fromEntries(operationFields(spec).filter(field => values[field.name] !== undefined &&
         (values[field.name] !== '' || field.allow_empty)).map(field => [field.name, values[field.name]]));
+}
+
+export function jobGuidance(job) {
+    switch (job.status) {
+        case 'queued': return 'Accepted. This job will start after earlier operations finish.';
+        case 'waiting': return 'Waiting for the management lock. Close any idle CLI menu. This job will resume automatically.';
+        case 'running': return 'Keep this job ID. You can close this window and follow progress in Operation history.';
+        case 'interrupted': return 'The broker restarted. Check the target and its saved settings before deciding whether to retry.';
+        case 'failed':
+            if (job.operation === 'system.update') return 'Refresh the upgrade plan and inspect failed targets before retrying.';
+            if (job.operation === 'domain.verify') return 'Review the failed check and confirm DNS, TLS and origin routing before verifying again.';
+            if (job.operation === 'endpoint.change_source') return 'Check the saved repository, branch and source path. Inspect the domain before retrying.';
+            return 'Review the output and check the target state before retrying. If no output is available, check the getbible-admin.service journal.';
+        case 'succeeded': return 'Completed. Refresh the target to confirm its current state.';
+        default: return '';
+    }
 }

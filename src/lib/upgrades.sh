@@ -142,7 +142,10 @@ upgrade_describe() (
             if ! sd_available; then serving=offline
             elif [[ "$installed_schema" != 0 && "$history_schema" == "$installed_schema" ]] && sd_is_active getbible-telemetry.service; then
                 serving=ready
-                if [[ "$(gb_global DASHBOARD_ENABLED false)" == true ]] && ! dashboard_health >/dev/null 2>&1; then serving=unavailable; fi
+                if [[ "$(gb_global DASHBOARD_ENABLED false)" == true ]] && ! dashboard_management_ready >/dev/null 2>&1; then
+                    serving=unavailable
+                    pending_reason="${pending_reason:-Check getbible-dashboard.service and its connection to getbible-admin.service}"
+                fi
             else serving=unavailable; fi
             ;;
         runtime)

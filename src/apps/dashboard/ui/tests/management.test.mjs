@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {sections, operationLocations, inventoryDomains, sectionGroups, supportsDomain, needsExistingDomain,
+import {jobGuidance, sections, operationLocations, inventoryDomains, sectionGroups, supportsDomain, needsExistingDomain,
     needsExistingEndpoint, operationDefaults, submittedArguments, runtimeDeploymentOptions,
     runtimeDeploymentFields, changedOperationValues} from '../src/management.js';
 
@@ -60,7 +60,7 @@ test('deployment accepts new names while existing endpoint operations require in
 });
 
 test('CLI entry points and new catalogue actions remain reachable without a flat dropdown', () => {
-    assert.deepEqual(operationLocations(action('system.self_update')), [['self-update', 'Manager checkout']]);
+    assert.deepEqual(operationLocations(action('system.self_update')), [['self-update', 'Native manager']]);
     assert.deepEqual(operationLocations(action('logs.view', [domainField])), [['logs', 'Domain logs'], ['domains', 'Logs']]);
     assert.deepEqual(operationLocations(action('logs.reset')), [['logs', 'History']]);
     assert.deepEqual(operationLocations(action('pages.upload_icon')), [['settings', 'Icons'], ['domains', 'Pages and OpenAPI']]);
@@ -73,9 +73,11 @@ test('CLI entry points and new catalogue actions remain reachable without a flat
 test('current access and repository settings initialize the selected action without leaking prior form values', () => {
     const domain = {domain: 'api.example', settings: {ACCESS_MODE: 'open'}};
     assert.deepEqual(operationDefaults(action('access.mode', [domainField, {name: 'mode', default: 'metered'}]), {domain}), {domain: 'api.example', mode: 'open'});
-    const endpoint = {label: 'v3', endpoint_settings: {REPO_URL: 'git@example.org:team/data.git', REPO_REF: 'main', REPO_PATH: 'data'}};
+    const endpoint = {label: 'v3', endpoint_settings: {REPO_URL: 'git@example.org:team/data.git', REPO_REF: 'main', SOURCE_PATH: 'data/nested'}};
     const spec = action('endpoint.change_source', [domainField, endpointField, {name: 'repository'}, {name: 'ref'}, {name: 'source_path'}]);
-    assert.deepEqual(operationDefaults(spec, {domain, endpoint}), {domain: 'api.example', endpoint: 'v3', repository: 'git@example.org:team/data.git', ref: 'main', source_path: 'data'});
+    assert.deepEqual(operationDefaults(spec, {domain, endpoint}), {domain: 'api.example', endpoint: 'v3', repository: 'git@example.org:team/data.git', ref: 'main', source_path: 'data/nested'});
+    const next = changedOperationValues(spec, operationDefaults(spec, {domain, endpoint}), 'ref', 'release', domain);
+    assert.deepEqual(submittedArguments(spec, next), {domain: 'api.example', endpoint: 'v3', repository: 'git@example.org:team/data.git', ref: 'release', source_path: 'data/nested'});
 });
 
 test('submission retains intentional empty settings and boolean false but excludes stale arguments', () => {
@@ -159,4 +161,12 @@ test('a runtime root endpoint prevents adding version folders to the same domain
     const field = runtimeDeploymentFields(addRuntime, defaults, domain).find(field => field.name === 'endpoint');
     assert.equal(field.disabled, true);
     assert.match(field.description, /root endpoint.*cannot coexist with version folders/);
+});
+
+test('job guidance distinguishes lock contention, retries and interrupted jobs', () => {
+    assert.match(jobGuidance({status: 'waiting'}), /idle CLI menu/);
+    assert.match(jobGuidance({status: 'interrupted'}), /saved settings/);
+    assert.match(jobGuidance({status: 'failed', operation: 'system.update'}), /upgrade plan/);
+    assert.match(jobGuidance({status: 'failed', operation: 'domain.verify'}), /DNS/);
+    assert.match(jobGuidance({status: 'succeeded'}), /Completed/);
 });

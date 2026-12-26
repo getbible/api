@@ -31,6 +31,8 @@ import threading
 import time
 
 
+NATIVE_ONLY = {"system.self_update", "system.install_deps"}
+VERSION = re.compile(r"[0-9]{1,10}\.[0-9]{1,10}\.[0-9]{1,10}")
 MAX_REQUEST = 2 * 1024 * 1024
 MAX_OUTPUT = 256 * 1024
 REFRESH_RETRY_DELAYS = (1, 5)
@@ -251,6 +253,45 @@ def redact(text):
     return re.sub(r"(?i)(token|password|secret)([\"']?\s*[:=]\s*[\"']?)([^\s\"']+)", r"\1\2[hidden]", text)
 
 
+def installation_mode(manager, prefix):
+    """Mirror gb_execution_mode, including the packaged systemd image marker."""
+    root = Path(manager).resolve().parent
+    packaged = (root / "DEBIAN_REVISION").is_file()
+    mode = os.environ.get("GETBIBLE_EXECUTION_MODE") or os.environ.get("GB_EXECUTION_MODE") or "auto"
+    if mode == "auto" and not prefix:
+        if packaged:
+            if os.access(root / "docker/entrypoint.sh", os.X_OK):
+                return "docker"
+        elif os.environ.get("container") == "docker" or Path("/.dockerenv").is_file() or (
+                Path("/run/systemd/container").is_file() and
+                Path("/run/systemd/container").read_text().strip() == "docker"):
+            return "docker"
+    if mode not in {"auto", "native"}:
+        return "docker" if mode == "docker" else "unknown"
+    return "apt" if packaged else "git"
+
+
+def version(value):
+    return value if isinstance(value, str) and VERSION.fullmatch(value) else None
+
+
+def release_marker(path):
+    """Only expose validated metadata from a selected release, never its config."""
+    try:
+        with path.open(encoding="utf-8") as stream:
+            marker = json.loads(stream.read(1024))
+        if isinstance(marker, dict) and version(marker.get("version")):
+            result = {"version": marker["version"]}
+            for key in ("revision", "fingerprint"):
+                value = marker.get(key)
+                if isinstance(value, str) and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", value):
+                    result[key] = value
+            return result
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 class Broker:
     def __init__(self, directory, manager, prefix="", runtime_control=None):
         self.directory = Path(directory)
@@ -373,10 +414,42 @@ class Broker:
         finally:
             db.close()
 
+    def release(self):
+        # No manager initialization, file hashing, generation traversal or public
+        # probes. This remains usable while an upgrade holds the management lock.
+        root = Path(self.manager).resolve().parent
+        mode = installation_mode(self.manager, self.prefix)
+        try:
+            with (root / "VERSION").open(encoding="ascii") as stream:
+                current = version(stream.read(64).strip())
+        except (OSError, ValueError):
+            current = None
+        installed = Path(self.prefix + "/opt/getbible/management/current")
+        if not installed.is_symlink() and not installed.exists():
+            installed = Path(self.prefix + "/usr/local/lib/getbible")
+        result = {"mode": mode, "manager_release": {"version": current} if current else None,
+                  "installed_release": release_marker(installed / "apps/dashboard/release.json"),
+                  "accepting_jobs": self.state()["accepting_jobs"]}
+        if mode == "docker":
+            try:
+                state = read_config(self.prefix + "/var/lib/getbible/state/image-update.conf")
+            except (OSError, ValueError):
+                state = {}
+            status = state.get("STATUS")
+            result["image"] = {"version": current, "applied_version": version(state.get("APPLIED_VERSION")),
+                               "status": status if status in {"updating", "partial", "failed", "current", "pending"} else None}
+        return result
+
     def catalogue(self):
         catalogue = json.loads(json.dumps([{key: value for key, value in spec.items() if not key.startswith("_")} for spec in OPS.values()]))
+        mode = installation_mode(self.manager, self.prefix)
+        if mode not in {"apt", "git"}:
+            catalogue = [item for item in catalogue if item["id"] not in NATIVE_ONLY]
         runtime_kinds = self.runtime_kinds()
         for operation in catalogue:
+            if operation["id"] == "system.self_update":
+                operation["title"] = "Upgrade getbible-api via APT" if mode == "apt" else "Fast-forward the Git checkout"
+                operation["description"] = "Update the manager only. Review Upgrade targets separately to apply installed software."
             if operation["id"] in {"domain.deploy_runtime", "endpoint.add_runtime"}:
                 operation["runtime_kinds"] = runtime_kinds
                 operation["repositories"] = self.runtime_repositories(runtime_kinds)
@@ -482,7 +555,7 @@ class Broker:
         if not isinstance(parameters, dict) or parameters.keys() - {"operation", "arguments", "confirm", "actor"}:
             raise ValueError("Invalid job submission")
         name = parameters.get("operation")
-        if name not in OPS:
+        if name not in OPS or (name in NATIVE_ONLY and installation_mode(self.manager, self.prefix) not in {"apt", "git"}):
             raise ValueError("Unknown management operation")
         spec = OPS[name]
         values = validate_arguments(spec, parameters.get("arguments", {}))
@@ -612,6 +685,11 @@ class Broker:
         env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "GB_ADMIN_JOB_ID": job}
         if self.prefix:
             env["GB_PREFIX"] = self.prefix
+        # Keep the validated service mode when launching the sanitized child.
+        mode = installation_mode(self.manager, self.prefix)
+        if mode == "unknown" or (mode == "docker" and spec["id"] in NATIVE_ONLY):
+            raise ValueError("Operation unavailable in this installation mode")
+        env["GETBIBLE_EXECUTION_MODE"] = "docker" if mode == "docker" else "native"
         # No descriptors, manager lock, arbitrary environment, or shell from
         # the web process crosses this privilege boundary.
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, close_fds=True)
@@ -711,13 +789,14 @@ class Broker:
             name = path.parent.name
             if not re.fullmatch(DOMAIN, name):
                 continue
-            domains.append({"domain": name, "type": config.get("TYPE"), "kind": config.get("KIND", "static"),
+            verification = read_config(self.prefix + f"/var/lib/getbible/state/{name}/state.conf").get("GOLIVE_VERIFICATION")
+            domains.append({"domain": name, "go_live_verification": verification if verification in {"passed", "pending"} else None, "type": config.get("TYPE"), "kind": config.get("KIND", "static"),
                             "live": config.get("LIVE") == "true", "settings": {k: v for k, v in config.items() if k in safe_keys}})
             versions = []
             for version in sorted((path.parent / "versions").glob("*.conf")):
                 values = read_config(version)
                 # A positive allowlist excludes credential fields by design.
-                allowed = {"LABEL", "VERSION", "APP_VERSION", "REPO_URL", "REPO_REF", "REPO_PATH", "SCHEDULE", "PYTHON_VERSION"} | set(RUNTIME_KEYS.split("|"))
+                allowed = {"LABEL", "VERSION", "APP_VERSION", "REPO_URL", "REPO_REF", "SOURCE_PATH", "SCHEDULE", "PYTHON_VERSION"} | set(RUNTIME_KEYS.split("|"))
                 versions.append({"label": version.stem, "settings": {k: v for k, v in values.items() if k in allowed}})
             for version in versions:
                 values = version["settings"]
@@ -897,8 +976,10 @@ class Broker:
             if params.keys() - {"actor"}:
                 raise ValueError("Unsupported inspection arguments")
             return self.capacity() if method == "capacity" else self.upgrades()
-        if method == "state":
-            return self.state()
+        if method in {"state", "release"}:
+            if params.keys() - {"actor"}:
+                raise ValueError("Unsupported inspection arguments")
+            return self.state() if method == "state" else self.release()
         if method == "operations":
             return self.catalogue()
         if method == "submit":
