@@ -348,9 +348,12 @@ assert plan["memory_budget"]["proposed"] == "auto" and not plan["memory_budget"]
 print(plan["plan_id"])
 PYREALIGN
 )"
-container env GB_UI=none GB_YES=true GB_VERIFY_PUBLIC=false python3 -I - docker-realignment \
+docker cp "$ROOT/tests/performance/overlap.py" "$CONTAINER:/run/getbible-ci-overlap.py"
+container env GB_UI=none GB_YES=true GB_VERIFY_PUBLIC=false GB_CI_DISPOSABLE_HOST=1 python3 -I - docker-realignment \
+    /usr/bin/python3 -IB /run/getbible-ci-overlap.py \
     getbible resources realign --expected-plan "$REALIGN_PLAN" --apply --json --yes \
     < "$ROOT/tests/performance/deployment.py" > "$TEST_ROOT/realign-applied.json"
+container rm -f /run/getbible-ci-overlap.py
 manager resources realign --json > "$TEST_ROOT/realign-after.json"
 python3 - "$TEST_ROOT/realign-applied.json" "$TEST_ROOT/realign-after.json" <<'PYREALIGN'
 import json, sys
