@@ -13,6 +13,13 @@ updates:
     schedule:
       interval: daily
     open-pull-requests-limit: 10
+    # getbible-mcp pins the SDK exactly. Upgrade the SDK and types with
+    # their parent. SemVer update types only suppress routine version PRs.
+    ignore:
+      - dependency-name: mcp
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: mcp-types
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
     groups:
       python-security:
         applies-to: security-updates
