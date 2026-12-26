@@ -48,6 +48,7 @@ docker_free_mib() {
 # label is available only when its process names an immutable management release.
 # Never print its command line, PID, paths, service journal or raw state.
 read_installation() {
+    # shellcheck disable=SC2016 # Evaluate these variables inside the running container only.
     compose_read exec -T --user root getbible bash --noprofile --norc -c '
         export LC_ALL=C
         printf "manager=%s\n" "$(head -c 64 /usr/share/getbible/api/VERSION)"

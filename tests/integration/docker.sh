@@ -348,7 +348,8 @@ assert plan["memory_budget"]["proposed"] == "auto" and not plan["memory_budget"]
 print(plan["plan_id"])
 PYREALIGN
 )"
-docker cp "$ROOT/tests/performance/overlap.py" "$CONTAINER:/run/getbible-ci-overlap.py"
+# Write inside the running mount namespace. /run is a private systemd tmpfs.
+container sh -ec 'umask 077; cat > /run/getbible-ci-overlap.py' < "$ROOT/tests/performance/overlap.py"
 container env GB_UI=none GB_YES=true GB_VERIFY_PUBLIC=false GB_CI_DISPOSABLE_HOST=1 python3 -I - docker-realignment \
     /usr/bin/python3 -IB /run/getbible-ci-overlap.py \
     getbible resources realign --expected-plan "$REALIGN_PLAN" --apply --json --yes \

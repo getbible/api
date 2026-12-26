@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the real parser, plain checklist and selection helper under a PTY.
-# shellcheck disable=SC2329 # Planner hooks are called by the sourced library.
+# shellcheck disable=SC2317,SC2329 # Planner hooks are called by the sourced library.
 set -Eeuo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 if [[ ${1:-} == --probe ]]; then
