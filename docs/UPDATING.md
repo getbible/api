@@ -319,6 +319,30 @@ nginx route change aborts the deployment and restores its prior routing, so
 review and reconcile local edits before retrying. Backup sets are retained
 under `/var/backups/getbible/`.
 
+### If nginx accepts the configuration but activation fails
+
+`nginx -t` checks the configuration. Starting nginx or switching workers
+can still fail if another process owns a listener. Capture the first error
+and check the address and process before retrying.
+
+```sh
+sudo ss -ltnp '( sport = :80 or sport = :443 )'
+sudo systemctl --no-pager --full status nginx.service
+sudo tail -n 80 /var/log/nginx/error.log
+sudo journalctl -b -u nginx.service --no-pager -n 80
+sudo nginx -t
+```
+
+On a failed first deployment the manager removes the new enabled link and
+its staged files before validating recovery. On an existing site it restores
+the previous link and files together, then tests and gracefully reloads
+the restored configuration. Check that the existing site still responds.
+If recovery fails, keep the retained processes running while investigating.
+Resolve any listener conflict with the owner of the other service. Avoid
+stopping unrelated services or deleting files from `sites-enabled`.
+Retry the original deployment or apply the affected domain once the
+listener is available and the restored configuration passes validation.
+
 ## Maintenance checks
 
 After updating the manager checkout, run `doctor` and the per-domain `update`

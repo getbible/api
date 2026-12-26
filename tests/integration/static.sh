@@ -49,6 +49,39 @@ TOKEN="$("$IT_ROOT/getbible.sh" token "$DOMAIN" add "integration test" 2>/dev/nu
 
 it_nginx_start || exit 1
 
+echo "-- initial deployment and existing route survive a failed switch --"
+(
+    # Use the running sandbox master. Fail the candidate before HUP, then
+    # validate and reload the restored files with real nginx.
+    # shellcheck source=../../src/lib/core.sh
+    source "$IT_ROOT/src/lib/core.sh"
+    # shellcheck source=../../src/lib/nginx.sh
+    source "$IT_ROOT/src/lib/nginx.sh"
+    master_before="$(cat "$IT_SB/run/nginx.pid")"
+    # shellcheck disable=SC2317,SC2329 # Called by the sourced nginx library.
+    nginx_test() {
+        validations=$((validations + 1))
+        nginx -t -c "$GB_NGINX/nginx-test.conf" -p "$GB_NGINX" || exit 1
+    }
+    # shellcheck disable=SC2317,SC2329
+    nginx_reload() {
+        [[ "$(it_status "$DOMAIN" /healthz)" == 200 ]] || exit 1
+        (( validations > 1 )) || return 1
+        it_nginx_reload
+    }
+    for host in fresh.example.test "$DOMAIN"; do
+        validations=0
+        candidate="$GB_TMP/$host"
+        mkdir -p "$candidate/sites-available"
+        printf 'server { listen 80; server_name %s; return 503; }\n' "$host" > "$candidate/sites-available/$host.conf"
+        nginx_transaction_begin "$host"
+        if nginx_apply_stage "$candidate" "$(gb_slug "$host")" "$host"; then exit 1; fi
+        nginx_transaction_rollback "$host"
+        [[ "$validations" == 2 && "$(cat "$IT_SB/run/nginx.pid")" == "$master_before" ]]
+        [[ "$(it_status "$DOMAIN" /healthz)" == 200 ]]
+    done
+)
+
 echo "-- documents --"
 it_check "chapter json 200"          "200"              "$(it_status "$DOMAIN" /v2/kjv/1/1.json)"
 it_check "chapter content type"      "application/json" "$(it_header "$DOMAIN" /v2/kjv/1/1.json content-type)"
