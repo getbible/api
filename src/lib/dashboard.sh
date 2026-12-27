@@ -54,11 +54,27 @@ PY
 }
 
 dashboard_status() {
-    local status source serving
+    local status source serving config
+    local -a reader=() defaults=()
     status="$(gb_tmpdir)/dashboard-status.json"
     source="$(gb_tmpdir)/dashboard-source.json"
     serving="$(gb_tmpdir)/dashboard-serving.json"
-    dashboard_auth_cli status > "$status" || return 1
+    # An installed helper from an older release can initialize the auth DB.
+    # Use the manager's read-only implementation even before applying it.
+    config="$(dashboard_config)"
+    if [[ ! -f "$config" ]]; then
+        # Before boot preparation there is no service-readable snapshot.
+        # Pass just the effective dashboard settings, never the root config.
+        defaults=(env "GETBIBLE_DASHBOARD_ENABLED=$(gb_global DASHBOARD_ENABLED false)"
+            "GETBIBLE_DASHBOARD_DOMAIN=$(dashboard_domain)"
+            "GETBIBLE_DASHBOARD_SESSION_DAYS=$(gb_global DASHBOARD_SESSION_DAYS 30)"
+            "GETBIBLE_DASHBOARD_TOKEN_SECONDS=$(gb_global DASHBOARD_TOKEN_SECONDS 60)")
+    fi
+    if [[ -z "$GB_PREFIX" && -f "$GB_VAR/dashboard/auth.sqlite3" ]]; then
+        reader=(runuser -u getbible-dashboard --)
+    fi
+    "${reader[@]}" "${defaults[@]}" "$GB_PYTHON" -B "$GB_TOOLS/getbible-dashboard" \
+        --config "$config" --state-dir "$GB_VAR/dashboard" status > "$status" || return 1
     dashboard_release_manifest > "$source" || return 1
     dashboard_health > "$serving" 2>/dev/null || : > "$serving"
     "$GB_PYTHON" - "$status" "$source" "$(management_release_file)" "$serving" \

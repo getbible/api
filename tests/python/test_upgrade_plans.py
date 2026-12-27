@@ -114,6 +114,35 @@ class UpgradePlansTest(unittest.TestCase):
         self.journal.path.write_text(json.dumps(state))
         self.assertEqual(self.journal.plan(self.inventory, "3.2.0")["targets"][0]["outcome"], "interrupted")
 
+    def test_last_success_survives_failed_retry_and_legacy_journals(self):
+        row = self.inventory[0]
+
+        def target():
+            return self.journal.plan(self.inventory, "3.7.7")["targets"][0]
+
+        self.assertIsNone(target()["last_success"])
+        self.journal.record(row, "verified", os.getpid())
+        data = self.journal.read()
+        prior = data["targets"][row["id"]]
+        self.assertEqual(prior.pop("last_success"), prior["finished_at"])
+        self.journal.path.write_text(json.dumps(data))
+        success = prior["finished_at"]
+        self.assertEqual(target()["last_success"], success)
+        for outcome in ("updating", "failed"):
+            self.journal.record(row, outcome, os.getpid())
+            self.assertEqual(target()["last_success"], success)
+        self.journal.record(row, "applied", os.getpid())
+        self.assertEqual(target()["last_success"], target()["last_attempt"])
+
+    def test_plan_id_changes_if_pending_target_becomes_retryable(self):
+        self.inventory[0]["matches"] = False
+        original = self.journal.plan(self.inventory, "3.7.7")
+        self.journal.record(self.inventory[0], "failed", os.getpid())
+        failed = self.journal.plan(self.inventory, "3.7.7")
+        self.assertEqual(original["pending"], failed["pending"])
+        self.assertNotEqual(original["plan_id"], failed["plan_id"])
+        self.assertIsNone(failed["targets"][0]["last_success"])
+
     def test_blocked_targets_remain_pending_and_explicit_selection_fails(self):
         self.inventory[0]["error"] = "The installed history requires compatible forward recovery"
         plan = self.journal.plan(self.inventory, "3.2.0")

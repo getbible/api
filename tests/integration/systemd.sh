@@ -18,6 +18,10 @@ export GB_YES=true GB_UI=none NO_PROXY='*' no_proxy='*' GB_VERIFY_PUBLIC=false
 # untrusted certificates with --insecure.
 export CURL_CA_BUNDLE=/srv/getbible-ci/ca-bundle.crt
 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+# Exercise the collector's actual cross-owner lease helper as root, including
+# a held writer. This cannot run in the unprivileged Python matrix.
+/usr/bin/python3 -IB "$ROOT/tests/python/test_capacity.py" -v \
+    CapacityTest.test_reclamation_of_other_uid_does_not_require_proc_or_new_capabilities
 GB="$ROOT/getbible.sh"
 Q=query.ci.example.test
 S=search.ci.example.test

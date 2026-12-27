@@ -333,6 +333,20 @@ class TelemetryTest(unittest.TestCase):
             self.assertEqual(collector.return_value.run.call_args.kwargs["retention_days"], 0)
             storage.assert_called_once()
 
+    def test_compose_empty_environment_uses_defaults_for_manual_rotation(self):
+        names = [line.split(":")[0].strip() for line in (ROOT / "compose.yaml").read_text().splitlines()
+                 if line.strip().startswith(("GETBIBLE_TELEMETRY_", "GETBIBLE_ALERT_"))]
+        self.assertIn("GETBIBLE_ALERT_COOLDOWN_SECONDS", names)
+        self.assertIn("GETBIBLE_TELEMETRY_BATCH_SIZE", names)
+        output = io.StringIO()
+        with patch.dict(os.environ, dict.fromkeys(names, "")), contextlib.redirect_stdout(output):
+            self.assertEqual(main(["rotate", "--db", str(self.store.path), "--log-root", str(self.root)]), 0)
+            self.assertEqual(Collector(self.store, str(self.root)).alert_settings["ALERT_COOLDOWN_SECONDS"], 900)
+            os.environ["GETBIBLE_ALERT_COOLDOWN_SECONDS"] = "0"
+            with self.assertRaises(ValueError):
+                Collector(self.store, str(self.root))
+        self.assertEqual(json.loads(output.getvalue()), {"rotated": 0})
+
     def test_alert_environment_without_settings_file_is_honored(self):
         with patch.dict(os.environ, {"GETBIBLE_ALERT_HOLD_SECONDS": "7", "GETBIBLE_ALERT_CPU_PERCENT": "81"}):
             collector = Collector(self.store, str(self.root))

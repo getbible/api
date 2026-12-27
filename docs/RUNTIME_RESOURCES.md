@@ -274,6 +274,13 @@ python3 tests/performance/reporting.py --rows-per-day 1000 --days 30
 python3 tests/performance/reporting.py --rows-per-day 10000 --days 30 --repeat 3
 ```
 
+The Reporting performance workflow runs the full 300,000 requests per day
+for 30 days when reporting code changes. It also supports manual runs. The
+seven-day artifact records per-query timings, errors, the p95 and maximum
+across the report samples, and available disk before and after the exercise.
+Compare like windows and scopes, including query v3 and errors only. The
+mixed-scope p95 is a benchmark statistic, not an individual API's latency.
+
 Both runs cover Live (900 seconds), 24 hours, seven days and 30 days while
 another connection ingests requests. Each report ends at a fixed boundary
 before the new writes so its expected totals are deterministic. Check
@@ -284,6 +291,15 @@ History file sizes include the database, WAL and shared memory at the end of
 backfill. These are separate from transport spools, backup space and image
 layers. Repeat each revision under equivalent limits, storage and competing
 load. Keep the per-report timeout fixed.
+
+In the [initial 3.8.0 reporting run](https://github.com/getbible/api/actions/runs/52025351460/job/160858953015),
+the nine-million-row fixture used 8.04 GiB including WAL and shared memory.
+The benchmark process peaked at 44.2 MiB RSS. All 32 checks passed with
+99.96 concurrent inserts per second. The mixed p95 was 1.55 seconds and
+the slowest report took 1.99 seconds. This fixture repeats 64 distinct
+profiles. It cannot predict storage for high-cardinality client populations,
+resident corpus caches or a production container. Keep space for temporary
+files and backups in addition to the database and transport logs.
 
 A sparse history can contain hundreds of gaps. Reports reuse just the ready
 hours in the requested snapshot, skip gaps with no records and read late or
@@ -328,3 +344,13 @@ interpreters, wheels, deployed and retained releases, caches, telemetry, logs,
 backups and free backup space. Spools are a subset of logs. Never add free
 space to allocated sizes. These observations use disposable fixtures only
 and cannot establish an operator's sizing profile.
+
+During Docker realignment, `disposable-overlap` records p95 HTTP latency for
+query, search and static fixture reads, uncached query and search readiness
+probes, and p95 overview time including startup under the dashboard account. The installed collector rotates logs with a
+temporary 1 KiB threshold while nginx serves requests. Every successful
+logged fixture request ID must reach canonical history through the normal collector
+within 45 seconds of the workload ending. Missing records, HTTP errors and
+failed reports fail acceptance. Compare free log space with the surrounding
+cgroup sample and backup space. This fixture checks continuity under replacement
+with small synthetic datasets. Size production caches from host measurements.

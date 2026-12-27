@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .capacity import capacity_report, GIB
+from .settings import numeric_setting
 
 
 def read_config(path: str | os.PathLike[str]) -> dict[str, str]:
@@ -54,7 +55,8 @@ def read_capacity(path: str | os.PathLike[str], config: str | os.PathLike[str],
     captured = read_config(environment)
     for row in result.get("limits", []):
         key = row.get("setting")
-        if not key:
+        if key not in {"TELEMETRY_MAX_GIB", "TELEMETRY_SPOOL_MAX_GIB", "GETBIBLE_MEMORY_LIMIT",
+                       "GETBIBLE_CPU_LIMIT", "GETBIBLE_PIDS_LIMIT"}:
             row["configuration"] = {"owner": "host", "value": None, "editable": False}
         elif key.startswith("GETBIBLE_"):
             row["configuration"] = {"owner": "deployment", "key": key, "value": None, "editable": False,
@@ -62,8 +64,14 @@ def read_capacity(path: str | os.PathLike[str], config: str | os.PathLike[str],
         else:
             env_key = "GETBIBLE_" + key
             override = os.environ.get(env_key) or captured.get(key) or captured.get(env_key)
+            configured = override or saved.get(key)
+            if configured is not None:
+                try:
+                    numeric_setting(key, configured)
+                except ValueError:
+                    configured = None
             row["configuration"] = {"owner": "environment" if override else "saved", "key": env_key if override else key,
-                                    "value": override or saved.get(key), "editable": not bool(override)}
+                                    "value": configured, "editable": not bool(override)}
     return result
 
 
@@ -71,17 +79,19 @@ def format_capacity(report: dict[str, Any]) -> str:
     lines = ["getBible capacity", "State: " + report["state"], report.get("note", ""), ""]
     collection = report.get("collection", {})
     lines.append("Collection: " + collection.get("state", "unknown"))
-    for key in ("unread_bytes", "unread_files", "budgeted_spool_bytes", "retained_archive_bytes",
+    for key in ("unread_bytes", "unread_files", "compressed_pending_bytes", "active_bytes", "active_files",
+                "budgeted_spool_bytes", "rotated_spool_bytes", "pending_archive_bytes", "retained_archive_bytes",
                 "producer_bytes_per_second", "collector_bytes_per_second", "backlog_growth_bytes_per_second", "backlog_observed_seconds"):
         if collection.get(key) is not None:
             lines.append(f"  {key}: {collection[key]}")
     if collection.get("consumed_rotated_bytes") is not None:
-        lines.append(f"  Committed closed transport: {collection['consumed_rotated_bytes'] / GIB:.3f} GiB (already ingested)")
+        lines.append(f"  Rotated transport awaiting cleanup: {collection['consumed_rotated_bytes'] / GIB:.3f} GiB (already ingested)")
     cleanup = collection.get("reclamation", {})
     if cleanup:
         lines.extend(["Reclamation: " + cleanup.get("state", "unknown"), "  " + cleanup.get("reason", "")])
-    if report.get("problems", {}).get("spool_cleanup"):
-        lines.append("  Last cleanup: " + json.dumps(report["problems"]["spool_cleanup"], ensure_ascii=False, sort_keys=True))
+    for key, problem in report.get("problems", {}).items():
+        label = "Last cleanup" if key == "spool_cleanup" else key
+        lines.append(f"  {label}: " + json.dumps(problem, ensure_ascii=False, sort_keys=True))
     lines.append("")
     for row in report.get("limits", []):
         lines.append(row["label"])

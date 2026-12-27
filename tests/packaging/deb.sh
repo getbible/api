@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the installed package and a running static domain on a disposable Ubuntu VM.
+# Exercise the installed package and populated services on a disposable Ubuntu VM.
 set -Eeuo pipefail
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -70,6 +70,7 @@ chown -R "$sync_user" "$fixture/remote.git"
 check_domain
 
 if [[ -n $prior ]]; then
+    "${https[@]}" /usr/bin/python3 -B "$integration/upgrade-native.py" before "$fixture"
     domain_dir="/etc/getbible/endpoints/$domain"
     sha256sum /etc/getbible/getbible.conf "$domain_dir/endpoint.conf" "$domain_dir/versions/v2.conf" \
         "/var/lib/getbible/state/$domain/state.conf" \
@@ -80,6 +81,7 @@ if [[ -n $prior ]]; then
     check_version "$after"
     sha256sum --check "$fixture/before.sha256"
     [[ $(readlink "/srv/getbible/$domain/v2") == "$release" ]] || fail 'APT changed the serving release.'
+    "${https[@]}" /usr/bin/python3 -B "$integration/upgrade-native.py" after "$fixture"
 fi
 [[ $(dpkg-query -W -f='${Architecture}' getbible-api) == all ]] || fail 'APT did not select the architecture-independent package.'
 "$manager" selftest

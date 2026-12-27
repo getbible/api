@@ -37,7 +37,7 @@ export function Chart({ option, height = 260, label, onZoom }) {
     useEffect(() => { chart.current?.setOption(option, { notMerge: true, lazyUpdate: true }); }, [option]);
     return <div ref={node} className="chart" role="img" aria-label={label} style={{ height }}/>;
 }
-const colors = ['#38bdf8', '#34d399', '#fbbf24', '#fb7185', '#a78bfa'];
+const colors = ['#10a69a', '#ed705c', '#dca143', '#5795e1', '#a78bfa'];
 const base = { animationDuration: 250, color: colors, textStyle: { fontFamily: 'system-ui, sans-serif', color: '#8396ad' } };
 export function lineOption(rows, fields, { zoom = false } = {}) {
     return { ...base,
@@ -48,7 +48,7 @@ export function lineOption(rows, fields, { zoom = false } = {}) {
         yAxis: { type: 'value', splitLine: { lineStyle: { color: '#8396ad22' } }, axisLabel: { formatter: '{value}' } },
         ...(zoom ? { dataZoom: [{ type: 'inside' }, { type: 'slider', bottom: 28, height: 18 }] } : {}),
         series: fields.map(([key, name], i) => ({ name, type: 'line', showSymbol: false, smooth: 0.15,
-            lineStyle: { width: 2 }, areaStyle: i === 0 ? { opacity: 0.09 } : undefined,
+            lineStyle: { width: 2.3 }, areaStyle: i === 0 ? { opacity: 0.09 } : undefined,
             data: rows.map(row => [Number(row.stamp ?? row.timestamp ?? row.bucket ?? row.time) * 1000, row[key] ?? null]) })),
     };
 }

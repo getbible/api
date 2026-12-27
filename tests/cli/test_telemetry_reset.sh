@@ -8,7 +8,7 @@ export GB_PREFIX="$TEST_ROOT/root" GB_REPO_DIR="$ROOT" GB_UI=none
 export GB_NGINX_FAKE_VERSION=1.26.0 GETBIBLE_EXECUTION_MODE=native
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir -p "$GB_PREFIX"
-bash "$ROOT/getbible.sh" dashboard status --yes >/dev/null
+bash "$ROOT/getbible.sh" settings deploy-mode staged --yes >/dev/null
 database="$GB_PREFIX/var/lib/getbible/telemetry/traffic.sqlite3"
 python3 - "$ROOT" "$database" <<'PY'
 from pathlib import Path

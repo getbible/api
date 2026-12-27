@@ -24,7 +24,7 @@ def reclaim(item: dict[str, Any]) -> dict[str, Any]:
     result = {"path": str(path), "identity": item["identity"], "removed": False}
     if path.parent.name != "archive" or ".log-" not in path.name or not path.name.endswith(".spool"):
         return {**result, "reason": "not_a_transport_spool"}
-    fd = None
+    fd = archive = None
     original_uid = os.geteuid()
     broken = False
     operation = "open"
@@ -35,7 +35,10 @@ def reclaim(item: dict[str, Any]) -> dict[str, Any]:
 
     previous_handler = signal.signal(signal.SIGIO, on_break)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        # Pin the directory as well as the inode. Replacing an archive with a
+        # symlink must never redirect validation or removal into another tree.
+        archive = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=archive)
         before = os.fstat(fd)
         if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
                 or f"{before.st_dev}:{before.st_ino}" != item["identity"]
@@ -57,15 +60,15 @@ def reclaim(item: dict[str, Any]) -> dict[str, Any]:
                 os.seteuid(original_uid)
             operation = previous_operation
         operation = "verify"
-        current = path.lstat()
-        if (broken or fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_RDLCK
+        current = os.stat(path.name, dir_fd=archive, follow_symlinks=False)
+        if (broken or current.st_nlink != 1 or fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_RDLCK
                 or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
                 != (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)):
             return {**result, "reason": "source_changed_or_opening"}
         # Producers open their active .log path, never a closed archive name.
         # Keep the lease until after unlink so no existing writer is overlooked.
         operation = "unlink"
-        path.unlink()
+        os.unlink(path.name, dir_fd=archive)
         return {**result, "removed": True}
     except FileNotFoundError:
         return {**result, "reason": "source_missing"}
@@ -87,6 +90,8 @@ def reclaim(item: dict[str, Any]) -> dict[str, Any]:
             os.seteuid(original_uid)
         if fd is not None:
             os.close(fd)
+        if archive is not None:
+            os.close(archive)
         signal.signal(signal.SIGIO, previous_handler)
 
 

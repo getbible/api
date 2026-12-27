@@ -38,6 +38,19 @@ class AnalyticsTests(unittest.TestCase):
         self.analytics = Analytics(self.path)
         self.query = {"start": "1700000000", "end": "1700000100"}
 
+    def test_errors_only_is_forwarded_to_reports_and_request_explorer(self):
+        with TelemetryStore(self.path) as store:
+            store.append({"time": 1700000002, "request_id": "failed", "method": "GET",
+                          "uri": "/v2/", "status": 500}, endpoint="query.example.test",
+                         source="edge", record_key="failed")
+            store.db.commit()
+        query = {**self.query, "endpoint": "query.example.test", "errors_only": "true"}
+        self.assertEqual(self.analytics.report("overview", query)["calls"], 1)
+        self.assertEqual(sum(item["calls"] for item in self.analytics.report("history", query)["series"]), 1)
+        items = self.analytics.report("requests", query)["items"]
+        self.assertEqual([item["request_id"] for item in items], ["failed"])
+        self.assertEqual(self.analytics.report("overview", self.query)["calls"], 2)
+
     def test_overview_merges_runtime_edge_without_double_counting(self):
         result = self.analytics.report("overview", self.query)
         self.assertEqual(result["calls"], 1)

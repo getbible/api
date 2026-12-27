@@ -89,6 +89,7 @@ const mcpDimensions = ['endpoint', 'mcp_method', 'mcp_tool', 'mcp_client_name', 
 const failedMcp = row => row.status >= 400 || row.mcp_error === true;
 function selectedMcpRows(params) {
   return mcpRequests.filter(row => mcpDimensions.every(key => !params.get(key) || String(row[key] ?? '') === params.get(key)) &&
+    (!params.get('errors_only') || failedMcp(row)) &&
     (!params.get('user_agent_contains') || row.user_agent.includes(params.get('user_agent_contains'))));
 }
 function mcpReport(params) {
@@ -110,8 +111,14 @@ function mcpReport(params) {
 }
 const searchWorker = {...worker, translation_status: {kjv: {ready: true}}, cache: {...worker.cache, search_corpora: {translations: {kjv: {verses: 31102, estimated_bytes: 34000000, indexes: [{case_sensitive: false, fold_diacritics: true}]}}}, translation_cache: {translations: {kjv: {estimated_bytes: 13000000}}}}};
 const inventory = {domains: [{domain: 'mcp.example.test', type: 'mcp', kind: 'mcp', live: true, settings: {ACCESS_MODE: 'open'}}], endpoints: [{domain: 'query.example.test', label: 'v2', type: 'runtime', kind: 'query', live: true, settings: {ACCESS_MODE: 'open'}, endpoint_settings: {WORKERS: '9', MEMORY_TTL: '30d'}}]};
-const upgradePlan = {format: 1, plan_id: 'a'.repeat(64), version: '3.2.0', pending: 2, state: 'pending', note: 'Static synchronization is separate.', targets: [
+inventory.endpoints.push(
+  {domain: 'query.example.test', label: 'v3', type: 'runtime', kind: 'query', live: true, endpoint_settings: {WORKERS: '3'}},
+  {domain: 'quiet.example.test', label: 'root', type: 'static', kind: 'static', live: false, branch: 'main'},
+  {domain: 'disabled.example.test', label: 'v2', type: 'static', kind: 'static', live: true, enabled: false},
+);
+const upgradePlan = {format: 1, plan_id: 'a'.repeat(64), version: '3.2.0', pending: 3, state: 'pending', note: 'Static synchronization is separate.', targets: [
   {id: 'management', kind: 'management', status: 'pending', eligible: true, serving: 'ready', outcome: 'failed', reason: 'Retry failed upgrade'},
+  {id: 'runtime/query.example.test/v3', kind: 'runtime', status: 'pending', eligible: true, serving: 'ready', outcome: 'failed', reason: 'Retry failed upgrade', last_success: now - 100},
   {id: 'runtime/query.example.test/v2', kind: 'runtime', status: 'pending', eligible: true, serving: 'ready', outcome: 'applied', reason: 'Implementation changed'},
   {id: 'mcp/mcp.example.test', kind: 'mcp', status: 'current', eligible: false, serving: 'ready', outcome: 'applied', reason: 'Current'},
   {id: 'static/api.example.test', kind: 'static', status: 'current', eligible: false, serving: 'ready', outcome: 'applied', reason: 'Current'},
@@ -127,6 +134,9 @@ const capacityFixture = {state: 'observed', stale: false, sampled_at: now, windo
     recommendation: {status: 'suggested', value: 3, reason: 'Observed peak with 25% headroom.'}}],
   incidents: [{id: 'telemetry_spool', since: now - 120, last_sent: now - 60, last_event: 'onset'}]};
 const operations = [
+  {id: 'runtime.update', title: 'Update runtime endpoint', domain_types: ['runtime'], fields: [{name: 'domain', required: true}, {name: 'endpoint'}]},
+  {id: 'runtime.redeploy', title: 'Redeploy runtime services', domain_types: ['runtime'], fields: [{name: 'domain', required: true}]},
+  {id: 'endpoint.sync', title: 'Synchronize repository files', domain_types: ['static'], fields: [{name: 'domain', required: true}, {name: 'endpoint'}]},
   {id: 'system.update', title: 'Upgrade selected targets', fields: [{name: 'targets', type: 'upgrade_targets', required: true}, {name: 'plan_id', type: 'plan_id', required: true}]},
   {id: 'settings.set', title: 'Set a system configuration value', fields: [{name: 'key', required: true}, {name: 'value', required: true}]},
   {id: 'runtime.cache', title: 'Manage translation memory', fields: [{name: 'domain', type: 'domain', required: true}, {name: 'endpoint', required: true}, {name: 'action', choices: ['warm', 'drop', 'reload'], required: true}, {name: 'translation', required: true}]},
@@ -159,13 +169,14 @@ await page.route('**/*', async route => {
       return;
     }
     if (name === 'jobs/job-fixture' && jobFailures > 0) {jobFailures -= 1; return route.fulfill({status: 503, contentType: 'application/problem+json', body: JSON.stringify({detail: 'The dashboard is restarting.'})});}
-    if (name === 'auth/status') value = {authenticated, telegram_configured: true, ...(authenticated ? {csrf_token: 'fixture-csrf'} : {})};
+    if (name === 'auth/status') value = {authenticated, telegram_configured: true, ...(authenticated ? {session: {id: 'session-fixture'}, csrf_token: 'fixture-csrf'} : {})};
     else if (name === 'auth/password') {assert.equal(body.password, 'fixture-password-only'); value = {challenge_id: 'fixture-challenge', expires_in: 60};}
     else if (name === 'auth/token') {assert.equal(body.token, 'fixture-one-use-code'); authenticated = true; value = {authenticated: true, csrf_token: 'fixture-csrf'};}
     else if (name === 'dashboard/heartbeat') {heartbeatRequests.push(body); value = dashboardState;}
     else if (name === 'dashboard/state') value = dashboardState;
     else if (name === 'dashboard/release') value = release;
-    else if (name === 'overview') value = summary;
+    else if (name === 'overview') value = url.searchParams.get('endpoint') === 'quiet.example.test' ?
+      {...summary, calls: 0, errors: 0, unique_ips: 0, breakdowns: {}} : summary;
     else if (name === 'mcp') {assert.equal(url.searchParams.get('endpoint_kind'), 'mcp'); value = mcpReport(url.searchParams);}
     else if (name === 'audience') {const breakdowns = url.searchParams.get('endpoint_kind') === 'mcp' ? mcpReport(url.searchParams).breakdowns : summary.breakdowns; value = {referrers: breakdowns.referrer, user_agents: breakdowns.user_agent};}
     else if (name === 'endpoints') value = inventory;
@@ -173,6 +184,9 @@ await page.route('**/*', async route => {
     else if (name === 'capacity') value = capacityFixture;
     else if (name === 'upgrades') value = upgradePlan;
     else if (name === 'metrics') value = {metrics, retention: summary.retention};
+    else if (name === 'requests' && url.searchParams.get('version') === 'v3') value = {items: [
+      {id: 2, stamp: now - 10, endpoint: 'query.example.test', version: 'v3', method: 'GET', path: '/v3/kjv/43/3.json',
+        status: 503, duration_ms: 22, remote_addr: '192.0.2.10', auth: 'anonymous'}]};
     else if (name === 'requests') value = {items: url.searchParams.get('endpoint_kind') === 'mcp' ? selectedMcpRows(url.searchParams) : [{id: 1, stamp: now, endpoint: 'query.example.test', version: 'v2', method: 'GET', path: '/v2/kjv/43/3.json', status: 200, duration_ms: 2, remote_addr: '192.0.2.10', auth: 'valid', referrer: 'https://reader.example.test/', user_agent: 'Fixture reader/1.0'}], next_cursor: null};
     else if (name === 'translations') value = {endpoints: [{domain: 'query.example.test', label: 'v2', kind: 'query', generation: 'fixture', complete: true, expected_workers: 1, workers: [worker]}, {domain: 'search.example.test', label: 'v2', kind: 'search', generation: 'fixture', complete: true, expected_workers: 9, configured_warm_translations: ['kjv'], workers: Array.from({length: 9}, (_, index) => ({...searchWorker, pid: 200 + index})), available_translations: [{translation: 'kjv', allocated_bytes: 40000000}, {translation: 'asv', allocated_bytes: 30000000}]}]};
     else if (name === 'storage') value = {components: [{name: 'Bibles', kind: 'files', bytes: 1000000000, path: '/srv/getbible'}], total_bytes: 1000000000, filesystem_available_bytes: 800000000000};
@@ -228,6 +242,120 @@ try {
   await page.getByLabel('Color theme').selectOption('light');
   assert.equal(await page.locator('html').getAttribute('data-bs-theme'), 'light');
   await page.screenshot({path: path.join(root, 'test-artifacts/dashboard-light.png'), fullPage: true});
+  const domainPicker = page.getByLabel('API domain', {exact: true});
+  const endpointPicker = page.getByLabel('API endpoint', {exact: true});
+  const periodPicker = page.getByLabel('Time range', {exact: true});
+  const last = path => requestQueries.filter(item => item.name === '/api/' + path).at(-1).query;
+  const click = name => page.getByRole('button', {name, exact: typeof name === 'string'}).click();
+  const loaded = () => page.getByText('12,000', {exact: true}).waitFor();
+  async function verifyOverview() {
+    await loaded();
+    assert.deepEqual(await page.locator('.metric-grid .metric strong').allTextContents(), ['12,000', '13.4', '25 ms', '77.5%', '24']);
+    await page.getByText('86 unique IPs', {exact: true}).waitFor();
+    await page.getByText('7 rate limited', {exact: true}).waitFor();
+    assert.deepEqual(last('overview').dimensions.split(',').sort(), Object.keys(summary.breakdowns).sort());
+    for (const label of ['Request flow', 'Access breakdown', 'API endpoints', 'Response codes', 'Popular translations',
+        'Frequent searches', 'Scripture references', 'Books of the Bible', 'Active IP addresses', 'Referrers', 'User agents', 'Collector health']) {
+      assert.equal(await page.getByRole('heading', {name: label, exact: true}).count(), 1, label);
+    }
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({width, height: width === 390 ? 844 : 1000});
+    for (const preset of ['Live', '24 hours', '7 days', '30 days', '6 months', 'Custom']) {
+      await periodPicker.selectOption(preset);
+      if (preset === 'Custom') {
+        await page.getByLabel('From', {exact: true}).fill('2025-01-10T15:20');
+        await page.getByLabel('Until', {exact: true}).fill('2025-01-11T16:20');
+      }
+      await verifyOverview();
+      assert.equal(last('overview').end - last('overview').start,
+        {'Live': 900, '24 hours': 86400, '7 days': 604800, '30 days': 2592000, '6 months': 15552000, 'Custom': 90000}[preset]);
+    }
+    await periodPicker.selectOption('7 days');
+    await domainPicker.selectOption('query.example.test');
+    await endpointPicker.selectOption('v3');
+    await loaded();
+    await click('Traffic');
+    await page.getByLabel('Client IP', {exact: true}).fill('192.0.2.10');
+    await click('Apply filters');
+    await click('Back to overview');
+    await loaded();
+    const scoped = last('overview');
+    assert.equal(scoped.endpoint, 'query.example.test');
+    assert.equal(scoped.version, 'v3');
+    assert.equal(scoped.ip, '192.0.2.10');
+    await click('Inspect APIs');
+    await page.getByText('Retry failed upgrade', {exact: true}).waitFor();
+    assert.equal(last('events').endpoint, scoped.endpoint);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.screenshot({path: path.join(root, 'test-artifacts/dashboard-api-' + width + '.png'), fullPage: true});
+    await click('View errors');
+    const row = page.getByRole('row').filter({has: page.getByRole('cell', {name: '503', exact: true})});
+    await row.getByRole('button').first().click();
+    const failed = last('requests');
+    assert.equal(failed.errors_only, 'true');
+    assert.equal(failed.origin_only, 'true');
+    for (const key of ['start', 'end', 'endpoint', 'version', 'ip']) assert.equal(failed[key], scoped[key]);
+    await click('Manage this target');
+    await page.getByRole('heading', {name: 'Selected target'}).waitFor();
+    await page.getByRole('button', {name: /^Update runtime endpoint/}).waitFor();
+    assert.equal(await page.getByRole('button', {name: /All endpoints|Redeploy runtime/}).count(), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.screenshot({path: path.join(root, 'test-artifacts/dashboard-target-' + width + '.png'), fullPage: true});
+    await page.goBack();
+    await row.waitFor();
+    assert.deepEqual(last('requests'), failed);
+    await page.goForward();
+    await click(/^Update runtime endpoint/);
+    await click('Review operation');
+    await page.getByRole('dialog').getByText('query.example.test/v3/', {exact: true}).waitFor();
+    await click('Run operation');
+    await page.getByRole('dialog').getByText('succeeded', {exact: true}).waitFor();
+    assert.deepEqual(actions.at(-1), {operation: 'runtime.update', arguments: {domain: scoped.endpoint, endpoint: 'v3'}, confirm: true});
+    await click('Close details');
+    await click('Back to overview');
+    await loaded();
+    assert.deepEqual(last('overview'), scoped);
+    await page.reload();
+    await loaded();
+    assert.deepEqual(last('overview'), scoped);
+    await click('Clear all');
+    await domainPicker.selectOption('quiet.example.test');
+    await page.getByText(/No matching origin requests/).waitFor();
+    assert.equal(last('overview').version, undefined);
+    await click('Manage target');
+    await click(/^Synchronize repository files/);
+    await click('Review operation');
+    await page.getByRole('dialog').getByText('quiet.example.test/', {exact: true}).waitFor();
+    await click('Run operation');
+    await page.getByRole('dialog').getByText('succeeded', {exact: true}).waitFor();
+    assert.equal(actions.at(-1).arguments.endpoint, 'root');
+    await click('Close details');
+    await domainPicker.selectOption('disabled.example.test');
+    await page.getByText(/This API is disabled/).waitFor();
+    assert.equal(await page.getByRole('button', {name: /Synchronize repository files/}).count(), 0);
+    await domainPicker.selectOption('mcp.example.test');
+    await click(/^Update MCP service/);
+    await click('Review operation');
+    await click('Run operation');
+    await page.getByRole('dialog').getByText('succeeded', {exact: true}).waitFor();
+    assert.deepEqual(actions.at(-1).arguments, {domain: 'mcp.example.test'});
+    await click('Close details');
+    await click('Back to overview');
+    await click('View errors');
+    await page.getByRole('cell', {name: 'tool error', exact: true}).waitFor();
+    assert.equal(last('requests').version, undefined);
+    assert.equal(last('requests').endpoint_kind, 'mcp');
+    assert.equal(await page.getByRole('row').count(), 3, 'Only one HTTP error and one HTTP 200 tool failure');
+    await click('Back to overview');
+    await domainPicker.selectOption('');
+    await loaded();
+    assert.equal(last('overview').endpoint, undefined);
+  }
+  await page.setViewportSize({width: 1440, height: 1000});
+  await periodPicker.selectOption('24 hours');
+  await loaded();
   await assertHistoricalReportsDoNotPoll('24-hour');
 
   const weekSummary = planReport('overview', 604800, {...summary, calls: 700007}, {hold: true});

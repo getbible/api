@@ -23,13 +23,18 @@ export default function Capacity({refresh, execute}) {
     return <Panel title="Capacity and sizing advice" detail="Measured limits and repeated saturation; suggestions require operator review and never change settings automatically.">
         <ErrorNotice error={error}/>
         {!report ? !error && <Busy>Reading capacity observations…</Busy> : <>
-            <div className={`alert ${stale ? 'alert-warning' : 'alert-info'}`} role="status"><strong>{words(report.state)}</strong> · Last sample: {date(report.sampled_at)}<div>{report.note}</div></div>
+            <div className={`alert ${stale ? 'alert-warning' : 'alert-info'}`} role="status"><strong>{error ? 'Last known observation' : words(report.state)}</strong> · Last sample: {date(report.sampled_at)}<div>{report.note}</div></div>
+            {report.problems?.rotation_error && <div className="alert alert-warning" role="status">Rotation failed for {number(report.problems.rotation_error.count)} log files. Check disk space, permissions and nginx reopening.</div>}
+            {report.problems?.settings_error && <div className="alert alert-warning" role="status">The collector could not reload its settings. It kept the previous values.</div>}
             <div className="fact-list">
                 <div><span>Collection</span><strong>{stale ? 'Unknown — observations are not current' : words(collection.state)}</strong></div>
                 <div><span>Unread backlog</span><strong>{bytes(collection.unread_bytes)} · {number(collection.unread_files)} files</strong></div>
+                <div><span>Pending compressed imports</span><strong>{bytes(collection.compressed_pending_bytes)}</strong></div>
+                <div><span>Active transport</span><strong>{bytes(collection.active_bytes)} · {number(collection.active_files)} files</strong></div>
                 <div><span>Transport / retained archives</span><strong>{bytes(collection.budgeted_spool_bytes)} / {bytes(collection.retained_archive_bytes)}</strong></div>
                 <div><span>Rotated transport awaiting cleanup</span><strong>{bytes(collection.consumed_rotated_bytes)} · already ingested</strong></div>
-                <div><span>Reclamation</span><div className="text-end"><strong>{stale ? 'Unknown — observations are not current' : words(collection.reclamation?.state)}</strong><small className="d-block">{collection.reclamation?.reason}</small></div></div>
+                <div><span>Reclamation</span><div className="text-end"><strong>{stale ? 'Unknown — observations are not current' : words(collection.reclamation?.state)}</strong>{!stale && <small className="d-block">{collection.reclamation?.reason}</small>}</div></div>
+                <div><span>Last cleanup attempt</span><strong>{date(collection.reclamation?.attempted_at)}</strong></div>
                 <div><span>Producer / collector throughput</span><strong>{rate(collection.producer_bytes_per_second)} / {rate(collection.collector_bytes_per_second)}</strong></div>
                 <div><span>Backlog growth / continuous backlog</span><strong>{rate(collection.backlog_growth_bytes_per_second)} / {number(collection.backlog_observed_seconds)} seconds</strong></div>
                 <div><span>Rate window / peak window</span><strong>{number(collection.rate_window_seconds)} seconds / {number(report.window_seconds / 3600)} hours</strong></div>

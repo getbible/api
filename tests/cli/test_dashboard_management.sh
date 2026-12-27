@@ -12,6 +12,8 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 GB="$ROOT/getbible.sh"
 status="$(bash "$GB" dashboard status --yes)"
 [[ "$status" == *'"enabled": false'* ]] || fail 'dashboard must be off by default'
+[[ -z "$(ls -A "$GB_PREFIX")" ]] || fail 'dashboard status initialized a fresh host'
+bash "$GB" settings deploy-mode staged --yes >/dev/null
 [[ -f "$GB_PREFIX/etc/systemd/system/getbible-telemetry.service" ]] || fail 'always-on telemetry unit is missing'
 grep -qFx 'Type=exec' "$GB_PREFIX/etc/systemd/system/getbible-telemetry.service" || fail 'collector startup must wait for its configured interpreter to execute'
 [[ -f "$GB_PREFIX/etc/systemd/system/getbible-adapt.timer" ]] || fail 'adaptive timer is missing'
@@ -24,6 +26,16 @@ grep -qF 'MemoryMax=512M' "$GB_PREFIX/etc/systemd/system/getbible-storage.servic
 [[ -f "$GB_PREFIX/usr/local/lib/getbible/apps/dashboard/getbible_dashboard/cli.py" ]] || fail 'dashboard dependencies not installed from reviewed source'
 printf '%s\n' 'test-dashboard-password-long-enough' | bash "$GB" dashboard password set --stdin --yes >/dev/null
 [[ -f "$GB_PREFIX/var/lib/getbible/dashboard/auth.sqlite3" || -f "$GB_PREFIX/var/lib/getbible/dashboard/auth.sqlite" ]] || fail 'password state must persist beneath mounted state'
+# Keep inode, ctime, size, all sidecar names and installed service files stable.
+snapshot() { find "$GB_PREFIX" -printf '%p %i %C@ %s\n' | sort; }
+snapshot > "$TEST_ROOT/before"
+for args in status ''; do
+    GETBIBLE_DASHBOARD_IDLE_SECONDS=120 GB_MANAGEMENT_LOCK_WAIT_SECONDS=0 \
+        bash "$GB" dashboard ${args:+"$args"} --yes > "$TEST_ROOT/status.json"
+    grep -q '"sessions": 0' "$TEST_ROOT/status.json" || fail 'unavailable session count'
+    snapshot > "$TEST_ROOT/after"
+    diff -u "$TEST_ROOT/before" "$TEST_ROOT/after" || fail 'status modified files'
+done
 if bash "$GB" dashboard enable dashboard.example.test --yes > "$TEST_ROOT/failure" 2>&1; then
     fail 'dashboard activation must require Telegram'
 fi

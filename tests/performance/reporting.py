@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disposable reporting benchmark; deliberately excluded from normal CI.
+"""Disposable reporting benchmark; for reporting changes and manual runs.
 
     python3 tests/performance/reporting.py
     python3 tests/performance/reporting.py --rows-per-day 1000 --days 30
@@ -21,6 +21,7 @@ import json
 import math
 from pathlib import Path
 import resource
+import shutil
 import statistics
 import sys
 import tempfile
@@ -178,11 +179,13 @@ def expected(profiles: list[dict[str, Any]], args: argparse.Namespace, seed_star
     duration = 0.0
     for index, row in enumerate(profiles):
         count = max(0, (last - 1 - index) // args.dimensions - (first - 1 - index) // args.dimensions)
-        if not count or any(row[key] != value for key, value in filters.items()):
+        if not count or any(row[key] != value for key, value in filters.items() if key != "errors_only"):
             continue
         payload = json.loads(row["runtime_json"])
         mcp = row["endpoint_kind"] == "mcp"
         protocol_error = mcp and payload.get("mcp_outcome") in {"tool_error", "protocol_error", "transport_error"}
+        if filters.get("errors_only") and not (row["status"] >= 400 or protocol_error):
+            continue
         result.update({"calls": count, "bytes": row["bytes"] * count,
                        "http_errors": count * (row["status"] >= 400),
                        "server_errors": count * (row["status"] >= 500),
@@ -338,6 +341,8 @@ def run(args: argparse.Namespace, path: Path) -> dict[str, Any]:
         scopes = (("all", {}), ("endpoint", {"endpoint": profiles[0]["endpoint"]}),
                   ("service", {"endpoint_kind": "mcp"}),
                   ("translation", {"translation": profiles[0]["translation"]}),
+                  ("query-v3", {"endpoint": "query.example.test", "version": "v3"}),
+                  ("errors", {"errors_only": "true"}),
                   ("partial-hour", {}))
         for repeat in range(args.repeat):
             for seconds in windows:
@@ -404,7 +409,12 @@ def main() -> int:
     cpu = time.process_time()
     with tempfile.TemporaryDirectory(prefix="getbible-reporting-benchmark-", dir=args.work_dir) as directory:
         progress(f"Disposable benchmark: {args.rows_per_day * args.days:,} rows; {args.dimensions} profiles")
+        free = shutil.disk_usage(directory).free
         result = run(args, Path(directory) / "traffic.sqlite3")
+        result["free_disk_bytes"] = {"before": free, "after": shutil.disk_usage(directory).free}
+        latencies = sorted(item["seconds"] for item in result["reports"])
+        result["report_p95_seconds"] = latencies[math.ceil(len(latencies) * 0.95) - 1]
+        result["report_max_seconds"] = max(latencies)
     result["total_seconds"] = time.perf_counter() - began
     result["process_cpu_seconds"] = time.process_time() - cpu
     result["process_peak_rss_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)

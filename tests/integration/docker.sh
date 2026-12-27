@@ -348,9 +348,13 @@ assert plan["memory_budget"]["proposed"] == "auto" and not plan["memory_budget"]
 print(plan["plan_id"])
 PYREALIGN
 )"
-container env GB_UI=none GB_YES=true GB_VERIFY_PUBLIC=false python3 -I - docker-realignment \
+# Write inside the running mount namespace. /run is a private systemd tmpfs.
+container sh -ec 'umask 077; cat > /run/getbible-ci-overlap.py' < "$ROOT/tests/performance/overlap.py"
+container env GB_UI=none GB_YES=true GB_VERIFY_PUBLIC=false GB_CI_DISPOSABLE_HOST=1 python3 -I - docker-realignment \
+    /usr/bin/python3 -IB /run/getbible-ci-overlap.py \
     getbible resources realign --expected-plan "$REALIGN_PLAN" --apply --json --yes \
     < "$ROOT/tests/performance/deployment.py" > "$TEST_ROOT/realign-applied.json"
+container rm -f /run/getbible-ci-overlap.py
 manager resources realign --json > "$TEST_ROOT/realign-after.json"
 python3 - "$TEST_ROOT/realign-applied.json" "$TEST_ROOT/realign-after.json" <<'PYREALIGN'
 import json, sys
@@ -579,9 +583,13 @@ while not incident.exists() or not json.loads(incident.read_text())["active"]:
         raise RuntimeError("Failed image did not open a service incident")
     time.sleep(.2)
 PY
-for repair_file in src/lib/upgrades.sh src/apps/telemetry/getbible_telemetry/{collector,service_alerts}.py; do
+# Install the planner with its CLI and the complete telemetry package.
+# A collector from one release cannot use another release's capacity helpers.
+for repair_file in src/lib/upgrades.sh src/bin/getbible-upgrades; do
     docker cp "$ROOT/$repair_file" "$CONTAINER:/usr/lib/getbible-api/$repair_file"
 done
+telemetry_package=src/apps/telemetry/getbible_telemetry
+docker cp "$ROOT/$telemetry_package/." "$CONTAINER:/usr/lib/getbible-api/$telemetry_package/"
 container sed -i '/^ExecStartPre=\/bin\/false$/d' \
     /usr/lib/getbible-api/src/types/runtime/templates/service.tmpl \
     /usr/lib/getbible-api/src/systemd/getbible-mcp.service.tmpl

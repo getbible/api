@@ -103,6 +103,11 @@ def main(argv=None):
         if args.command == "serve":
             serve(config, load_config)
             return 0
+        if args.command == "status":
+            print(json.dumps({"enabled": config.enabled, "domain": config.domain,
+                              "session_seconds": config.session_seconds, "token_seconds": config.token_seconds,
+                              **AuthStore.inspect(config.state_dir)}, indent=2))
+            return 0
         auth = AuthStore(config.state_dir, session_seconds=config.session_seconds,
                          token_seconds=config.token_seconds, audit=audit_event)
         if args.command == "password-set":
@@ -123,8 +128,6 @@ def main(argv=None):
             result = {"blocks": auth.blocks()}
         elif args.command == "unblock":
             result = {"unblocked": auth.unblock(args.ip)}
-        else:
-            result = {"enabled": config.enabled, "domain": config.domain, **auth.status()}
         print(json.dumps(result, indent=2))
         return 0
     except (ValueError, AuthError) as exc:

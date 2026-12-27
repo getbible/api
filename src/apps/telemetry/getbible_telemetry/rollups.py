@@ -147,8 +147,14 @@ class Rollups:
                    "operation", "translation", "duration_ms", "bytes", "stamp", "remote_addr", "path",
                    "book", "book_names", "search", "reference", "token_id", "user_agent", "referrer", "runtime_json")
         sql = "SELECT " + ",".join(columns) + ",edge_json IS NOT NULL AS origin FROM requests WHERE stamp>=? AND stamp<?"
+        # Build the two reporting plans once per hour. Avoid repeated name
+        # lookups in sqlite3.Row and set construction for every dimension.
+        fields = (*columns, "origin")
+        skip_empty = _USAGE | _MCP_DIMENSIONS | {"referrer", "user_agent"}
+        dimensions = tuple((key, column) for key, column in _DIMENSIONS.items() if key not in SCOPE)
+        ordinary = tuple(pair for pair in dimensions if pair[0] not in _MCP_DIMENSIONS)
         for row in self.db.execute(sql, (hour, hour + HOUR)):
-            item = dict(row)
+            item = dict(zip(fields, row))
             protocol = json.loads(item["runtime_json"] or "null") or {} if item["endpoint_kind"] == "mcp" else {}
             item["mcp_outcome"] = _scalar(protocol.get("mcp_outcome", ""))
             scope = tuple(item[key] for key in SCOPE)
@@ -174,9 +180,7 @@ class Rollups:
             total[HISTOGRAM[slot]] += 1
             for key, value, operator in (("max_duration_ms", item["duration_ms"], max), ("first_seen", item["stamp"], min), ("last_seen", item["stamp"], max)):
                 total[key] = value if total[key] is None else operator(total[key], value)
-            for dimension, column in _DIMENSIONS.items():
-                if dimension in SCOPE:
-                    continue
+            for dimension, column in (dimensions if item["endpoint_kind"] == "mcp" else ordinary):
                 if dimension in _USAGE:
                     if not good or item["method"] not in ("GET", "HEAD", "POST"):
                         continue
@@ -187,9 +191,7 @@ class Rollups:
                     if dimension == "book" and item["operation"] not in ("static", "scripture", "search", "reference"):
                         continue
                 value = protocol.get(dimension, "") if dimension in _MCP_DIMENSIONS else item[column]
-                if dimension in _MCP_DIMENSIONS and item["endpoint_kind"] != "mcp":
-                    continue
-                if dimension in _USAGE | _MCP_DIMENSIONS | {"referrer", "user_agent"} and value in ("", "-", "[]", None):
+                if dimension in skip_empty and value in ("", "-", "[]", None):
                     continue
                 names = {}
                 if dimension == "book":
@@ -253,12 +255,15 @@ class Rollups:
             if key in SCOPE:
                 terms.append("s." + key + "=?")
                 values.append(value)
-            elif key in {"successful", "origin_only"}:
+            elif key in {"successful", "origin_only", "errors_only"}:
                 if str(value).lower() not in {"true", "false", "1", "0"}:
                     raise ValueError(key + " must be true or false")
-                if key == "successful" and str(value).lower() in {"true", "1"}:
-                    terms.append("(s.status BETWEEN 200 AND 299 OR s.status=304) AND NOT "
-                                 "(s.endpoint_kind='mcp' AND s.mcp_outcome IN ('tool_error','protocol_error','transport_error'))")
+                if str(value).lower() in {"true", "1"}:
+                    failed_call = "(s.endpoint_kind='mcp' AND s.mcp_outcome IN ('tool_error','protocol_error','transport_error'))"
+                    if key == "errors_only":
+                        terms.append(f"(s.status>=400 OR {failed_call})")
+                    elif key == "successful":
+                        terms.append(f"(s.status BETWEEN 200 AND 299 OR s.status=304) AND NOT {failed_call}")
             elif key == "usage":
                 if value not in _USAGE:
                     raise ValueError("unsupported usage ranking")

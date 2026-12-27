@@ -18,7 +18,9 @@ from .settings import numeric_setting
 
 
 def _env(name: str, default: str) -> str:
-    return os.environ.get("GETBIBLE_TELEMETRY_" + name, default)
+    # Compose passes empty optional settings to commands run via exec.
+    # Preserve explicit values (including the retention string "0").
+    return os.environ.get("GETBIBLE_TELEMETRY_" + name) or default
 
 
 def _number(name: str):
@@ -133,7 +135,9 @@ def main(argv: list[str] | None = None) -> int:
             from .capacity import capacity_report
             result = capacity_report(store)
         elif args.action == "storage":
-            result = store.storage()
+            # The explicit local operator command retains private paths for
+            # diagnosis. Dashboard summaries always use redacted metadata.
+            result = store.storage(private=True)
         elif args.action == "endpoints":
             result = store.endpoints()
         else:

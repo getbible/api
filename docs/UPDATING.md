@@ -203,7 +203,10 @@ API domains, then `dashboard status` to verify the running release.
 ```sh
 getbible update --plan
 getbible update --plan --json
+getbible update --plan --retry
 getbible update --select
+getbible update --select --retry
+getbible update --select --target runtime/query.example.com/v2 --force
 getbible update --target runtime/query.example.com/v2 --target mcp/mcp.example.com --yes
 getbible update --target management --yes
 getbible update --targets '' --yes
@@ -215,9 +218,27 @@ These examples use `getbible` in the Docker root shell. On a packaged host use
 `sudo getbible-api` with the same arguments. Use the exact IDs reported by your plan: `management`,
 `runtime/DOMAIN/vN` (or `root`), `mcp/DOMAIN`, and `static/DOMAIN`.
 The menu and dashboard's **Upgrade targets** use this same controller. Changed
-eligible targets are selected by default; clear the selection to perform no
+eligible targets are selected by default. Clear the selection to perform no
 work. A displayed plan is rechecked under the management writer lock before
 activation, and stale plans must be reviewed again.
+
+Choose one scope for a command. Use `--all`, a domain name, repeated
+`--target` options or a single `--targets` list. With `--retry`, only failed
+or interrupted targets in that scope qualify. The terminal checklist offers
+the same eligible targets as the noninteractive command. With `--force` it
+also proposes current targets within the selected scope. In the plain
+terminal, press Enter to accept the displayed choices or type `none` to
+cancel. An ID outside the displayed list is rejected.
+
+`--plan` accepts the same scope and retry filter. Filtered views retain the
+full plan identifier for review. Each JSON target includes `last_attempt` and
+`last_success` as Unix timestamps. A later failed or interrupted attempt
+preserves the most recent recorded application or verification time. A null
+value means no such time is known.
+
+Keep `--plan` separate from `--select` and `--force`. For interactive review
+use a terminal without `--yes` or `--json`. For scripts use `--plan --json`
+to inspect and `--yes --json` to apply the reviewed scope.
 
 A static target means its nginx/sync software, generated documentation and
 configuration, not a Bible data synchronization. Use `sync` explicitly for data.
@@ -268,6 +289,7 @@ replacement; its shutdown/startup is distinct from a graceful runtime handoff.
 | --- | --- |
 | Docker image replacement | Automatically applies the installed release to management services and enabled endpoints after restoring saved services; an already applied image skips refresh on restart. |
 | `status` | Shows service state and, in Docker, image release, applied release and image-update state. |
+| `dashboard status` | Reports dashboard configuration, installed and running releases, service health and session counts. It leaves settings, units and authentication records untouched, even on a fresh installation. Unavailable authentication counts appear as null. |
 | `doctor` | Diagnoses the installation without applying an update. |
 | `self-update` | Uses APT for the packaged manager, fast-forwards the upstream branch for a clean Git checkout, or directs Docker operators to replace the image. Native deployment to hosted domains is a separate action. |
 | `dashboard update` | Stages and validates management code/assets together, activates changed code and verifies the backend; unchanged code is not restarted. Compatible prior code/units are retained for recovery. API runtimes are not redeployed. |

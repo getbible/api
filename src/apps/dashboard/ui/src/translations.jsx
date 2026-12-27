@@ -1,5 +1,5 @@
 import React, {useEffect, useState} from 'react';
-import {api, bytes, number} from './api.js';
+import {api, bytes, number, query} from './api.js';
 import {Badge, Busy, DataTable, Empty, Panel} from './components.jsx';
 import {translationMemory, translationState, valueRange} from './translation-memory.js';
 
@@ -31,35 +31,44 @@ function WorkerLayer({row, onBack, onDetail}) {
     </div>;
 }
 
-export default function Translations({onError, execute, onDetail, refresh}) {
+export default function Translations({onError, execute, onDetail, refresh, target}) {
     const [data, setData] = useState(null);
-    const [selected, setSelected] = useState('');
+    const [selected, setSelected] = useState(target?.label ? target.domain + '/' + target.label : '');
+    const [stale, setStale] = useState(false);
     const [code, setCode] = useState('kjv');
     const [expanded, setExpanded] = useState({});
     useEffect(() => {
         let stopped = false; let timer;
         async function poll() {
-            try {const result = await api('translations'); if (!stopped) setData(result);}
-            catch (error) {if (!stopped) onError(error);}
+            try {
+                const args = query({domain: target?.domain, label: target?.label});
+                const result = await api(args ? 'translations?' + args : 'translations');
+                if (!stopped) {setData(result); setStale(false);}
+            }
+            catch (error) {if (!stopped) {setStale(true); onError(error);}}
             if (!stopped) timer = setTimeout(poll, 5000);
         }
         poll(); return () => {stopped = true; clearTimeout(timer);};
     }, [refresh]);
-    const endpoints = data?.endpoints || [];
+    const endpoints = (data?.endpoints || []).filter(row => !target ||
+        (row.domain === target.domain && (!target.label || row.label === target.label)));
     const selectedEndpoint = endpoints.find(endpoint => `${endpoint.domain}/${endpoint.label}` === selected);
     const available = selectedEndpoint?.available_translations || [];
     const normalized = code.trim().toLowerCase();
     const selectedState = selectedEndpoint ? translationState(selectedEndpoint, normalized) : null;
     const validCode = /^[a-z0-9][a-z0-9_-]{0,29}$/.test(normalized);
     function action(endpoint, translation, name) {
-        execute('runtime.cache', {domain: endpoint.domain, endpoint: endpoint.label, action: name, translation});
+        if (stale || !endpoints.includes(endpoint)) return;
+        execute('runtime.cache', {domain: endpoint.domain, endpoint: endpoint.label, action: name, translation},
+            {title: 'Translation memory · ' + name, target: target?.label ? target : null});
     }
     return <>
+        {stale && <div className="alert alert-warning" role="status">Worker data is stale. Memory actions will resume when the next check succeeds.</div>}
         <Panel title="Translation memory" detail="See what is in memory, then select a translation to inspect its workers. Current residency is refreshed every five seconds.">
             <div className="filter-grid">
                 <label>Runtime endpoint<select aria-label="Runtime endpoint" className="form-select" value={selected} onChange={event => setSelected(event.target.value)}><option value="">Select endpoint</option>{endpoints.map(endpoint => <option key={`${endpoint.domain}/${endpoint.label}`} value={`${endpoint.domain}/${endpoint.label}`}>{endpoint.domain} / {endpoint.label} · {endpoint.kind}</option>)}</select></label>
                 <label>Translation<input list="available-translations" className="form-control" value={code} onChange={event => setCode(event.target.value)} placeholder="kjv"/><datalist id="available-translations">{available.map(item => <option key={item.translation} value={item.translation}>{translationState(selectedEndpoint, item.translation).status}</option>)}</datalist></label>
-                <div className="d-flex gap-2 align-items-end"><button className="btn btn-primary" disabled={!selectedEndpoint || !validCode || selectedState?.ready} onClick={() => action(selectedEndpoint, normalized, 'warm')}>{selectedState?.ready ? 'Already warm' : 'Warm translation'}</button></div>
+                <div className="d-flex gap-2 align-items-end"><button className="btn btn-primary" disabled={stale || !selectedEndpoint || !validCode || selectedState?.ready} onClick={() => action(selectedEndpoint, normalized, 'warm')}>{selectedState?.ready ? 'Already warm' : 'Warm translation'}</button></div>
             </div>
             {selectedState && validCode && <div className="warm-selection" aria-live="polite"><MemoryStatus row={selectedState}/><span>{normalized.toUpperCase()} · {number(selectedState.resident.length)} / {number(selectedState.expected)} workers retain data · {number(selectedState.readyCount)} ready{selectedState.configured ? ' · configured for startup warming' : ''}</span>{selectedState.reasons.map(reason => <small key={reason}>{reason}</small>)}{!selectedState.completeReport && <small>Some workers have not reported; their memory state is unknown.</small>}</div>}
         </Panel>
@@ -76,7 +85,7 @@ export default function Translations({onError, execute, onDetail, refresh}) {
                         {key: 'query_chapters', label: 'Query data per worker', render: row => {const holders = row.resident.filter(worker => worker.query_chapters != null); return holders.length ? <div>{countSpan(holders, 'query_chapters', 'chapter')}<small className="cell-note">{span(holders, 'query_bytes', bytes)} estimated · {holders.length} worker{holders.length === 1 ? '' : 's'}</small></div> : '—';}},
                         {key: 'search_verses', label: 'Search data per worker', render: row => {const holders = row.resident.filter(worker => worker.search_verses != null); return holders.length ? <div>{span(holders, 'search_verses')} verses<small className="cell-note">{span(holders, 'search_bytes', bytes)} corpus / index estimate · {holders.length} worker{holders.length === 1 ? '' : 's'}</small></div> : '—';}},
                         {key: 'snapshot_bytes', label: 'Snapshot per worker', render: row => {const holders = row.resident.filter(worker => worker.snapshot_present); return holders.length ? <div>{span(holders, 'snapshot_bytes', bytes)} estimated<small className="cell-note">{holders.length} worker{holders.length === 1 ? '' : 's'}</small></div> : '—';}},
-                        {key: 'actions', label: 'All workers', render: row => <div className="btn-group">{!row.ready && <button className="btn btn-sm btn-outline-primary" onClick={() => action(endpoint, row.code, 'warm')}>Warm</button>}<button className="btn btn-sm btn-outline-primary" onClick={() => action(endpoint, row.code, 'reload')}>Reload</button><button className="btn btn-sm btn-outline-danger" onClick={() => action(endpoint, row.code, 'drop')}>Drop</button></div>},
+                        {key: 'actions', label: 'All workers', render: row => <div className="btn-group">{!row.ready && <button className="btn btn-sm btn-outline-primary" disabled={stale} onClick={() => action(endpoint, row.code, 'warm')}>Warm</button>}<button className="btn btn-sm btn-outline-primary" disabled={stale} onClick={() => action(endpoint, row.code, 'reload')}>Reload</button><button className="btn btn-sm btn-outline-danger" disabled={stale} onClick={() => action(endpoint, row.code, 'drop')}>Drop</button></div>},
                     ]}/> : <Empty>{endpoint.complete ? 'No translations are currently retained in worker memory.' : 'No resident translations have been reported yet.'}</Empty>}
                     <p className="panel-note">Ranges show differences between workers, not a combined memory total. Select a translation for individual worker contents and measured memory.</p>
                 </>}
@@ -86,7 +95,7 @@ export default function Translations({onError, execute, onDetail, refresh}) {
                     {key: 'allocated_bytes', label: 'Allocated disk', render: row => bytes(row.allocated_bytes)},
                     {key: 'logical_bytes', label: 'File contents', render: row => bytes(row.logical_bytes)},
                     {key: 'files', label: 'Files', render: row => number(row.files)},
-                    {key: 'warm', label: 'All workers', render: row => {const state = translationState(endpoint, row.translation); return <button className="btn btn-sm btn-outline-primary" disabled={state.ready} onClick={() => action(endpoint, row.translation, 'warm')}>{state.ready ? 'Already warm' : 'Warm translation'}</button>;}},
+                    {key: 'warm', label: 'All workers', render: row => {const state = translationState(endpoint, row.translation); return <button className="btn btn-sm btn-outline-primary" disabled={stale || state.ready} onClick={() => action(endpoint, row.translation, 'warm')}>{state.ready ? 'Already warm' : 'Warm translation'}</button>;}},
                 ]}/></details>
                 {!!endpoint.configured_warm_translations?.length && <p className="panel-note">Configured startup warm-ups: {endpoint.configured_warm_translations.map(item => item.toUpperCase()).join(', ')}. Configuration describes startup intent; the table shows current memory.</p>}
                 {endpoint.inventory_error && <div className="alert alert-warning m-3">{endpoint.inventory_error}</div>}

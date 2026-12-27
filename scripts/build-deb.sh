@@ -17,7 +17,7 @@ install -d "$app" "$root/usr/bin" "$doc" "$root/DEBIAN"
 
 # Only ship tracked runtime files. Local settings, Python build caches and
 # node_modules can exist alongside a developer's checkout.
-git ls-files -z -- getbible.sh src img docs ':!src/apps/dashboard/ui' |
+git ls-files -z -- getbible.sh scripts/check-spools.sh src img docs ':!src/apps/dashboard/ui' |
     tar -cf - --null -T - | tar -xf - -C "$app"
 chmod -R u=rwX,go=rX "$app"
 ln -s ../lib/getbible-api/getbible.sh "$root/usr/bin/getbible-api"

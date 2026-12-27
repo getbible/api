@@ -502,6 +502,20 @@ class JobTests(unittest.TestCase):
             "version", "change", registry.name, "v3", "--repo", settings["REPO_URL"],
             "--ref", "new", "--path", "data/v3", "--yes"])
 
+    def test_inventory_retains_disabled_siblings_and_domain_state(self):
+        root = self.root / "etc/getbible/endpoints/query.example.test"
+        (root / "versions").mkdir(parents=True)
+        (root / "endpoint.conf").write_text("TYPE=runtime\nKIND=query\n")
+        (root / "versions/v2.conf").write_text("ENABLED=false\n")
+        (root / "versions/v3.conf").write_text("APP_VERSION=v3\n")
+        result = self.app.endpoints()
+        self.assertTrue(result["domains"][0]["enabled"])
+        self.assertEqual([(v["label"], v["enabled"]) for v in result["endpoints"]], [("v2", False), ("v3", True)])
+        (root / "endpoint.conf").write_text("TYPE=runtime\nKIND=query\nENABLED=false\n")
+        result = self.app.endpoints()
+        self.assertFalse(result["domains"][0]["enabled"])
+        self.assertFalse(any(v["enabled"] for v in result["endpoints"]))
+
     def test_runtime_settings_inventory_contains_every_editable_nonsecret_key(self):
         domain = self.root / "etc/getbible/endpoints/query.example.test"
         (domain / "versions").mkdir(parents=True)

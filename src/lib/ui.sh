@@ -186,7 +186,7 @@ ui_checklist() {
             local i
             for i in "${!tags[@]}"; do printf '  %s [%s]\n' "${tags[$i]}" "${states[$i]}" >&2; done
             local answer
-            read -r -p "Space separated selection (empty keeps the defaults): " answer
+            read -r -p "Space separated selection (empty keeps the defaults): " answer || return 1
             if [[ -z "$answer" ]]; then
                 for i in "${!tags[@]}"; do [[ "${states[$i]}" == on ]] && printf '%s ' "${tags[$i]}"; done
                 printf '\n'

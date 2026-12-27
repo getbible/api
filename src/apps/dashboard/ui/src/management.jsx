@@ -2,9 +2,11 @@ import Upgrades from './upgrades.jsx';
 import React, {useEffect, useMemo, useState} from 'react';
 import {api, date} from './api.js';
 import {Panel, Busy, Empty, Badge, DataTable, ErrorNotice} from './components.jsx';
-import {sections, operationId, inventoryDomains, supportsDomain, sectionGroups,
+import {sections, operationFields, operationId, inventoryDomains, supportsDomain, sectionGroups,
     needsExistingDomain, needsExistingEndpoint, endpointScopeLabel, operationDefaults, submittedArguments,
     runtimeDeploymentOptions, runtimeDeploymentFields, changedOperationValues} from './management.js';
+
+import {exactArguments, resolveTarget, targetName, targetOperations} from './scope.js';
 
 const rows = (value, key) => Array.isArray(value) ? value : value?.[key] || [];
 const activeStatuses = new Set(['queued', 'waiting', 'running']);
@@ -59,12 +61,68 @@ function OperationField({field, values, setValues, onError, domains, currentSett
     return <label className={field.type === 'multiline' ? 'full-width' : undefined}>{field.label || field.name}{input}{field.description && <small>{field.description}</small>}</label>;
 }
 
-export default function Management({execute, onError, onDetail, refresh, initialSection = ''}) {
+function ScopedControls({target, operations, inventory, paused, execute, openServer}) {
+    const {domain, endpoint, exact, available, enabled} = resolveTarget(inventoryDomains(inventory), target);
+    const [action, setAction] = useState('');
+    const [values, setValues] = useState({});
+    const applicable = targetOperations(operations, domain, endpoint);
+    const spec = applicable.find(item => operationId(item) === action);
+    const disabled = paused || !exact || !enabled;
+    function choose(id) {
+        const item = applicable.find(candidate => operationId(candidate) === id);
+        setAction(id);
+        setValues(item ? operationDefaults(item, {domain, endpoint}) : {});
+    }
+    function submit(event) {
+        event.preventDefault();
+        if (!spec || disabled) return;
+        const args = submittedArguments(spec, values);
+        if (!exactArguments(target, action, args)) return;
+        execute(action, args, {title: spec.title, description: spec.description, target});
+    }
+    const fields = operationFields(spec).filter(field => !['domain', 'endpoint'].includes(field.name) &&
+        !(action === 'logs.view' && field.name === 'kind'));
+    return <>
+        <Panel title="Selected target" detail="Only actions for this API are available here">
+            <div className="scope-target"><strong>{targetName(target)}</strong>{domain && <>
+                <span>{target.kind.toUpperCase()} · {target.type === 'mcp' ? 'MCP root' : target.label || 'All endpoints'}</span>
+                <Badge tone={enabled && domain.live ? 'success' : 'muted'}>{!enabled ? 'Disabled' : domain.live ? 'Live' : 'Staged'}</Badge>
+            </>}</div>
+            {!inventory ? <Busy>Checking the target…</Busy> :
+                !available ? <Empty>This target is no longer registered. Choose an available API.</Empty> :
+                !enabled ? <Empty>This API is disabled. Check its domain configuration before running any actions.</Empty> :
+                !exact ? <Empty>Select an endpoint above to manage it.</Empty> :
+                spec ? <form className="management-form" onSubmit={submit}>
+                    <div className="scope-links">
+                        <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => choose('')}>All target actions</button>
+                        <strong>{spec.title}</strong>
+                    </div>
+                    {spec.description && <small>{spec.description}</small>}
+                    {fields.length > 0 && <div className="filter-grid">{fields.map(field => <OperationField key={field.name}
+                        field={field} values={values} setValues={setValues} spec={spec} selectedDomain={domain}
+                        currentSettings={action === 'runtime.set' ? endpoint?.endpoint_settings : undefined}/>)}</div>}
+                    <button className="btn btn-primary" disabled={disabled}>Review operation</button>
+                </form> : applicable.length ? <MenuCards items={applicable.map(item => ({
+                    id: operationId(item), title: item.title, detail: item.description,
+                    badge: item.mutates === false ? 'View' : item.destructive ? 'Review carefully' : 'Review',
+                    tone: item.destructive ? 'warning' : 'info',
+                }))} onSelect={item => choose(item.id)}/> : <Empty>No actions are available for this API.</Empty>}
+        </Panel>
+        <Panel title="System-wide management" detail="Host settings, full domains and upgrade plans have a separate scope."
+            actions={<Badge>Global</Badge>}>
+            <div className="scope-links"><button type="button" className="btn btn-sm btn-outline-secondary"
+                onClick={openServer}>Open server management</button></div>
+        </Panel>
+    </>;
+}
+
+export default function Management({execute, onError, onDetail, refresh, initialSection = '', target, openServer, audit = false}) {
     const [catalogue, setCatalogue] = useState(null);
     const [inventory, setInventory] = useState(null);
     const [loadError, setLoadError] = useState(null);
     const [jobs, setJobs] = useState(null);
     const [management, setManagement] = useState(null);
+    const [disconnected, setDisconnected] = useState(false);
     const [navigation, setNavigation] = useState({section: initialSection, domain: '', group: '',
         operation: initialSection === 'update' ? 'system.update' : '', endpoint: undefined});
     const [values, setValues] = useState({});
@@ -86,8 +144,8 @@ export default function Management({execute, onError, onDetail, refresh, initial
         async function poll() {
             try {
                 const [data, state] = await Promise.all([api('jobs'), api('management/state')]);
-                if (!stopped) {setJobs(data); setManagement(state);}
-            } catch (error) {if (!stopped) onError(error);}
+                if (!stopped) {setJobs(data); setManagement(state); setDisconnected(false);}
+            } catch (error) {if (!stopped) {setDisconnected(true); if (error.status === 401) onError(error);}}
             if (!stopped) timer = setTimeout(poll, 2000);
         }
         poll();
@@ -107,7 +165,7 @@ export default function Management({execute, onError, onDetail, refresh, initial
     const domainFirst = ['domains', 'go-live'].includes(navigation.section);
     const choosingDomain = Boolean(navigation.section && !navigation.domain && (domainFirst || (spec && needsExistingDomain(spec))));
     const choosingEndpoint = Boolean(spec && !choosingDomain && needsExistingEndpoint(spec) && navigation.endpoint === undefined);
-    const paused = management?.accepting_jobs === false || Boolean(loadError);
+    const paused = !management?.accepting_jobs || disconnected || Boolean(loadError);
     const domainMissing = Boolean(navigation.domain && inventory && !selectedDomain);
     const endpointMissing = Boolean(navigation.endpoint && inventory && !selectedEndpoint);
     const visibleFields = fields.filter(field => !(field.name === 'domain' && navigation.domain) &&
@@ -178,12 +236,17 @@ export default function Management({execute, onError, onDetail, refresh, initial
     const active = allJobs.filter(job => activeStatuses.has(job.status));
     return <>
         {management?.refresh?.pending && <div className={`alert ${management.refresh.state === 'failed' ? 'alert-warning' : 'alert-info'}`} role="status"><strong>{management.refresh.state === 'failed' ? 'Management service update needs attention' : 'Management services are updating'}</strong><div>{management.refresh.state === 'failed' ? management.refresh.last_error || 'The service refresh could not be scheduled. Management remains available; retry the update or inspect the service from the CLI.' : 'Accepted jobs will finish before management restarts. Existing results and issued credentials remain available.'}</div></div>}
-        <Panel title={spec?.title || navigation.group || (choosingDomain ? 'Choose a domain' : section?.title) || 'Server management'} detail="Follow the CLI menu flow. Started jobs continue when this page closes.">
+        {disconnected && <div className="alert alert-warning" role="status">Management is unavailable. Job results may be stale. Check operation history before retrying.</div>}
+        {!audit && (target ? <>
+            <ErrorNotice error={loadError}/>
+            {!loadError && <ScopedControls target={target} operations={operations} inventory={inventory} paused={paused}
+                execute={execute} openServer={openServer}/>}
+        </> : <Panel title={spec?.title || navigation.group || (choosingDomain ? 'Choose a domain' : section?.title) || 'Server management'} detail="Follow the CLI menu flow. Started jobs continue when this page closes.">
             <nav aria-label="Management navigation" className="management-breadcrumb">{crumbs.map((crumb, index) => <React.Fragment key={`${index}-${crumb.label}`}>{index > 0 && <span aria-hidden="true">/</span>}{crumb.action && index < crumbs.length - 1 ? <button type="button" className="table-link" onClick={crumb.action}>{crumb.label}</button> : <span aria-current="page">{crumb.label}</span>}</React.Fragment>)}</nav>
             <ErrorNotice error={loadError}/>{content}
-        </Panel>
+        </Panel>)}
         {!!active.length && <div className="alert alert-info" role="status">{active.length} active operation{active.length === 1 ? '' : 's'}. {active.some(job => job.status === 'waiting') ? 'An operation is waiting for the current CLI or management operation to finish; it will continue automatically.' : 'Select an operation below for live progress.'}</div>}
-        <Panel title="Operation history" detail="Select a job to view live progress and output">{jobs ? <DataTable rows={allJobs} onSelect={async row => {
+        <Panel title="Operation history" detail="Global history · Select a job to view its target, progress and output">{jobs ? <DataTable rows={allJobs} onSelect={async row => {
             try {onDetail('Operation details', await api(`jobs/${encodeURIComponent(row.id)}`));} catch (error) {onError(error);}
         }} columns={[
             {key: 'id', label: 'Job'}, {key: 'operation', label: 'Operation', render: row => operations.find(item => operationId(item) === row.operation)?.title || row.operation},

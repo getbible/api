@@ -70,6 +70,21 @@ class AuthTests(unittest.TestCase):
             operation(*args)
         self.assertEqual(code, error.exception.code)
 
+    def test_inspection_reads_live_wal_and_never_creates_an_authentication_store(self):
+        missing = Path(self.directory.name) / "empty"
+        empty = {"sessions": 0, "blocked_addresses": 0}
+        self.assertEqual(AuthStore.inspect(missing), empty)
+        self.assertFalse(missing.exists())
+        with self.auth._db() as writer:
+            writer.execute("INSERT INTO clients VALUES('192.0.2.30', 0, 123, 'test')")
+            writer.execute("INSERT INTO sessions VALUES('public', 'hash', '192.0.2.4', '', 1, 4102444800, 1)")
+            writer.execute("INSERT INTO sessions VALUES('expired', 'old', '192.0.2.5', '', 1, 2, 1)")
+            expected = {"sessions": 1, "blocked_addresses": 1}
+            self.assertEqual(AuthStore.inspect(self.directory.name), expected)
+            self.assertEqual(writer.execute("SELECT count(*) FROM sessions").fetchone()[0], 2)
+        self.assertEqual(AuthStore.inspect(self.directory.name), expected)
+        self.assertEqual(list(Path(self.directory.name).iterdir()), [self.auth.path])
+
     def test_three_password_failures_are_persistent_and_only_cli_unblocks(self):
         for attempt in range(3):
             self.assert_auth_error("invalid_password" if attempt < 2 else "ip_blocked",

@@ -24,6 +24,7 @@ FORMAT = 1
 DOMAIN = r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?"
 TARGET = re.compile(rf"(?:management|(?:mcp|static)/{DOMAIN}|runtime/{DOMAIN}/(?:v[1-9][0-9]*|root))\Z")
 OUTCOMES = {"applied", "verified", "updating", "failed", "interrupted"}
+RETRYABLE = {"failed", "interrupted"}
 EXCLUDED = {"__pycache__", "node_modules", ".git", "build"}
 
 
@@ -108,6 +109,14 @@ def process_identity(pid: int) -> str | None:
         return None
 
 
+def last_success(entry: dict):
+    # Existing journals have only the most recent attempt. Never infer success
+    # from the timestamp of a failure or a still-running operation.
+    if entry.get("outcome") in {"applied", "verified"}:
+        return entry.get("finished_at")
+    return entry.get("last_success")
+
+
 class Journal:
     def __init__(self, path: Path):
         self.path = path
@@ -138,7 +147,7 @@ class Journal:
             state = self.read()
             prior = state["targets"].get(row["id"], {})
             now = time.time()
-            entry = {**prior, "desired_fingerprint": desired, "outcome": outcome,
+            entry = {**prior, "desired_fingerprint": desired, "outcome": outcome, "last_success": last_success(prior),
                      "updated_at": now, "detail": detail[:2000], "serving": row.get("serving", "unknown")}
             if outcome == "updating":
                 identity = process_identity(owner)
@@ -150,7 +159,7 @@ class Journal:
             if outcome in {"applied", "verified"}:
                 if desired is None or row.get("serving") not in {"ready", "offline"} or not row.get("matches"):
                     raise ValueError("Cannot mark an unverified target as applied")
-                entry.update(applied_fingerprint=desired, generation=row.get("generation", ""))
+                entry.update(applied_fingerprint=desired, generation=row.get("generation", ""), last_success=now)
             state["targets"][row["id"]] = entry
             state["updated_at"] = now
             atomic_write(self.path, state)
@@ -172,7 +181,7 @@ class Journal:
                 if not live_owner or live_owner != prior.get("owner_identity"):
                     outcome = "interrupted"
             row.update(applied_fingerprint=prior.get("applied_fingerprint"), outcome=outcome,
-                       last_attempt=prior.get("updated_at"), last_error=prior.get("detail", ""))
+                       last_attempt=prior.get("updated_at"), last_success=last_success(prior), last_error=prior.get("detail", ""))
             if row.get("error"):
                 row.update(status="blocked", eligible=False, required=True, reason=row["error"])
             elif outcome == "updating":
@@ -182,7 +191,7 @@ class Journal:
                 same = prior.get("applied_fingerprint") == row.get("desired_fingerprint") and prior.get("generation") == row.get("generation")
                 # A first inventory may adopt an installed generation only when
                 # its own recorded code/configuration inputs have been verified.
-                current = verified and (same or outcome == "untracked") and outcome not in {"failed", "interrupted"}
+                current = verified and (same or outcome == "untracked") and outcome not in RETRYABLE
                 reason = ("Implementation and selected generation are current" if current else
                           "Retry interrupted upgrade" if outcome == "interrupted" else
                           "Retry failed upgrade" if outcome == "failed" else
@@ -194,12 +203,13 @@ class Journal:
             targets.append(row)
         pending = sum(row["required"] for row in targets)
         return {"format": FORMAT, "version": version, "plan_id": digest([
-                    (row["id"], row.get("desired_fingerprint"), row.get("generation"), row.get("status")) for row in targets]),
+                    (row["id"], row.get("desired_fingerprint"), row.get("generation"), row["status"],
+                     row["outcome"] in RETRYABLE) for row in targets]),
                 "state": "pending" if pending else "current", "pending": pending,
                 "targets": targets, "note": "Static targets update software/configuration only, not corpus data. Targets on one domain share nginx routing; unselected runtime generations are retained."}
 
 
-def select(plan: dict, requested: list[str], domain: str, force: bool, retry: bool, explicit: bool) -> list[dict]:
+def scoped_targets(plan: dict, requested: list[str], domain: str, retry: bool, explicit: bool) -> list[dict]:
     rows = plan["targets"]
     known = {row["id"] for row in rows}
     if any(item not in known for item in requested):
@@ -208,14 +218,14 @@ def select(plan: dict, requested: list[str], domain: str, force: bool, retry: bo
         raise ValueError("Domain is not enabled or has no upgrade targets")
     if domain and explicit:
         raise ValueError("Choose a domain or explicit targets, not both")
+    return [row for row in rows if (not explicit or row["id"] in requested)
+            and (not domain or row.get("domain") == domain)
+            and (not retry or row.get("outcome") in RETRYABLE)]
+
+
+def select(plan: dict, requested: list[str], domain: str, force: bool, retry: bool, explicit: bool) -> list[dict]:
     selected = []
-    for row in rows:
-        if explicit and row["id"] not in requested:
-            continue
-        if domain and row.get("domain") != domain:
-            continue
-        if retry and row.get("outcome") not in {"failed", "interrupted"}:
-            continue
+    for row in scoped_targets(plan, requested, domain, retry, explicit):
         if row["status"] in {"blocked", "updating"}:
             if explicit or domain or retry:
                 raise ValueError(row["id"] + ": " + row["reason"])
@@ -281,6 +291,12 @@ def main(argv=None) -> int:
         plan = read_json(args.plan)
         if args.expected_plan and plan["plan_id"] != args.expected_plan:
             raise ValueError("Upgrade plan changed; refresh and review it before applying")
+        if args.action == "render" and args.format != "checklist" and (args.domain or args.retry or args.explicit):
+            # Narrow the view only. The reviewed ID still guards the whole
+            # inventory, including changes to retry eligibility.
+            rows = scoped_targets(plan, args.target, args.domain, args.retry, args.explicit)
+            pending = sum(row["required"] for row in rows)
+            plan = {**plan, "targets": rows, "pending": pending, "state": "pending" if pending else "current"}
         if args.action == "select":
             selected = select(plan, args.target, args.domain, args.force, args.retry, args.explicit)
             print("\n".join(row["id"] for row in selected))
@@ -290,10 +306,8 @@ def main(argv=None) -> int:
                 print(f"{row['id']:<55} {row['status']:<10} {row['serving']:<12} {row['reason']}")
             print(plan["note"])
         elif args.format == "checklist":
-            for row in plan["targets"]:
-                if row["status"] not in {"blocked", "updating"}:
-                    for value in (row["id"], row["reason"], "on" if row["eligible"] else "off"):
-                        print(value)
+            for row in select(plan, args.target, args.domain, args.force, args.retry, args.explicit):
+                print(row["id"], row["reason"], "on", sep="\n")
         elif args.format == "ids":
             print("\n".join(row["id"] for row in plan["targets"] if row["eligible"]))
         else:

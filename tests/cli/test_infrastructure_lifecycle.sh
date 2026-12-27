@@ -8,7 +8,7 @@ export GETBIBLE_EXECUTION_MODE=native GB_NGINX_FAKE_VERSION=1.26.0
 mkdir -p "$GB_PREFIX"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 # A normal installation writes durable defaults outside the source checkout.
-bash "$ROOT/getbible.sh" dashboard status --yes >/dev/null
+bash "$ROOT/getbible.sh" settings deploy-mode staged --yes >/dev/null
 source "$ROOT/src/lib/core.sh"
 trap 'gb_cleanup; rm -rf "$TEST_ROOT"' EXIT
 for lib in platform ui config deployment registry resources users telegram nginx certs systemd logs access sync python docs pages endpoint dashboard; do

@@ -16,6 +16,7 @@ import select
 import signal
 import shlex
 import sqlite3
+import stat as filemode
 import subprocess
 import sys
 import uuid
@@ -27,7 +28,10 @@ from .metrics import MetricsSampler
 from .health import HealthInspector
 from .store import TelemetryStore
 from .settings import SETTING_NAMES, numeric_setting
-from .capacity import CapacityTracker, incident_update
+# Resolve required helpers during management release validation (--help),
+# before replacing a working collector with a mismatched package.
+from .capacity import (GIB, CapacityTracker, diagnostic_problems, finite, fresh,
+                       incident_update, reclamation_status, transport_advice)
 from .service_alerts import ServiceIncidents, boot_id, recovery_message
 
 
@@ -68,6 +72,9 @@ class Collector:
         self._cleanup_cursor = 0
         self._cleanup_pending = False
         self._ingest_cursors = [0, 0]
+        self._ingest_groups = None
+        self._ingest_refresh = 0.0
+        self._next_group = 0
         self._batch_pending = False
         self._pass_pending = False
         self._committed_bytes = 0
@@ -84,7 +91,7 @@ class Collector:
             "ALERT_DISK_PERCENT": 90, "ALERT_MEMORY_PRESSURE_PERCENT": 10,
             "ALERT_SYNC_GRACE_SECONDS": 3600,
         }
-        self.alert_settings = {key: numeric_setting(key, os.environ.get("GETBIBLE_" + key, value))
+        self.alert_settings = {key: numeric_setting(key, os.environ.get("GETBIBLE_" + key) or value)
                                for key, value in self.alert_settings.items()}
 
     def lock(self) -> None:
@@ -104,23 +111,44 @@ class Collector:
 
     def files(self) -> list[tuple[Path, str, str, bool]]:
         result = []
-        if not self.root.is_dir():
-            return result
-        for domain in sorted(self.root.iterdir()):
-            if not domain.is_dir() or domain.is_symlink():
+        # Never turn an inaccessible log mount into an apparent empty sample.
+        # Avoid glob's implicit suppression of filesystem errors, and collect
+        # each sort key during discovery without a second pathname race.
+        for domain in self.root.iterdir():
+            try:
+                domain_mode = domain.lstat().st_mode
+            except FileNotFoundError:
                 continue
-            for path in [domain / "access.log", domain / "error.log", *sorted((domain / "app").glob("*.log"))]:
-                if path.is_file() and not path.is_symlink():
-                    result.append((path, domain.name, "edge" if path.name == "access.log" else
-                                   "diagnostic" if path.name == "error.log" else "runtime", False))
-            for path in sorted((domain / "archive").glob("*.log-*")):
-                if not path.is_file() or path.is_symlink():
+            if not filemode.S_ISDIR(domain_mode):
+                continue
+            for directory, kind in ((domain, "nginx"), (domain / "app", "runtime"), (domain / "archive", "archive")):
+                if directory.is_symlink():
                     continue
-                source = "edge" if path.name.startswith("access.log-") else "diagnostic" if path.name.startswith("error.log-") else "runtime"
-                result.append((path, domain.name, source, True))
-        # Read closed spools first, so backlog does not starve behind hot files.
-        result.sort(key=lambda row: (not row[3], row[0].stat().st_mtime if row[0].exists() else 0))
-        return result
+                rotated = kind == "archive"
+                try:
+                    with os.scandir(directory) as entries:
+                        for entry in entries:
+                            name = entry.name
+                            if kind == "nginx" and name not in ("access.log", "error.log"):
+                                continue
+                            if kind == "runtime" and not name.endswith(".log"):
+                                continue
+                            if rotated and ".log-" not in name:
+                                continue
+                            try:
+                                info = entry.stat(follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
+                            if not filemode.S_ISREG(info.st_mode):
+                                continue
+                            base = name.partition(".log-")[0] + ".log" if rotated else name
+                            source = "runtime" if kind == "runtime" else {
+                                "access.log": "edge", "error.log": "diagnostic"}.get(base, "runtime")
+                            result.append((not rotated, info.st_mtime_ns, Path(entry.path), domain.name, source, rotated))
+                except FileNotFoundError:
+                    continue
+        result.sort()
+        return [row[2:] for row in result]
 
     def ingest_file(self, path: Path, endpoint: str, source: str, *, rotated: bool = False) -> int:
         try:
@@ -232,7 +260,8 @@ class Collector:
                 return len(records)
         except (FileNotFoundError, PermissionError, gzip.BadGzipFile, EOFError) as exc:
             with self.store.db:
-                self.store.set_metadata("source_error:" + str(path), {"time": time.time(), "error": str(exc)})
+                self.store.set_metadata("source_error:" + str(path), {"time": time.time(), "error": str(exc),
+                                                                        "errno": getattr(exc, "errno", None)})
             return 0
 
     def _nginx_reopen(self) -> bool:
@@ -258,8 +287,13 @@ class Collector:
                 # nginx needs its master to reopen before an old spool can be
                 # removed. Do not rotate if signaling is unavailable.
                 if source in {"edge", "diagnostic"} and not self.nginx_pid.is_file():
+                    with self.store.db:
+                        self.store.set_metadata("rotation_error:" + str(path), {
+                            "time": time.time(), "error": "nginx PID file unavailable"})
                     continue
                 archive = path.parent.parent / "archive" if source == "runtime" else path.parent / "archive"
+                if archive.is_symlink():
+                    raise PermissionError("Refusing a linked archive directory")
                 archive.mkdir(mode=0o750, parents=True, exist_ok=True)
                 target = archive / (path.name + "-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime())
                                     + f"-{time.time_ns()}.spool")
@@ -271,12 +305,14 @@ class Collector:
                 finally:
                     os.close(fd)
                 rotated += 1
+                self._ingest_groups = None
                 nginx = nginx or source in {"edge", "diagnostic"}
                 with self.store.db:
                     self.store.db.execute("DELETE FROM metadata WHERE key=?", ("rotation_error:" + str(path),))
             except OSError as exc:
                 with self.store.db:
-                    self.store.set_metadata("rotation_error:" + str(path), {"time": time.time(), "error": str(exc)})
+                    self.store.set_metadata("rotation_error:" + str(path), {"time": time.time(), "error": str(exc),
+                                                                            "errno": exc.errno})
         if nginx:
             with self.store.db:
                 if self._nginx_reopen():
@@ -292,14 +328,22 @@ class Collector:
         endpoint, and a hot endpoint cannot starve archived history. The budget
         applies between atomic batches; no transaction is abandoned mid-commit.
         """
-        files = self.files()
-        groups = ([row for row in files if not row[3]], [row for row in files if row[3]])
+        # Reuse only discovery across immediate catch-up passes. Every read
+        # still verifies the current file and cursor. Rotation or reclamation
+        # invalidates the snapshot. Each metrics observation scans afresh.
+        started = time.monotonic()
+        deadline = started + time_budget
+        if self._ingest_groups is None or not self._pass_pending or started >= self._ingest_refresh:
+            files = self.files()
+            self._ingest_groups = ([row for row in files if not row[3]], [row for row in files if row[3]])
+            self._ingest_refresh = started + 1
+        groups = self._ingest_groups
         done = [0, 0]
         work = 0
         self._pass_pending = False
-        deadline = time.monotonic() + time_budget
         while any(done[i] < len(group) for i, group in enumerate(groups)):
-            for i, group in enumerate(groups):
+            for i in (self._next_group, 1 - self._next_group):
+                group = groups[i]
                 if done[i] >= len(group):
                     continue
                 index = self._ingest_cursors[i] % len(group)
@@ -308,6 +352,7 @@ class Collector:
                 work += self.ingest_file(path, endpoint, source, rotated=rotated)
                 self._pass_pending = self._pass_pending or self._batch_pending
                 self._ingest_cursors[i] = (index + 1) % len(group)
+                self._next_group = 1 - i
                 done[i] += 1
                 if not self.running or time.monotonic() >= deadline:
                     self._pass_pending |= any(done[j] < len(rows) for j, rows in enumerate(groups))
@@ -327,6 +372,8 @@ class Collector:
         awaiting_stability = 0
         now = time.monotonic()
         for path, endpoint, source, _rotated in spools:
+            if scanned >= 512:
+                break
             scanned += 1
             try:
                 stat = path.stat()
@@ -425,6 +472,8 @@ class Collector:
         # Successful reclamation can drain accumulated committed archives at
         # one bounded batch per second, without speeding up blocked retries.
         self._cleanup_pending = len(candidates) == 32 and removed > 0
+        if removed:
+            self._ingest_groups = None
         return removed
 
     def state(self) -> dict[str, Any]:
@@ -469,9 +518,7 @@ class Collector:
         page = self.store.db.execute("PRAGMA page_size").fetchone()[0]
         history_active = (self.store.db.execute("PRAGMA page_count").fetchone()[0]
                           - self.store.db.execute("PRAGMA freelist_count").fetchone()[0]) * page
-        problems = {row[0]: json.loads(row[1]) for row in self.store.db.execute(
-            "SELECT key,value FROM metadata WHERE key LIKE 'blocked_source:%' OR key LIKE 'source_error:%' "
-            "OR key IN ('nginx_reopen_failed','spool_cleanup','service_alert_error')")}
+        problems = diagnostic_problems(self.store.db)
         return {"spool_bytes": total, "unread_bytes": unread, "spool_max_bytes": self.spool_max_bytes,
                 "budgeted_spool_bytes": budgeted, "active_bytes": active, "active_files": active_files,
                 "rotated_spool_bytes": rotated_bytes, "consumed_rotated_bytes": consumed,
@@ -574,25 +621,36 @@ class Collector:
         memory = sample.get("memory", {}).get("used_fraction")
         cpu = sample.get("cpu", {}).get("used_fraction")
         pressure = (sample.get("pressure", {}).get("memory") or {}).get("full") or {}
-        disk = max((d.get("used_fraction") or 0 for d in sample.get("disks", [])), default=0)
-        usage = state.get("budgeted_spool_bytes", state.get("spool_bytes", 0))
-        allowance = state.get("spool_max_bytes", self.spool_max_bytes)
-        details = (f"Transport/pending spools {usage / 1024**3:.2f} GiB / {allowance / 1024**3:.2f} GiB; "
-                   f"unread {state.get('unread_bytes', 0) / 1024**2:.1f} MiB, "
-                   f"committed closed spools {state.get('consumed_rotated_bytes', 0) / 1024**2:.1f} MiB. "
-                   "Unread/active files are preserved. Use getbible capacity for collection health and sizing advice.")
-        cleanup = state.get("problems", {}).get("spool_cleanup", {})
-        if state.get("consumed_rotated_bytes", 0) and cleanup.get("retained", 0):
-            reasons = ", ".join(f"{reason}: {count}" for reason, count in
-                                sorted(cleanup.get("reason_counts", {}).items()))
-            details += (f" Latest reclamation batch retained {cleanup['retained']} committed files"
-                        + (f" ({reasons})" if reasons else "")
-                        + "; getbible capacity --json includes paths and kernel errors.")
+        disks = [finite(d.get("used_fraction")) for d in sample.get("disks", [])]
+        disk = max(disks) if disks and None not in disks else None
+        usage = finite(state.get("budgeted_spool_bytes", state.get("spool_bytes")))
+        allowance = finite(state.get("spool_max_bytes", self.spool_max_bytes))
+        heartbeat = finite(state.get("heartbeat"))
+        previous_heartbeat = alerts.get("telemetry_spool", {}).get("heartbeat")
+        if not fresh(heartbeat, now) or heartbeat == previous_heartbeat or not allowance:
+            usage = None
+        details = ""
+        if usage is not None:
+            def count(field: str) -> str:
+                value = finite(state.get(field))
+                return f"{value:,.0f}" if value is not None else "unknown"
+
+            cleanup = reclamation_status(state, now=now)
+            details = (f"Transport/pending imports {usage / GIB:.2f} GiB / {allowance / GIB:.2f} GiB. "
+                       f"Unread {count('unread_bytes')} bytes, pending compressed {count('compressed_pending_bytes')} bytes, "
+                       f"unread files {count('unread_files')}. "
+                       f"Active files {count('active_bytes')} bytes. "
+                       f"Already ingested, awaiting safe cleanup {count('consumed_rotated_bytes')} bytes. "
+                       f"Cleanup {cleanup['state']}. {cleanup['reason']} "
+                       "Check getbible capacity --json and filesystem free space. Preserve active and unread logs.")
+            advice = transport_advice(state.get("problems", {}))
+            if advice:
+                details += " " + advice["reason"]
         conditions = {
             "memory": (memory, self.alert_settings["ALERT_MEMORY_PERCENT"] / 100, "Memory exceeds its configured threshold."),
             "cpu": (cpu, self.alert_settings["ALERT_CPU_PERCENT"] / 100, "CPU demand exceeds its configured threshold."),
             "memory_pressure": (pressure.get("avg10"), self.alert_settings["ALERT_MEMORY_PRESSURE_PERCENT"], "Memory pressure is stalling work; inspect caches and concurrency."),
-            "disk": (disk if sample.get("disks") else None, self.alert_settings["ALERT_DISK_PERCENT"] / 100, "The data filesystem exceeds its usage threshold."),
+            "disk": (disk, self.alert_settings["ALERT_DISK_PERCENT"] / 100, "The data filesystem exceeds its usage threshold."),
             "telemetry_spool": (usage, allowance, details),
         }
         services = sample.get("services", {})
@@ -631,9 +689,13 @@ class Collector:
             with self.store.db:
                 self.store.set_metadata("service_alert_error", {"time": now, "error": str(exc)[:512]})
         for key, (value, threshold, message) in conditions.items():
-            if value is None:
+            if finite(value) is None:
+                if key in alerts:
+                    alerts[key]["clear_since"] = None
                 continue  # Missing sensors are not evidence of recovery.
             previous = alerts.setdefault(key, {})
+            if key == "telemetry_spool":
+                previous["heartbeat"] = heartbeat
             event = incident_update(previous, value, threshold, now=now,
                                     hold=self.alert_settings["ALERT_HOLD_SECONDS"],
                                     cooldown=self.alert_settings["ALERT_COOLDOWN_SECONDS"],
@@ -684,7 +746,8 @@ class Collector:
                                 self.store.db.execute("DELETE FROM metadata WHERE key='settings_error'")
                         except (OSError, ValueError) as exc:
                             with self.store.db:
-                                self.store.set_metadata("settings_error", {"time": time.time(), "error": str(exc)})
+                                self.store.set_metadata("settings_error", {"time": time.time(), "error": str(exc),
+                                                                           "errno": getattr(exc, "errno", None)})
                         next_settings = began + 30
                     if began >= next_ingest:
                         work = self.ingest_pass()
@@ -726,7 +789,8 @@ class Collector:
                     # With a full/unavailable database, durable cursors do not
                     # advance. Leave spools intact and alert without using SQL.
                     if time.monotonic() - self._storage_alert_at >= self.alert_settings["ALERT_COOLDOWN_SECONDS"]:
-                        self._notify("error", "getBible telemetry storage failure", str(exc))
+                        self._notify("error", "getBible telemetry storage failure",
+                                     "Check telemetry storage, log mounts and the collector journal. Input files were retained.")
                         self._storage_alert_at = time.monotonic()
                     print(json.dumps({"level": "ERROR", "event": "telemetry_storage_failure", "error": str(exc)}), flush=True)
                     if once:
