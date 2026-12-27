@@ -63,7 +63,13 @@ def rotate():
     # Use the installed rotator with a low threshold only in this process.
     sys.path.insert(0, str(APPS / "telemetry"))
     from getbible_telemetry import TelemetryStore
-    from getbible_telemetry.collector import Collector
+    from getbible_telemetry.collector import Collector, read_settings
+    # PR images run the previous signed package. Match the running systemd
+    # service, which receives the resolved snapshot rather than Compose's
+    # empty optional environment entries from exec.
+    settings = read_settings("/run/getbible/telemetry.env")
+    for key, value in settings.items():
+        os.environ["GETBIBLE_" + key] = str(value)
     access = [Path(LOGS) / host / "access.log" for host, _ in ROUTES]
     previous = {path: path.stat().st_ino for path in access}
     with TelemetryStore(DB) as store:

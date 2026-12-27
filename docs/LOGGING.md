@@ -326,6 +326,10 @@ reports the number of affected files and up to eight examples with timestamps
 and available OS error numbers. Check free space, permissions and the nginx
 PID file. `problems.settings_error` means an invalid or unreadable reload
 left the previous settings active. Correct the configuration at its source.
+For direct telemetry commands in a Compose shell, empty optional environment
+entries use the command defaults. Nonempty overrides are still validated and
+an explicit zero for retention days is preserved. The managed service reads
+its effective settings from the systemd snapshot.
 The collector retries settings every 30 seconds. A successful retry clears
 the respective error. For file-level evidence, inspect
 `getbible-telemetry storage` locally under the operator account and never

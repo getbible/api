@@ -18,7 +18,9 @@ from .settings import numeric_setting
 
 
 def _env(name: str, default: str) -> str:
-    return os.environ.get("GETBIBLE_TELEMETRY_" + name, default)
+    # Compose passes empty optional settings to commands run via exec.
+    # Preserve explicit values (including the retention string "0").
+    return os.environ.get("GETBIBLE_TELEMETRY_" + name) or default
 
 
 def _number(name: str):

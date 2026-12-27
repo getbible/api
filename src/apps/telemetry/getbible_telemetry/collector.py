@@ -89,7 +89,7 @@ class Collector:
             "ALERT_DISK_PERCENT": 90, "ALERT_MEMORY_PRESSURE_PERCENT": 10,
             "ALERT_SYNC_GRACE_SECONDS": 3600,
         }
-        self.alert_settings = {key: numeric_setting(key, os.environ.get("GETBIBLE_" + key, value))
+        self.alert_settings = {key: numeric_setting(key, os.environ.get("GETBIBLE_" + key) or value)
                                for key, value in self.alert_settings.items()}
 
     def lock(self) -> None:
