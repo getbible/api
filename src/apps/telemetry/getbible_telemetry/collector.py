@@ -24,12 +24,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import capacity
 from .metrics import MetricsSampler
 from .health import HealthInspector
 from .store import TelemetryStore
 from .settings import SETTING_NAMES, numeric_setting
-from .capacity import CapacityTracker, incident_update
+# Resolve required helpers during management release validation (--help),
+# before replacing a working collector with a mismatched package.
+from .capacity import (GIB, CapacityTracker, diagnostic_problems, finite, fresh,
+                       incident_update, reclamation_status, transport_advice)
 from .service_alerts import ServiceIncidents, boot_id, recovery_message
 
 
@@ -516,7 +518,7 @@ class Collector:
         page = self.store.db.execute("PRAGMA page_size").fetchone()[0]
         history_active = (self.store.db.execute("PRAGMA page_count").fetchone()[0]
                           - self.store.db.execute("PRAGMA freelist_count").fetchone()[0]) * page
-        problems = capacity.diagnostic_problems(self.store.db)
+        problems = diagnostic_problems(self.store.db)
         return {"spool_bytes": total, "unread_bytes": unread, "spool_max_bytes": self.spool_max_bytes,
                 "budgeted_spool_bytes": budgeted, "active_bytes": active, "active_files": active_files,
                 "rotated_spool_bytes": rotated_bytes, "consumed_rotated_bytes": consumed,
@@ -619,29 +621,29 @@ class Collector:
         memory = sample.get("memory", {}).get("used_fraction")
         cpu = sample.get("cpu", {}).get("used_fraction")
         pressure = (sample.get("pressure", {}).get("memory") or {}).get("full") or {}
-        disks = [capacity.finite(d.get("used_fraction")) for d in sample.get("disks", [])]
+        disks = [finite(d.get("used_fraction")) for d in sample.get("disks", [])]
         disk = max(disks) if disks and None not in disks else None
-        usage = capacity.finite(state.get("budgeted_spool_bytes", state.get("spool_bytes")))
-        allowance = capacity.finite(state.get("spool_max_bytes", self.spool_max_bytes))
-        heartbeat = capacity.finite(state.get("heartbeat"))
+        usage = finite(state.get("budgeted_spool_bytes", state.get("spool_bytes")))
+        allowance = finite(state.get("spool_max_bytes", self.spool_max_bytes))
+        heartbeat = finite(state.get("heartbeat"))
         previous_heartbeat = alerts.get("telemetry_spool", {}).get("heartbeat")
-        if not capacity.fresh(heartbeat, now) or heartbeat == previous_heartbeat or not allowance:
+        if not fresh(heartbeat, now) or heartbeat == previous_heartbeat or not allowance:
             usage = None
         details = ""
         if usage is not None:
             def count(field: str) -> str:
-                value = capacity.finite(state.get(field))
+                value = finite(state.get(field))
                 return f"{value:,.0f}" if value is not None else "unknown"
 
-            cleanup = capacity.reclamation_status(state, now=now)
-            details = (f"Transport/pending imports {usage / capacity.GIB:.2f} GiB / {allowance / capacity.GIB:.2f} GiB. "
+            cleanup = reclamation_status(state, now=now)
+            details = (f"Transport/pending imports {usage / GIB:.2f} GiB / {allowance / GIB:.2f} GiB. "
                        f"Unread {count('unread_bytes')} bytes, pending compressed {count('compressed_pending_bytes')} bytes, "
                        f"unread files {count('unread_files')}. "
                        f"Active files {count('active_bytes')} bytes. "
                        f"Already ingested, awaiting safe cleanup {count('consumed_rotated_bytes')} bytes. "
                        f"Cleanup {cleanup['state']}. {cleanup['reason']} "
                        "Check getbible capacity --json and filesystem free space. Preserve active and unread logs.")
-            advice = capacity.transport_advice(state.get("problems", {}))
+            advice = transport_advice(state.get("problems", {}))
             if advice:
                 details += " " + advice["reason"]
         conditions = {
@@ -687,7 +689,7 @@ class Collector:
             with self.store.db:
                 self.store.set_metadata("service_alert_error", {"time": now, "error": str(exc)[:512]})
         for key, (value, threshold, message) in conditions.items():
-            if capacity.finite(value) is None:
+            if finite(value) is None:
                 if key in alerts:
                     alerts[key]["clear_since"] = None
                 continue  # Missing sensors are not evidence of recovery.

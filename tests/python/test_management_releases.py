@@ -57,6 +57,21 @@ class ManagementReleasesTest(unittest.TestCase):
         with self.releases.locked():
             return self.releases.select(candidate, self.systemd)
 
+    def test_incomplete_telemetry_bundle_is_rejected_before_activation(self):
+        previous = self.stage()
+        self.select(previous)
+        self.releases.finish('current')
+        package = Path('src/apps/telemetry/getbible_telemetry')
+        shutil.copytree(ROOT / package, self.source / package, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns('__pycache__'))
+        helper = Path('src/bin/getbible-telemetry')
+        shutil.copyfile(ROOT / helper, self.source / helper)
+        capacity = self.source / package / 'capacity.py'
+        capacity.write_text(capacity.read_text().replace('def diagnostic_problems(', 'def obsolete_problems('))
+        with self.assertRaisesRegex(ValueError, 'import/startup validation failed'):
+            self.stage()
+        self.assertEqual(previous, self.releases.current())
+
     def test_stage_is_not_activation_and_unchanged_code_reuses_release(self):
         candidate = self.stage()
         self.assertIsNone(self.releases.current())

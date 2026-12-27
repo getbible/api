@@ -583,9 +583,13 @@ while not incident.exists() or not json.loads(incident.read_text())["active"]:
         raise RuntimeError("Failed image did not open a service incident")
     time.sleep(.2)
 PY
-for repair_file in src/lib/upgrades.sh src/apps/telemetry/getbible_telemetry/{collector,service_alerts}.py; do
+# Install the planner with its CLI and the complete telemetry package.
+# A collector from one release cannot use another release's capacity helpers.
+for repair_file in src/lib/upgrades.sh src/bin/getbible-upgrades; do
     docker cp "$ROOT/$repair_file" "$CONTAINER:/usr/lib/getbible-api/$repair_file"
 done
+telemetry_package=src/apps/telemetry/getbible_telemetry
+docker cp "$ROOT/$telemetry_package/." "$CONTAINER:/usr/lib/getbible-api/$telemetry_package/"
 container sed -i '/^ExecStartPre=\/bin\/false$/d' \
     /usr/lib/getbible-api/src/types/runtime/templates/service.tmpl \
     /usr/lib/getbible-api/src/systemd/getbible-mcp.service.tmpl
