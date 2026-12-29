@@ -87,6 +87,12 @@ released_domain_state() {
             python3 -c 'import json, sys; data=json.load(sys.stdin); assert data["query"]["kind"] == "search" and data["results"]'
     done
     container curl --fail --silent --show-error -H 'Host: mcp.example.test' http://127.0.0.1/readyz >/dev/null
+    # A successful readiness check is deliberately silent. Exercise the
+    # protocol before checking the ownership of the lazily created log.
+    container curl --max-time 10 --fail --silent --show-error -H 'Host: mcp.example.test' \
+        -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+        --data '{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}' http://127.0.0.1/ |
+        python3 -c 'import json, sys; reply=json.load(sys.stdin); assert reply["id"] == 1 and "result" in reply'
     mcp_service_checks >&2
     container systemctl is-active --quiet getbible-sync-static_example_test-v2.timer
 }
