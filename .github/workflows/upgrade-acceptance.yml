@@ -129,8 +129,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Set up the isolated Git identity
+      - name: Check availability of all six git-user inputs
+        id: identity
         if: env.PRIVATE_ORIGIN_TEST == 'true'
+        env:
+          READY: >-
+            ${{ secrets.GPG_KEY != '' && secrets.GPG_USER != '' &&
+                secrets.SSH_KEY != '' && secrets.SSH_PUB != '' &&
+                secrets.GIT_USER != '' && secrets.GIT_EMAIL != '' }}
+        run: echo "ready=$READY" >> "$GITHUB_OUTPUT"
+      - name: Set up the isolated Git identity
+        if: steps.identity.outputs.ready == 'true'
         uses: octoleo/git-user@467d99df51e136ec37d9fcb8eb1b6ba882eca6e7 # v2
         env:
           HOME: ${{ runner.temp }}/getbible-git
@@ -143,7 +152,7 @@ jobs:
           git-user: ${{ secrets.GIT_USER }}
           git-email: ${{ secrets.GIT_EMAIL }}
       - name: Sparse private Git checkout for the disposable origin
-        if: env.PRIVATE_ORIGIN_TEST == 'true'
+        if: steps.identity.outputs.ready == 'true'
         timeout-minutes: 5
         env:
           HOME: ${{ runner.temp }}/getbible-git
@@ -157,6 +166,15 @@ jobs:
             GNUPGHOME="$git_home/.gnupg" gpgconf --kill gpg-agent
           fi
           rm -rf -- "$git_home"
+      # Exercise the infrastructure even during initial secrets setup.
+      # The final step still requires all five real Git checkouts to pass.
+      - name: Prepare generated data for an infrastructure-only rehearsal
+        if: steps.identity.outputs.ready == 'false'
+        env:
+          GB_CI_DISPOSABLE_HOST: '1'
+        run: |
+          echo "::warning::Private Git inputs unavailable. Testing infrastructure with generated data only."
+          bash tests/integration/rustfs-generated.sh
       - name: Exercise the PR image with a populated 3.8.0 origin and isolated RustFS
         if: env.PRIVATE_ORIGIN_TEST == 'true'
         env:
@@ -172,6 +190,11 @@ jobs:
       - name: Discard temporary Git inputs even if container setup failed
         if: always() && matrix.suite == 'RustFS'
         run: rm -rf -- "${RUNNER_TEMP:?}/getbible-input"
+      - name: Require successful testing with all five Git repositories
+        if: steps.identity.outputs.ready == 'false'
+        run: |
+          echo "::error::Infrastructure passed on generated data only. Configure GPG_KEY, GPG_USER, SSH_KEY, SSH_PUB, GIT_USER and GIT_EMAIL in Actions, then rerun this job."
+          exit 1
       - name: Pull the previous source-based image for migration acceptance
         if: matrix.suite == 'Docker upgrade' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
