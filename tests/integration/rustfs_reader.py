@@ -246,6 +246,9 @@ def inspect(db, s3, bucket, prefix, keys, expected, live_only):
           f"{len(files)} Zstd Parquet objects, {len(manifests)} completion manifests.")
     if not live_only:
         check_latency(reports)
+        for (phase, route), report in reports.items():
+            assert report["coverage"][report["ms"].index("logger")] == report["n"], (
+                f"Incomplete worker timing trace for {phase} {route}")
 
 
 def main():

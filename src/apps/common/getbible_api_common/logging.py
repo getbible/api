@@ -52,6 +52,15 @@ class AppendHandler(logging.Handler):
         self.path = os.path.abspath(path)
         self._warn_after = 0.0
 
+    def handle(self, record: logging.LogRecord) -> bool | logging.LogRecord:
+        # Handler.handle serializes access to a shared stream. Each call here
+        # owns its descriptor and issues one O_APPEND write, just as separate
+        # Gunicorn processes do. A stalled write must not queue other threads.
+        accepted = self.filter(record)
+        if accepted:
+            self.emit(accepted if isinstance(accepted, logging.LogRecord) else record)
+        return accepted
+
     def emit(self, record: logging.LogRecord) -> None:
         try:
             # A leading tab is valid JSON whitespace and never occurs literally
@@ -71,12 +80,14 @@ class AppendHandler(logging.Handler):
             # must not fail it. Handler.handleError dumps the original record.
             record._spool_failed = True
             now = time.monotonic()
-            if now >= self._warn_after:
+            with self.lock:
+                if now < self._warn_after:
+                    return
                 self._warn_after = now + 60
-                try:
-                    sys.stderr.write(f"getBible log append failed ({type(exc).__name__}). Check spool storage.\n")
-                except (OSError, ValueError, AttributeError):
-                    pass
+            try:
+                sys.stderr.write(f"getBible log append failed ({type(exc).__name__}). Check spool storage.\n")
+            except (OSError, ValueError, AttributeError):
+                pass
 
 
 def configure_logging(name: str, level: str, path: str = "") -> logging.Logger:

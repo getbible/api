@@ -113,8 +113,15 @@ SH
 }
 
 rustfs_capture_workers() {
-    container sh -ec 'for trace in /run/gb-trace-*/timings; do test -s "$trace"; cat "$trace"; done' \
-        > "$TEST_ROOT/$1.timings"
+    container sh -e > "$TEST_ROOT/$1.timings" <<'SH'
+for kind in query search; do
+    for version in v2 v3; do
+        trace="/run/gb-trace-$kind-$version/timings"
+        test -s "$trace"
+        cat "$trace"
+    done
+done
+SH
 }
 
 rustfs_traffic() {
