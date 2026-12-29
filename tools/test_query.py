@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import duckdb
 import pyarrow.parquet as pq
@@ -36,8 +36,38 @@ class ArchiveTest(unittest.TestCase):
     def event(source="edge", *, domain="example.test", filename="access.log", offset=1, **fields):
         return dict(schema=1, source=source, endpoint=domain, file=filename, offset=offset, record=fields)
 
+    def test_one_source_root_unifies_history_and_live_by_utc_hour(self):
+        root = self.root / "origin"
+        partition = "date=2026-02-03/hour=23"
+        self.write(f"{partition}/a.parquet", [
+            self.event(time="2026-02-04T01:05:00+02:00", request_id="a", status=200)])
+        self.write(f"{partition}/b.parquet", [
+            self.event("legacy_request", stamp=1770159780, edge_json={"status": 200}, status=200, request_id="b")])
+        self.write("date=unknown/hour=unknown/c.parquet", [self.event(status=200, request_id="c")])
+        self.write(f"{partition}/other.parquet", [self.event(status=200)], "another-origin")
+        control = root / "_control/backfill/job"
+        control.mkdir(parents=True)
+        (control / "_complete-abc.json").write_text("{}")
+        (control / "unexpected.parquet").write_bytes(b"must not be opened")
+        with duckdb.connect() as db:
+            register(db, str(root))
+            rows = db.execute(f"SELECT day::VARCHAR, requests FROM ({DAILY}) ORDER BY day").fetchall()
+            self.assertEqual([("2026-02-03", 2), (None, 1)], rows)
+        with duckdb.connect() as db:
+            register(db, str(root / "date=2026-02-03/hour=*/*.parquet"))
+            self.assertEqual([("a",), ("b",)], db.execute("SELECT request_id FROM origins ORDER BY 1").fetchall())
+
+    def test_s3_source_root_expands_without_altering_explicit_paths(self):
+        db = Mock()
+        root = "s3://bucket/getbible/origin"
+        file = "s3://bucket/other/date=2026-02-03/hour=10/events.parquet"
+        pattern = "s3://bucket/third/date=2026-02-03/hour=*/*.parquet"
+        register(db, root + "/", file, pattern)
+        db.read_parquet.assert_called_once_with([root + "/date=*/hour=*/*.parquet", file, pattern],
+                                                hive_partitioning=False)
+
     def test_deterministic_zstd_row_groups_and_preserved_envelopes(self):
-        key = "live/date=2026-02-03/hour=10/events.parquet"
+        key = "date=2026-02-03/hour=10/events.parquet"
         data = b"".join(event_line("example.test", "edge", "access.log", n,
                                    b'{"time":"2026-02-03T12:00:00+02:00","status":200,"unknown":{"a":[1]}}')
                         for n in range(4097))
@@ -60,9 +90,10 @@ class ArchiveTest(unittest.TestCase):
     def test_preserve_all_count_each_origin_once_across_batches(self):
         live = self.event(time="2026-02-03T12:00:00+02:00", request_id="abc", status=404, request_time=0.25,
                           remote_addr="192.0.2.1", arbitrary=["extra", "דָּבָר"])
-        first = self.write("live/date=2026-02-03/hour=10/endpoint=other/source=other/events.parquet",
-                           [live, self.event("runtime", event="request", request_id="abc")])
-        second = self.write("backfill/job/tables/requests/a.parquet", [
+        # Explicit files may sit below unrelated Hive keys in a local mirror.
+        first = self.write("endpoint=other/source=other/date=2026-02-03/hour=10/events.parquet",
+                           [live, self.event("runtime", time=1770112800, event="request", request_id="abc")])
+        second = self.write("date=1970-01-01/hour=00/a.parquet", [
             self.event("legacy_request", stamp=1.25, status=404, edge_json=live["record"], request_id="abc"),
             self.event("legacy_request", stamp=2.25, status=200, edge_json={"status": 200}, request_id="def"),
             self.event("legacy_request", stamp=3.25, status=200, edge_json=None, request_id="ghi")])
@@ -80,9 +111,9 @@ class ArchiveTest(unittest.TestCase):
     def test_same_journal_cursor_deduplicates_per_origin_without_hiding_raw_history(self):
         live = self.event("runtime", event="service_journal", cursor="s=abc;i=42")
         legacy = self.event("legacy_event", event="service_journal", record_key="journal:s=abc;i=42")
-        old = self.write("backfill/job/a.parquet", [legacy, self.event("legacy_event", record_key="other")])
-        new = self.write("live/a.parquet", [live, live])
-        other = self.write("live/a.parquet", [live], "second")
+        old = self.write("legacy.parquet", [legacy, self.event("legacy_event", record_key="other")])
+        new = self.write("a.parquet", [live, live])
+        other = self.write("a.parquet", [live], "second")
         with duckdb.connect() as db:
             register(db, old, new, other)
             self.assertEqual((5,), db.execute("SELECT count(*) FROM events").fetchone())
@@ -104,13 +135,13 @@ class ArchiveTest(unittest.TestCase):
         # Parts can arrive out of order, be duplicated on replay, or span files.
         damaged = changed(data="AAAA" + first["record"]["data"][4:])
         paths = [
-            self.write("live/a.parquet", fragments[::2] + [first]),
-            self.write("live/b.parquet", fragments[1::2][::-1]),
-            self.write("live/a.parquet", fragments[1:], "missing"),
-            self.write("live/a.parquet", [damaged, *fragments[1:]], "damaged"),
-            self.write("live/a.parquet", [damaged, *fragments], "conflicting"),
-            self.write("live/a.parquet", [changed(parts=7), *fragments[1:]], "wrong-count"),
-            self.write("live/a.parquet", [changed(data="!"), *fragments[1:]], "invalid"),
+            self.write("a.parquet", fragments[::2] + [first]),
+            self.write("b.parquet", fragments[1::2][::-1]),
+            self.write("a.parquet", fragments[1:], "missing"),
+            self.write("a.parquet", [damaged, *fragments[1:]], "damaged"),
+            self.write("a.parquet", [damaged, *fragments], "conflicting"),
+            self.write("a.parquet", [changed(parts=7), *fragments[1:]], "wrong-count"),
+            self.write("a.parquet", [changed(data="!"), *fragments[1:]], "invalid"),
         ]
         with duckdb.connect() as db:
             register(db, *paths)
@@ -131,7 +162,7 @@ class ArchiveTest(unittest.TestCase):
             self.event("diagnostic", status="not numeric", time="bad", bytes=2**70,
                        request_time="NaN", method={"invalid": 3}, resolved_operation="bad%FF"),
         ]
-        path = self.write("backfill/job/spools/part.parquet", records)
+        path = self.write("part.parquet", records)
         with duckdb.connect() as db:
             register(db, path)
             self.assertEqual((0,), db.execute("SELECT count(*) FROM origins").fetchone())
@@ -142,7 +173,7 @@ class ArchiveTest(unittest.TestCase):
                                                     "FROM events WHERE source='diagnostic'").fetchone())
 
     def test_static_does_not_infer_operations_or_collapse_missing_ids(self):
-        path = self.write("live/static.parquet", [
+        path = self.write("static.parquet", [
             self.event(version="v2", method="GET", uri="/v2/kjv/1/1.json", request_id="a", status=200,
                        resolved_version="-", resolved_operation="-", cache="-", bytes=3816),
             self.event(offset=100, method="GET", status=403, auth_state="rejected", request_id="-"),
@@ -161,7 +192,7 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual([(403, None), (204, None), (429, None)], [row[:2] for row in rows[1:]])
 
     def test_query_cache_hit_and_search_runtime_preserve_edge_response(self):
-        path = self.write("live/mixed.parquet", [
+        path = self.write("mixed.parquet", [
             self.event(domain="query.example.test", uri="/kjv/John3", version="", cache="HIT", status=200,
                        request_id="shared", resolved_version="v3", resolved_endpoint_kind="query",
                        resolved_operation="scripture", resolved_translation="kjv"),
@@ -189,20 +220,20 @@ class ArchiveTest(unittest.TestCase):
         edge = self.event(domain=domain, method="POST", uri="/", request_id="x", status=200,
                           resolved_endpoint_kind="mcp", resolved_operation="tools%2Flist", version="")
         for source in ["first", "second"]:
-            self.write("live/access.parquet", [
+            self.write("date=unknown/hour=unknown/access.parquet", [
                 edge, self.event(domain=domain, request_id="y", method="POST", status=400)], source)
-            self.write("backfill/job/tables/requests/01.parquet", [
+            self.write("date=1970-01-01/hour=00/01.parquet", [
                 self.event("legacy_request", domain=domain, filename="traffic.sqlite3",
                            request_id="z", status=200, stamp=42.5, endpoint_kind="mcp", edge_json={"status": 200},
                            runtime_json={"mcp_method": "tools/call", "mcp_tool": "lookup", "mcp_outcome": "tool_error"}),
             ], source)
-        self.write("live/mcp.parquet", [
+        self.write("date=unknown/hour=unknown/mcp.parquet", [
             self.event("runtime", domain=domain, filename="mcp.log", event="request", request_id="x",
                        endpoint_kind="mcp", mcp_method="tools/list", mcp_outcome="protocol_error",
                        mcp_client_name="Example client", mcp_client_version="1.0"),
         ], "first")
         with duckdb.connect() as db:
-            register(db, str(self.root / "*/live/**/*.parquet"), str(self.root / "*/backfill/*/tables/**/*.parquet"))
+            register(db, str(self.root / "first"), str(self.root / "second"))
             rows = db.execute("SELECT source_id, request_id, status, operation, mcp_method, mcp_tool, "
                               "mcp_outcome, mcp_client_name, mcp_client_version FROM origins "
                               "ORDER BY source_id, request_id").fetchall()
@@ -217,7 +248,7 @@ class ArchiveTest(unittest.TestCase):
     def test_reject_unknown_envelopes_without_returning_partial_object(self):
         for invalid in ({"schema": 2}, self.event("other"), dict(self.event(), record=[])):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                self.write("live/events.parquet", [self.event(), invalid])
-            self.assertFalse((self.root / "origin/live/events.parquet").exists())
+                self.write("events.parquet", [self.event(), invalid])
+            self.assertFalse((self.root / "origin/events.parquet").exists())
         with self.assertRaises(ValueError):
-            encode(b"", "origin", "live/events.parquet")
+            encode(b"", "origin", "events.parquet")

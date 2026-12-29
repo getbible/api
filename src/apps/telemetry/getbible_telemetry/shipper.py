@@ -20,9 +20,9 @@ import subprocess
 import time
 import uuid
 
-from .delivery import destination, discard, load_staged, stage, sync_directory as _sync_dir
+from .delivery import destination, discard, load_staged, pending_parts, stage_parts, sync_directory as _sync_dir
 from .redaction import event_line
-from .parquet import encode
+from .parquet import EventBatch
 from .rustfs import DeliveryError, RustFS
 from .spools import LIVE, MAX_RECORD_BYTES, MAX_SPOOLS, inspect_spools, legacy_archive, producer_name
 
@@ -104,19 +104,19 @@ def _active(domain: Path, errors: set):
                     yield Path(entry.path), info
 
 
-def _part(stream, endpoint: str, filename: str) -> bytes:
+def _part(stream, endpoint: str, filename: str) -> EventBatch:
     """Bound expansion independently of the size of a queue file."""
     source = _SOURCE.get(filename, "runtime")
-    batch = bytearray()
-    while len(batch) < _LIMIT:
+    batch = EventBatch()
+    while not batch.full(_LIMIT):
         offset = stream.tell()
         raw = stream.readline(_LIMIT + 1)
         if not raw:
             break
         if len(raw) > _LIMIT:
             raise ValueError("Oversize record, preserving the spool")
-        batch.extend(event_line(endpoint, source, filename, offset, raw))
-    return bytes(batch)
+        batch.append(event_line(endpoint, source, filename, offset, raw))
+    return batch
 
 
 def _retain(heap, item, limit):
@@ -202,7 +202,7 @@ class _Queue:
 
 class Shipper:
     def __init__(self, client: RustFS | None, log_root: str | Path, state_dir: str | Path,
-                 *, rotate_mib: int = 8, rotate_seconds: int = 15,
+                 *, rotate_mib: int = 8, rotate_seconds: int = 120,
                  nginx_pid: str | Path = "/run/nginx.pid"):
         if rotate_mib <= 0 or rotate_seconds <= 0:
             raise ValueError("Rotation settings must be positive")
@@ -534,6 +534,17 @@ class Shipper:
         os.replace(preparing, target)
         _sync_dir(preparing.parent)
 
+    def _send_partitions(self, part, body, checkpoint, progress, deadline):
+        def save():
+            _snapshot(checkpoint, progress, durable=True)
+
+        for index, (key, data) in enumerate(pending_parts(part, body, save)):
+            if not self.running or (index and time.monotonic() >= deadline):
+                return False
+            self.client.put_once(key, data)
+            self._last_success = time.time()
+        return True
+
     def _send_small(self, order, queue, deadline, segmented, *, retry=None):
         """Retry exact Parquet bytes even after replacing the worker or encoder."""
         if retry:
@@ -547,14 +558,13 @@ class Shipper:
             ready = dict(order)
         else:
             receipt = self.state / "batch.json"
-            ready, payload, seen = {}, bytearray(), set()
-            hour = None
+            ready, payload, seen = {}, EventBatch(), set()
             for path, info in order:
-                filename, stamp, _ = LIVE.fullmatch(path.name).groups()
+                filename = LIVE.fullmatch(path.name).group(1)
                 endpoint = path.parent.parent.name
                 if time.monotonic() >= deadline or not self.running:
                     break
-                if (endpoint, filename) in seen or (hour and stamp[:11] != hour):
+                if (endpoint, filename) in seen:
                     continue
                 with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
                     if _signature(os.fstat(stream.fileno())) != _signature(info):
@@ -566,29 +576,22 @@ class Shipper:
                         segmented.append((path, info))
                         self._remember_offset(path, info, 0)
                         continue
-                if ready and len(payload) + len(data) > _LIMIT:
+                if not payload.include(data, _LIMIT):
                     break
-                if not ready:
-                    hour = stamp[:11]
-                    day = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
-                    key = f"live/date={day}/hour={stamp[9:11]}/{uuid.uuid4().hex}.parquet"
                 ready[path] = info
                 seen.add((endpoint, filename))
-                payload.extend(data)
             if not ready or not self.running:
                 return
-            body = encode(bytes(payload), self.client.prefix.rsplit("/", 1)[-1], key)
+            key = f"{uuid.uuid4().hex}.parquet"
             preparing = self.state / "payloads" / "preparing"
-            saved = {"key": key, "files": {str(p.relative_to(self.root)): list(_signature(i))
-                                           for p, i in ready.items()}, "ack": False,
-                     "destination": destination(self.client), "payload": stage(preparing, body)}
+            saved, body = stage_parts(preparing, payload, self.client, key)
+            saved.update(files={str(p.relative_to(self.root)): list(_signature(i)) for p, i in ready.items()},
+                         ack=False, destination=destination(self.client))
             _snapshot(receipt, saved, durable=True)
             os.replace(preparing, self._payload_path(saved))
             _sync_dir(preparing.parent)
-        if not self.running:
+        if not self._send_partitions(saved, body, receipt, saved, deadline):
             return
-        self.client.put_once(saved["key"], body)
-        self._last_success = time.time()
         saved["ack"] = True
         _snapshot(receipt, saved, durable=True)
         self._deadline = self._failures = 0
@@ -620,11 +623,8 @@ class Shipper:
         match = LIVE.fullmatch(path.name)
         if not match:
             raise ValueError("Unexpected archive")
-        filename, stamp, spool = match.groups()
+        filename, _, base = match.groups()
         endpoint = path.parent.parent.name
-        source = _SOURCE.get(filename, "runtime")
-        day = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
-        base = f"live/date={day}/hour={stamp[9:11]}/endpoint={endpoint}/source={source}/{spool}"
         checkpoint = self._parts_path(path)
         staged = checkpoint.with_suffix(".parquet")
         expected = {"file": list(_signature(info)), "destination": destination(self.client)}
@@ -658,14 +658,12 @@ class Shipper:
                     if end <= start or _signature(os.fstat(stream.fileno())) != _signature(info):
                         return "source_changed"
                     key = f"{base}-{start:020d}-{end:020d}.parquet"
-                    body = encode(data, self.client.prefix.rsplit("/", 1)[-1], key)
-                    part = dict(key=key, end=end, payload=stage(staged, body))
+                    part, body = stage_parts(staged, data, self.client, key)
+                    part["end"] = end
                     progress["pending"] = part
                     _snapshot(checkpoint, progress, durable=True)
-                if not self.running:
+                if not self._send_partitions(part, body, checkpoint, progress, deadline):
                     return "pending"
-                self.client.put_once(part["key"], body)
-                self._last_success = time.time()
                 progress["next"] = part["end"]
                 del progress["pending"]
                 _snapshot(checkpoint, progress, durable=True)
@@ -727,7 +725,7 @@ class Shipper:
             members = self._saved_members(saved)
             if (not any(path in self._blocked for path, _ in members)
                     and len(self._checked(members)) == len(members)):
-                self._send_small(members, queue, None, None, retry=(receipt, saved))
+                self._send_small(members, queue, time.monotonic() + 2, None, retry=(receipt, saved))
                 return True
         except DeliveryError as exc:
             self._backoff(exc)

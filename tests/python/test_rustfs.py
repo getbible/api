@@ -314,6 +314,16 @@ class ShippingTest(unittest.TestCase):
         self.assertEqual(1,len(self.sink.objects))
         self.assertFalse(any(self.archive.iterdir()))
 
+    def test_default_rotation_reaches_two_minutes_before_shipping_quiet_sources(self):
+        self.create()
+        worker = Shipper(self.sink, self.logs, self.state)
+        first = self.app.stat().st_mtime
+        with patch("getbible_telemetry.shipper.time.time", return_value=first + 119):
+            self.assertEqual(worker.tick()["rotated"], 0)
+        with patch("getbible_telemetry.shipper.time.time", return_value=first + 120):
+            self.assertEqual(worker.tick()["rotated"], 1)
+        self.assertEqual(len(self.sink.objects), 1)
+
     def test_small_sources_share_parquet_and_replay_original_group_only(self):
         self.create()
         other = self.logs/"search.example.test"/"app"/"v3.log"
@@ -528,7 +538,8 @@ class ShippingTest(unittest.TestCase):
         Backfill(self.sink, self.logs, self.state, 128).run()
         db = self.reader()
         events = db.execute("SELECT object_key, envelope FROM events WHERE origin_candidate").fetchall()
-        self.assertEqual(["backfill", "live"], sorted(key.split("/")[0] for key, _ in events))
+        self.assertEqual(2, len({key for key, _ in events}))
+        self.assertTrue(all(key.startswith("date=2023-11-14/hour=22/") for key, _ in events))
         for _, text in events:
             self.assertNotIn("private-value", text)
             event = json.loads(text)

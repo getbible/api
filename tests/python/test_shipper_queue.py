@@ -1,4 +1,4 @@
-"""Live recovery, bounded queue discovery and rotation-hour partition tests."""
+"""Live recovery, bounded queue discovery and event-hour partition tests."""
 
 from collections import Counter
 import errno
@@ -131,7 +131,9 @@ class ShipperQueueTest(unittest.TestCase):
         self.assertEqual(result["replay"]["rotated"], 1)
         self.assertEqual(result["calls"][0], result["calls"][1])
         self.assertCountEqual(result["ids"], ["old", "recent", "during-restart"])
-        self.assertEqual(result["final"]["pending_files"], 149759)
+        # Coalescing events from different rotations can also free an extra cleanup pass.
+        self.assertLessEqual(result["final"]["pending_files"], 149759)
+        self.assertEqual(result["final"]["pending_files"] + result["final"]["uploaded_files"], 149762)
         self.assertEqual(result["final"]["pending_bytes"], 0)
 
     def test_thirteen_producers_use_one_preflight_and_one_acknowledged_cleanup(self):
@@ -295,7 +297,11 @@ class ShipperQueueTest(unittest.TestCase):
                 self.sink = Destination()
                 for index, stamp in enumerate(("20261102T235901Z", "20261102T235959Z",
                                                "20261103T000001Z", "20261103T004259Z")):
-                    segment(self.logs, index, stamp, 100 + index, record(str(index)))
+                    # The rotation date is unrelated to the event. Group by
+                    # the embedded timestamp even when the queue runs backwards.
+                    when = 1700000000 if index < 2 else 1700003600
+                    segment(self.logs, index, stamp, 100 + index,
+                            record(str(index)).replace(b"1700000000", str(when).encode()))
                 worker = self.shipper()
                 worker._oldest_first = oldest_first
                 self.sink.lost_reply = True
@@ -304,12 +310,12 @@ class ShipperQueueTest(unittest.TestCase):
                 self.assertCountEqual(self.sink.ids(), expected)
                 self.sink.lost_reply = False
                 worker = self.shipper()
-                self.assertEqual(worker.tick()["pending_files"], 2)
+                self.assertEqual(worker.tick()["pending_files"], 0)
                 self.assertEqual(self.sink.calls[0], self.sink.calls[1])
                 self.assertEqual(worker.tick()["pending_files"], 0)
                 self.assertCountEqual(self.sink.ids(), ["0", "1", "2", "3"])
-                hours = [key.split("/")[1:3] for key in self.sink.objects]
-                ordered = [["date=2026-11-02", "hour=23"], ["date=2026-11-03", "hour=00"]]
+                hours = [key.split("/")[:2] for key in self.sink.objects]
+                ordered = [["date=2023-11-14", "hour=22"], ["date=2023-11-14", "hour=23"]]
                 self.assertEqual(hours, ordered if oldest_first else ordered[::-1])
 
     def test_saved_batch_outside_both_windows_retries_first(self):

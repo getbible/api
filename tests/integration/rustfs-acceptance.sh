@@ -176,22 +176,32 @@ rustfs_ready() {
     return 1
 }
 
+rustfs_upgrade() (
+    cd "$TEST_ROOT/released" || exit 1
+    export COMPOSE_PROJECT_NAME="$PROJECT"
+    docker run --rm --network none --entrypoint cat "$BASE_IMAGE" /usr/lib/getbible-api/docker/upgrade.sh |
+        bash -s -- "$BASE_IMAGE"
+)
+
 rustfs_cutover() {
-    printf 'Snapshotting stopped baseline data and starting isolated RustFS.\n' >&3
-    # Keep a pristine copy. The disposable working set retains its original
-    # filesystem identities so that 3.x cursors still identify overlapping logs.
-    mkdir "$TEST_ROOT/before"
-    sudo cp -a --reflink=auto "$GETBIBLE_DATA_ROOT/state" "$GETBIBLE_DATA_ROOT/logs" "$TEST_ROOT/before/"
+    printf 'Starting isolated RustFS alongside the running origin.\n' >&3
     S3_URL="http://127.0.0.1:$(free_port)"
     S3_BUCKET="$PROJECT-logs"
-    export GETBIBLE_RUSTFS_ENDPOINT=http://rustfs:9000 GETBIBLE_RUSTFS_ALLOW_HTTP=true
-    export GETBIBLE_RUSTFS_BUCKET="$S3_BUCKET" GETBIBLE_RUSTFS_SOURCE_ID=origin
-    export GETBIBLE_RUSTFS_PREFIX="$PROJECT" GETBIBLE_RUSTFS_ROTATE_SECONDS=3 GETBIBLE_RUSTFS_ROTATE_MIB=1
-    export GETBIBLE_RUSTFS_ACCESS_KEY_FILE=/etc/getbible/secrets/test.key
-    export GETBIBLE_RUSTFS_SECRET_KEY_FILE=/etc/getbible/secrets/test.secret
-    S3_PREFIX="$GETBIBLE_RUSTFS_PREFIX/$GETBIBLE_RUSTFS_SOURCE_ID"
-    # Create (do not start) the actual Compose container and its network.
-    compose create --pull never getbible
+    S3_PREFIX="$PROJECT/origin"
+    # The operator adds the destination to the existing deployment's .env.
+    # Only the isolated CI network uses HTTP and a three-second rotation.
+    cat >> "$DEPLOYMENT_ENV" <<EOF
+
+GETBIBLE_RUSTFS_ENDPOINT=http://rustfs:9000
+GETBIBLE_RUSTFS_ALLOW_HTTP=true
+GETBIBLE_RUSTFS_BUCKET=$S3_BUCKET
+GETBIBLE_RUSTFS_SOURCE_ID=origin
+GETBIBLE_RUSTFS_PREFIX=$PROJECT
+GETBIBLE_RUSTFS_ROTATE_SECONDS=3
+GETBIBLE_RUSTFS_ROTATE_MIB=1
+GETBIBLE_RUSTFS_ACCESS_KEY_FILE=/etc/getbible/secrets/test.key
+GETBIBLE_RUSTFS_SECRET_KEY_FILE=/etc/getbible/secrets/test.secret
+EOF
     sudo install -d -m 0700 -o 10001 -g 10001 "$TEST_ROOT/objects"
     local RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY
     RUSTFS_ACCESS_KEY="$(openssl rand -hex 8)"
@@ -207,7 +217,22 @@ rustfs_cutover() {
     rustfs_accounts
     sudo install -D -m 0600 "$TEST_ROOT/write.key" "$GETBIBLE_DATA_ROOT/config/secrets/test.key"
     sudo install -D -m 0600 "$TEST_ROOT/write.secret" "$GETBIBLE_DATA_ROOT/config/secrets/test.secret"
-    printf 'Starting candidate from the local build on populated mounts.\n' >&3
+    printf 'Verifying a denied write leaves the running origin and deployment files intact.\n' >&3
+    local before
+    before="$(sha256sum "$DEPLOYMENT_COMPOSE" "$DEPLOYMENT_ENV")"
+    if GETBIBLE_RUSTFS_PREFIX=denied rustfs_upgrade; then
+        printf 'Upgrade accepted an unauthorized RustFS prefix.\n' >&3
+        return 1
+    fi
+    [[ "$before" == "$(sha256sum "$DEPLOYMENT_COMPOSE" "$DEPLOYMENT_ENV")" ]]
+    [[ "$CONTAINER" == "$(compose ps -q getbible)" ]]
+    container curl -fsS -H 'Host: static.example.test' http://127.0.0.1/v2/test/1/1.json >/dev/null
+    printf 'Running the upgrade helper from the locally built image.\n' >&3
+    rustfs_upgrade
+    # Reuse the same operator directory and ensure its saved image now wins.
+    unset GETBIBLE_IMAGE_REPOSITORY GETBIBLE_IMAGE_TAG
+    [[ "$(compose config --images)" == "$BASE_IMAGE" ]]
+    cmp "$DEPLOYMENT_COMPOSE" "$TEST_ROOT/candidate/compose.yaml"
 }
 
 rustfs_summary() {
@@ -220,7 +245,7 @@ rustfs_summary() {
 }
 
 rustfs_reader() {
-    if ! GB_PRIOR_LOGS="${prior_logs:?}" HOME="$TEST_ROOT" AWS_ENDPOINT_URL="$S3_URL" S3_BUCKET="$S3_BUCKET" S3_PREFIX="$S3_PREFIX" \
+    if ! HOME="$TEST_ROOT" AWS_ENDPOINT_URL="$S3_URL" S3_BUCKET="$S3_BUCKET" S3_PREFIX="$S3_PREFIX" \
         AWS_ACCESS_KEY_ID="$(<"$TEST_ROOT/read.key")" AWS_SECRET_ACCESS_KEY="$(<"$TEST_ROOT/read.secret")" \
         GB_TEST_TOKEN="${released_token:?}" rustfs_python "$TEST_ROOT/reader/bin/python" \
         "$ROOT/tests/integration/rustfs_reader.py" "$TEST_ROOT" "$1" >&3; then
@@ -315,8 +340,6 @@ rustfs_exercise() {
         test -s /var/lib/getbible/state/image-update.conf
         test -s /srv/getbible/static.example.test/v2/test/1/1.json
 SH
-    sudo test -s "$TEST_ROOT/before/state/telemetry/traffic.sqlite3"
-    sudo test -s "$TEST_ROOT/before/logs/static.example.test/archive/access.log-20240906-120102-1725624062000000000.spool"
     docker rm -f "$RUSTFS_CONTAINER"
     RUSTFS_CONTAINER=""
     printf 'Verified outage buffering, independent reads, migration and acknowledged cleanup.\n' >&3
@@ -327,6 +350,6 @@ rustfs_acceptance() {
     rustfs_tools
     extract_deployment_files "$BASE_IMAGE" "$TEST_ROOT/candidate"
     cmp "$ROOT/compose.yaml" "$TEST_ROOT/candidate/compose.yaml"
-    printf 'Deploying the latest published baseline with isolated data.\n' >&3
+    printf 'Deploying published telemetry baseline %s with isolated data.\n' "${GETBIBLE_TEST_PREVIOUS_IMAGE##*:}" >&3
     upgrade_released_image "$GETBIBLE_TEST_PREVIOUS_IMAGE"
 }

@@ -82,7 +82,7 @@ def main():
         from .shipper import Shipper
         from .monitor import Monitor
         ship = Shipper(client, args.log_root, args.state, rotate_mib=number('RUSTFS_ROTATE_MIB', 8),
-                       rotate_seconds=number('RUSTFS_ROTATE_SECONDS', 15))
+                       rotate_seconds=number('RUSTFS_ROTATE_SECONDS', 120))
         monitor = Monitor(args.state, args.log_root, env, args.notify)
         ship.on_status = monitor
         return ship.run(once=args.once)

@@ -79,6 +79,8 @@ jobs:
           - arch: amd64
             runner: ubuntu-24.04
             suite: RustFS
+            # Exercise direct migration from the deployed SQLite collector.
+            baseline: '3.8.0'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.suite == 'RustFS' && 50 || 75 }}
     env:
@@ -171,12 +173,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Resolve the latest published API image for this job
+      - name: Resolve the published API baseline for this job
         if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          BASELINE_TAG: ${{ matrix.baseline || 'latest' }}
         run: |
-          baseline="$(bash tests/integration/previous-image.sh)"
+          baseline="$(bash tests/integration/previous-image.sh "$BASELINE_TAG")"
           echo "GETBIBLE_TEST_PREVIOUS_IMAGE=$baseline" >> "$GITHUB_ENV"
-      - name: Exercise the PR image with the latest published origin and isolated RustFS
+      - name: Exercise the direct SQLite upgrade with isolated RustFS
         if: env.PRIVATE_ORIGIN_TEST == 'true'
         env:
           GETBIBLE_TEST_RUSTFS: '1'

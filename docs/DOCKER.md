@@ -49,6 +49,9 @@ and service test on the actual host, not only a successful image build.
 
 ## 2. Obtain deployment files and authenticate
 
+Already running 3.8.0? Keep your deployment files and use the
+[Docker migration](#from-380-to-401) below.
+
 Download [compose.yaml](../compose.yaml) and [.env.example](../.env.example)
 from the repository on your workstation, then copy them
 into the deployment directory on the Docker host, such as
@@ -69,7 +72,7 @@ variables or endpoint SSH deploy keys.
 Set the actual LAN/proxy and WAN addresses in `.env` before startup:
 
 ```dotenv
-GETBIBLE_IMAGE_TAG=4.0.0
+GETBIBLE_IMAGE_TAG=4.0.1
 GETBIBLE_DATA_ROOT=/srv/getbible-data
 GETBIBLE_BIND_ADDRESS=10.0.0.20
 GETBIBLE_HTTP_PORT=8080
@@ -112,10 +115,9 @@ directory for the two log workers. Both write Zstandard-compressed Parquet.
 Container startup and the public API workers never download log dependencies.
 Use the [DuckDB reader](../tools/README.md) on a separate analysis host.
 
-Use the 4.0 `compose.yaml` with the existing project name and data root.
-Compose passes only the variables declared in that file. Merge the new keys
-into your protected `.env` and remove obsolete dashboard, telemetry retention
-and logrotate overrides. The following example assumes an existing private
+Add the following settings to the existing protected `.env`. Keep the
+project name and data root. The new Compose file ignores the retired
+dashboard, telemetry and logrotate settings. This example assumes a private
 bucket and an HTTPS endpoint with a trusted certificate.
 
 ```dotenv
@@ -124,6 +126,7 @@ GETBIBLE_RUSTFS_BUCKET=api-logs
 GETBIBLE_RUSTFS_SOURCE_ID=origin-01
 GETBIBLE_RUSTFS_REGION=us-east-1
 GETBIBLE_RUSTFS_PREFIX=getbible
+GETBIBLE_RUSTFS_ROTATE_SECONDS=120
 GETBIBLE_RUSTFS_ACCESS_KEY_FILE=/etc/getbible/secrets/rustfs-key
 GETBIBLE_RUSTFS_SECRET_KEY_FILE=/etc/getbible/secrets/rustfs-secret
 ```
@@ -131,10 +134,16 @@ GETBIBLE_RUSTFS_SECRET_KEY_FILE=/etc/getbible/secrets/rustfs-secret
 Assign each installation a stable, unique source ID. Place each credential
 in its own root-only file (mode `0600`) under `config/secrets` in the host
 data root. The variables above contain the **container paths**. For a private
-CA, set `GETBIBLE_RUSTFS_CA_FILE` to its mounted PEM path. Leave
+CA, put its PEM file in the same directory and set `GETBIBLE_RUSTFS_CA_FILE`
+to its container path. Leave
 `GETBIBLE_RUSTFS_ALLOW_HTTP=false`. Grant the shipper `s3:PutObject` on
 its destination keys and disable bucket expiry. Plan separate storage-side
 backups and integrity checks.
+
+Live and imported events share one path. For this example, read
+`s3://api-logs/getbible/origin-01/date=*/hour=*/*.parquet`. Each event
+uses its original UTC hour, including late arrivals. Undated events use
+`date=unknown/hour=unknown/`. Rotation defaults to 120 seconds or 8 MiB.
 
 Until RustFS accepts writes, new records accumulate on the local filesystem.
 Reserve space for outages. See [log delivery](LOGGING.md) for the rotation,
@@ -166,7 +175,7 @@ The full settings inventory follows.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `GETBIBLE_IMAGE_REPOSITORY` | `ghcr.io/getbible/api` | Registry/repository without a tag |
-| `GETBIBLE_IMAGE_TAG` | `4.0.0` | Numbered stable release; `latest` is optional |
+| `GETBIBLE_IMAGE_TAG` | `4.0.1` | Numbered stable release; `latest` is optional |
 | `GETBIBLE_DATA_ROOT` | `/srv/getbible-data` | Absolute host parent for persistent subdirectory mounts |
 | `GETBIBLE_HOSTNAME` | `getbible` | Container hostname |
 | `TZ` | `UTC` | Installed IANA time zone |
@@ -213,7 +222,7 @@ existing domain-specific choices stay in their registry.
 | `GETBIBLE_DEFAULT_SYNC_SCHEDULE` | `weekly` | `daily`, `weekly`, `monthly` |
 | `GETBIBLE_DEFAULT_EXTENSIONS` | `json,sha,txt` | Allowed static file extensions, comma-separated |
 | `GETBIBLE_RUSTFS_ROTATE_MIB` | `8` | Live file rotation size |
-| `GETBIBLE_RUSTFS_ROTATE_SECONDS` | `15` | Live rotation interval |
+| `GETBIBLE_RUSTFS_ROTATE_SECONDS` | `120` | Live rotation interval |
 | `GETBIBLE_RUSTFS_SPOOL_ALERT_GIB` | `1` | Local queue alert threshold |
 | `GETBIBLE_RUSTFS_BACKFILL_MIB_PER_SECOND` | `4` | Historical import rate setting |
 | `GETBIBLE_HSTS_INCLUDE_SUBDOMAINS` | `false` | `true` only when all affected subdomains use HTTPS |
@@ -447,20 +456,62 @@ sync timers retain their existing schedules.
 
 ## 7. Updates, backup and recovery
 
-For the first move from 3.x, follow the [cutover checklist](UPDATING.md#moving-from-3x-to-40)
-before recreating the container. Confirm the selected 4.x image is published.
-Retain the original state, logs and backups. Include SQLite companions such
-as `traffic.sqlite3-wal` in the backup. Verify available space before copying.
-Do not boot a 3.x image on these volumes again. Its original collector may
-resume pruning. Have a separate matching backup for legacy recovery.
+### From 3.8.0 to 4.0.1
 
-Keep the numbered `GETBIBLE_IMAGE_TAG` from the release template until you
-choose an upgrade. Back up the deployment as described below. Select the new
-numbered tag in `.env` during a maintenance window, or deliberately select
-`latest` to use the current accepted release on each pull.
+In your existing Compose directory, set the [RustFS variables and key
+files](#rustfs-log-delivery) first. Keep 3.8.0 running. Once the new image is
+published, use Bash on the Docker host with Python 3 and Docker Compose v2.
 
-Run these commands on the Docker host. If you are in the container's shell,
-run `exit` first:
+```bash
+(
+  set -eo pipefail
+  image=ghcr.io/getbible/api:4.0.1
+  docker run --rm --pull always --network none --entrypoint cat "$image" /usr/lib/getbible-api/docker/upgrade.sh |
+    bash -s -- "$image"
+)
+```
+
+The image contains the helper and matching Compose file. The helper checks
+the running project, bind mounts, origin port and settings, then sends a
+conditional write probe while the old origin continues serving. If RustFS
+rejects that write, the deployment stays as it was. No Git checkout, Docker
+socket in a container or copy of the historical database is needed.
+
+After acknowledgement the helper stops the legacy collector and rotation,
+updates only the image selection in `.env`, installs the matching
+`compose.yaml` and replaces the single service. Allow a short interruption
+during replacement. It checks the applied release, serving health, live
+shipper, RustFS acknowledgement and separation of historical files. If a
+post-replacement check fails, inspect `docker compose ps`, `getbible status`
+and `getbible logs status`. Keep the same volumes. Booting 3.x again can
+resume pruning.
+
+The upgrade leaves the historical importer stopped. Check that live uploads
+advance under traffic, allowing for the configured rotation interval.
+
+```sh
+docker compose exec -T --user root getbible getbible logs status --json
+```
+
+**Starting the importer authorizes automatic local cleanup after delivery.**
+Run this once when ready to move retained history.
+
+```sh
+docker compose exec -T --user root getbible getbible logs backfill start
+```
+
+Monitor it using the same status command. The importer requires RustFS
+acknowledgement for all parts and the completion manifest before recording
+a durable receipt under `state/shipper-backfill`. It removes only unchanged,
+inventoried legacy sources, including the traffic database, its SQLite
+companions and closed legacy logs. Keep the receipt so interrupted cleanup
+can resume. Active logs, backups, CLI settings and serving data remain
+outside this cleanup. See [log delivery](LOGGING.md).
+
+### Subsequent image updates
+
+Choose a numbered `GETBIBLE_IMAGE_TAG` in `.env` or select `latest` to follow
+the current accepted release on each pull. Use the release's Compose file.
 
 ```sh
 docker compose pull
@@ -486,29 +537,7 @@ runtime generations and reports the cause. Resolve it and run `getbible update`
 inside the root container shell to retry. `getbible doctor` is diagnostic.
 See [UPDATING.md](UPDATING.md).
 
-After 4.0 starts, check the live shipper separately from API readiness.
-
-```sh
-docker compose exec -T --user root getbible getbible logs status --json
-docker compose exec -T --user root getbible getbible logs check
-docker compose exec -T --user root getbible getbible capacity --json
-```
-
-`logs check` creates a unique probe object with a conditional PUT and checks
-the acknowledgement. It performs no object reads. Verify actual delivery and
-local queue progress in `logs status`. Upgrading leaves 3.x history in place.
-Before transferring it, confirm your separate recovery backup and follow
-[LOGGING.md](LOGGING.md).
-
-**The first `getbible logs backfill start` authorizes removal of the local
-historical sources on completion.** The importer waits for RustFS to
-acknowledge every part and the completion manifest, then records a durable
-receipt under `state/shipper-backfill`. It automatically removes only
-unchanged files from its inventory of `state/telemetry/traffic.sqlite3`,
-the matching `-wal` and `-shm` files, and closed legacy archives in `logs`.
-Keep the receipt across replacements so interrupted cleanup can resume.
-Active logs, the `backups` mount, separately managed recovery backups,
-CLI state and API serving files are outside this operation.
+### Optional backup and recovery
 
 For a consistent simple backup during a planned maintenance window, stop the container cleanly and archive the
 whole persistent parent with numeric ownership, ACLs, extended attributes,
@@ -648,11 +677,11 @@ installation. For a full refresh of the base and OS packages, use:
 docker build --pull --no-cache -t getbible-api-test:ci .
 ```
 
-Use a published 4.x package with this entrypoint. Once 4.0.0 is published,
+Use a published 4.x package with this entrypoint. Once 4.0.1 is published,
 pin its exact version through APT with the following build.
 
 ```sh
-docker build --pull --build-arg GETBIBLE_VERSION=4.0.0 -t getbible-api-test:ci .
+docker build --pull --build-arg GETBIBLE_VERSION=4.0.1 -t getbible-api-test:ci .
 ```
 
 For a native test installation from the checkout, run these commands on a

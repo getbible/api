@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
+
+from .parquet import encode
 
 
 def sync_directory(directory: Path) -> None:
@@ -61,3 +64,41 @@ def destination(client) -> str:
     meta = getattr(getattr(client, "s3", None), "meta", None)
     fields = (getattr(meta, "endpoint_url", ""), getattr(client, "bucket", ""), client.prefix)
     return hashlib.sha256("\0".join(fields).encode()).hexdigest()
+
+
+def _checksum(receipt):
+    # Bind the local cursor and byte boundaries to the staged content. A torn
+    # or edited checkpoint must never skip an hour or send a partial Parquet.
+    fields = [receipt.get(k) for k in ("key", "payload", "parts", "sent")]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def stage_parts(path, batch, client, name):
+    """One local file per source range. Each UTC hour gets an independent PUT."""
+    source = client.prefix.rsplit("/", 1)[-1]
+    body = bytearray()
+    layout = []
+    for folder, lines in batch.groups.items():
+        body.extend(encode(lines, source, f"{folder}/{name}"))
+        layout.append([folder, len(body)])
+    receipt = dict(key=name, payload=stage(path, body), parts=layout, sent=0)
+    receipt["checksum"] = _checksum(receipt)
+    return receipt, body
+
+
+def pending_parts(receipt, body, save):
+    """Resume with exact bytes. Advance only when the caller returns from a successful PUT."""
+    if receipt.get("checksum") != _checksum(receipt):
+        raise ValueError("Changed partition checkpoint")
+    parts, sent = receipt["parts"], receipt["sent"]
+    if not 0 <= sent < len(parts) or parts[-1][1] != len(body):
+        raise ValueError("Invalid partition checkpoint")
+    for index in range(sent, len(parts)):
+        folder, end = parts[index]
+        start = parts[index - 1][1] if index else 0
+        yield f"{folder}/{receipt['key']}", bytes(memoryview(body)[start:end])
+        # The caller commits the last acknowledgement with the source cursor.
+        if index + 1 < len(parts):
+            receipt["sent"] = index + 1
+            receipt["checksum"] = _checksum(receipt)
+            save()

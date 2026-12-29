@@ -2,6 +2,8 @@
 """Read getBible Parquet event objects directly with DuckDB on an analytics host."""
 
 import argparse
+from glob import has_magic
+from pathlib import Path
 
 import duckdb
 
@@ -111,19 +113,28 @@ ORDER BY requests DESC, source_id, domain
 """
 
 
+def _event_path(path: str) -> str:
+    """Expand one source root, leaving explicit files and DuckDB globs intact."""
+    if has_magic(path) or path.lower().endswith(".parquet"):
+        return path
+    if path.startswith("s3://") or Path(path).is_dir():
+        return path.rstrip("/") + "/date=*/hour=*/*.parquet"
+    return path
+
+
 def register(db, *paths: str) -> None:
     """Expose events and deduplicated origins in a fresh analytics connection."""
     db.execute("SET TimeZone='UTC'")
-    # Object paths are delivery partitions. A part may cover multiple producers
-    # and its path must never override source or endpoint fields in the rows.
-    db.read_parquet(list(paths), hive_partitioning=False).create_view("events", replace=False)
+    # Use the original UTC timestamp stored in each row, including null times.
+    files = [_event_path(str(path)) for path in paths]
+    db.read_parquet(files, hive_partitioning=False).create_view("events", replace=False)
     db.execute("CREATE TEMP VIEW origins AS " + ORIGINS)
     db.execute("CREATE OR REPLACE TEMP VIEW journal_events AS " + JOURNAL)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("paths", nargs="+", help="Parquet paths or quoted DuckDB globs for events")
+    parser.add_argument("paths", nargs="+", help="S3 or local source roots, Parquet files or quoted DuckDB globs")
     parser.add_argument("--mcp", action="store_true", help="group MCP outcomes instead of daily request totals")
     args = parser.parse_args()
     with duckdb.connect() as connection:

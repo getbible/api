@@ -135,6 +135,9 @@ and verify them before going live.
 
 ### Docker deployment
 
+**Already running 3.8.0?** Follow the [direct Docker upgrade](docs/DOCKER.md#from-380-to-401).
+The new image supplies the upgrade helper. Run the following steps for a fresh deployment.
+
 After [configuring registry access](docs/REGISTRY_ACCESS.md), `compose.yaml` and
 the deployment's [`.env` settings](docs/DOCKER.md#3-set-the-installation-settings),
 run these commands in the Compose directory on the Docker host:
@@ -153,18 +156,19 @@ then refreshes the log shipper and enabled endpoints using bundled
 dependencies. See [updates, backup and recovery](docs/DOCKER.md#7-updates-backup-and-recovery)
 for the rollout and rollback procedure.
 
-### Log shipping in 4.0
+### Log shipping in 4.0.1
 
 Management lives in the CLI and terminal menu. Configure the RustFS S3 endpoint,
 bucket, stable source ID and mounted key files **before upgrading**. The separate
-shipper delivers Zstandard-compressed Parquet directly and keeps pending
-segments on disk until acknowledged. A missing endpoint
+shipper rotates logs every 120 seconds by default or earlier at 8 MiB.
+Live and imported events share one Zstandard Parquet archive partitioned by
+original UTC date and hour. The shipper keeps unacknowledged segments locally. A missing endpoint
 or a prolonged outage can fill the filesystem. Read the [cutover guide](docs/LOGGING.md)
 before replacing a 3.x image. Upgrading alone leaves the old history in place.
 
 **The first `getbible logs backfill start` authorizes automatic removal of the
-local historical files after delivery.** First confirm live delivery and keep
-an independent recovery backup. After RustFS acknowledges every part and the
+local historical files after delivery.** First confirm live delivery.
+After RustFS acknowledges every part and the
 completion manifest, the importer saves a durable receipt and removes only
 unchanged files listed in its original inventory of the 3.x traffic database,
 WAL/SHM sidecars and closed log archives. The receipt lets cleanup resume

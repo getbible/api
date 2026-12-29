@@ -23,8 +23,6 @@ class Pending(Exception):
 
 
 def expected_requests(directory, live_only):
-    prior = os.environ["GB_PRIOR_LOGS"]
-    assert prior in {"telemetry", "shipper"}
     expected = {}
     phases = ("live",) if live_only else ("baseline", "live", "offline", "recovery")
     for phase in phases:
@@ -33,13 +31,11 @@ def expected_requests(directory, live_only):
         for record in records:
             identity = record["request_id"]
             assert identity not in expected, "Duplicate response ID in HTTP traffic"
-            expected[identity] = dict(record, phase=phase, historical=(phase == "baseline" and prior == "telemetry"))
+            expected[identity] = dict(record, phase=phase)
     if not live_only:
-        if prior == "shipper":
-            expected["feedface" * 4] = dict(phase="database", historical=True, endpoint="static.example.test",
-                                             status=200, time=1699999999)
-        expected["deadbeef" * 4] = dict(phase="archive", historical=True, endpoint="static.example.test",
-                                      status=200, time=1700000000)
+        # The second archive time crosses a year boundary on conversion to UTC.
+        for name, stamp in (("deadbeef", 1700000000), ("feedface", 1704061800)):
+            expected[name * 4] = dict(phase="archive", endpoint="static.example.test", status=200, time=stamp)
     if not live_only and (directory / "load-reference.json").exists():
         for name in ("baseline", "candidate"):
             attach_timings(expected, (directory / f"{name}.timings").read_text().splitlines())
@@ -65,7 +61,7 @@ def attach_timings(expected, lines):
                            for a, b in collections[pid]) / 1e6
 
 
-def reconcile(db, expected):
+def reconcile(db, expected, job):
     # The 3.x table and archived logs can overlap. A 4.x request must have
     # exactly one raw nginx observation, even if its upload was retried.
     edges = Counter()
@@ -75,17 +71,19 @@ def reconcile(db, expected):
         if identity not in expected:
             continue  # Deployment and readiness checks also exercise these fixtures.
         phase = expected[identity]["phase"]
-        historical = expected[identity]["historical"]
-        assert key.startswith("backfill/" if historical else "live/"), f"Wrong prefix for {phase}"
+        historical = phase in {"baseline", "archive"}
+        if job:
+            assert Path(key).name.startswith(job + "-") == historical, f"Wrong import attribution in {phase}"
         if source == "legacy_request":
+            assert identity not in imported, "Duplicate imported SQLite request"
             imported.add(identity)
         else:
             edges[identity] += 1
             assert edges[identity] == 1, f"Duplicate nginx record in {phase}"
     if any(r["phase"] == "baseline" for r in expected.values()):
-        database_ids = {i for i, r in expected.items() if r["historical"] and r["phase"] != "archive"}
+        database_ids = {i for i, r in expected.items() if r["phase"] == "baseline"}
         assert imported == database_ids, "Missing or unexpected measured IDs imported from the legacy database"
-        assert edges["deadbeef" * 4] == 1, "Missing unread 3.x archive record"
+        assert all(edges[i] == 1 for i, r in expected.items() if r["phase"] == "archive"), "Missing archive record"
 
     seen = set()
     waiting = 0
@@ -210,34 +208,49 @@ def inspect(db, s3, bucket, prefix, keys, expected, live_only):
             return json.load(body)
 
     probes = [k for k in keys if k.startswith("_probe/")]
-    history = [k for k in keys if k.startswith("backfill/")]
-    files = [k for k in keys if k.endswith(".parquet")]
-    manifests = [k for k in history if "/_complete-" in k]
+    files = [k for k in keys if re.fullmatch(r"date=[^/]+/hour=[^/]+/[^/]+\.parquet", k)]
+    manifests = [k for k in keys if re.fullmatch(r"_control/backfill/[^/]+/_complete-[^/]+\.json", k)]
     assert len(keys) == len(probes) + len(manifests) + len(files), "Unexpected object format"
-    assert not live_only or not history, "Backfill started without operator approval"
+    assert not live_only or not manifests, "Unexpected early backfill manifest"
     if not probes or not files or (not live_only and not manifests):
         raise Pending(f"Waiting for delivery. Probes {len(probes)}, Parquet files {len(files)}, manifests {len(manifests)}")
     assert control(probes[0]) == {"schema": 1, "event": "getbible_probe"}
-    paths = [f"s3://{bucket}/{prefix}{name}" for name in files]
+    root = f"s3://{bucket}/{prefix}"
+    paths = [root + name for name in files]
     codecs = db.execute("SELECT DISTINCT compression FROM parquet_metadata(?)", [paths]).fetchall()
     assert codecs == [("ZSTD",)], "Expected Zstandard compression on every Parquet column"
-    # A later rotation may have added objects since the preceding snapshot.
+    # Use one source root for the actual consumer, including live and historical rows.
     db.execute("DROP VIEW IF EXISTS origins")
     db.execute("DROP VIEW IF EXISTS events")
-    register(db, *paths)
+    register(db, root)
+    # Check the physical S3 paths independently of the logical object_key column.
+    misplaced = db.execute("""
+        SELECT count(*) FROM read_parquet(?, hive_partitioning=false, filename=true)
+        WHERE NOT starts_with(filename, ? || coalesce(
+            strftime(event_time, 'date=%Y-%m-%d/hour=%H/'), 'date=unknown/hour=unknown/'))
+        """, [paths, root]).fetchone()[0]
+    assert not misplaced, "An object contains events outside its original UTC hour"
     token = os.environ["GB_TEST_TOKEN"]
     assert token and not db.execute("SELECT count(*) FROM events WHERE contains(envelope, ?)",
                                     [token]).fetchone()[0], "Test bearer credential leaked"
     assert db.execute("SELECT DISTINCT source_id FROM events").fetchall() == [(prefix.split("/")[-2],)]
-    if not live_only:
+    job = None
+    if live_only:
+        assert not db.execute("SELECT count(*) FROM events WHERE starts_with(source, 'legacy_') "
+                              "OR event = 'fixture_without_timestamp'").fetchone()[0], "Backfill started early"
+    else:
         assert len(manifests) == 1, "Expected a single completed historical move"
         manifest = control(manifests[0])
         assert manifest["database"] and manifest["archives"] and manifest["schema"] == 1
-        assert all(k.startswith(f"backfill/{manifest['job']}/") for k in history)
-        assert manifest["parts"] == len(history) - 1, "Backfill manifest part count differs"
-        rows = db.execute("SELECT count(*) FROM events WHERE starts_with(object_key, 'backfill/')").fetchone()[0]
+        job = manifest["job"]
+        assert job and manifests[0].startswith(f"_control/backfill/{job}/")
+        history = [k for k in files if Path(k).name.startswith(job + "-")]
+        assert manifest["parts"] == len(history), "Backfill manifest part count differs"
+        rows = db.execute("SELECT count(*) FROM events WHERE contains(object_key, ?)", [f"/{job}-"]).fetchone()[0]
         assert manifest["rows"] == rows, "Backfill manifest row count differs"
-    imported = reconcile(db, expected)
+        assert db.execute("SELECT event_time FROM events WHERE event = 'fixture_without_timestamp'").fetchall() == [
+            (None,)], "Missing, duplicated or incorrectly timed archive diagnostic"
+    imported = reconcile(db, expected, job)
     if not live_only:
         reports = latency_layers(db, expected)
         for (phase, route), report in sorted(reports.items()):

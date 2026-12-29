@@ -743,7 +743,7 @@ class BackfillTests(unittest.TestCase):
              patch('getbible_telemetry.backfill.time.sleep') as sleep:
             Backfill(self.archived, self.logs, self.live, 1).run()
         self.assertGreaterEqual(sum(call.args[0] for call in sleep.call_args_list), 80 * page_size / 2**20)
-        self.assertFalse(any('/spools/' in key for key in self.archived.calls))
+        self.assertFalse(any('-spools-' in key for key in self.archived.calls))
         self.assertTrue(self.archived.completed())
 
     def test_legacy_spool_symlink_is_never_followed(self):

@@ -15,9 +15,9 @@ import threading
 import time
 
 from . import legacy_wal
-from .delivery import discard, load_staged, stage
+from .delivery import discard, load_staged, pending_parts, stage, stage_parts
 from .redaction import event_line, redact
-from .parquet import encode
+from .parquet import EventBatch
 from .shipper import _legacy_signature, _snapshot
 from .spools import LIVE, inspect_spool, legacy_archive
 
@@ -199,19 +199,27 @@ class Backfill:
         _snapshot(source_list, initial, durable=True)
         return initial
 
+    def _part_name(self, label, start, end):
+        return f"{self.job}-{label.replace('/', '-')}-{start:020d}-{end:020d}.parquet"
+
     def _put_part(self, checkpoint, progress, label, data):
         """Commit the exact staged range before advancing the source cursor."""
         pending = progress['pending']
         start, end = progress['next'], pending['end']
-        key = f'backfill/{self.job}/{label}/{start:020d}-{end:020d}.parquet'
+        key = self._part_name(label, start, end)
         if (end <= start or pending['key'] != key
                 or pending['rows'] <= 0 or pending['bytes'] <= 0):
             raise ValueError('Invalid pending historical range')
-        self._check(label)
-        self.client.put_once(key, data)
+
+        def save():
+            _snapshot(checkpoint, progress, durable=True)
+
+        for object_key, body in pending_parts(pending, data, save):
+            self._check(label)
+            self.client.put_once(object_key, body)
         progress.pop('pending')
         progress['next'] = end
-        for name, increment in [('parts', 1), ('rows', pending['rows'])]:
+        for name, increment in [('parts', len(pending['parts'])), ('rows', pending['rows'])]:
             progress[name] += increment
             self.total[name] += increment
         _snapshot(checkpoint, progress, durable=True)
@@ -245,25 +253,25 @@ class Backfill:
             return
         stream = iter(records(progress['next']))
         while True:
-            payload = bytearray()
+            payload = EventBatch()
             count = 0
             start = progress['next']
-            while len(payload) < self.batch:
+            while not payload.full(self.batch):
                 self._check(label)
                 try:
                     end, line = next(stream)
                 except StopIteration:
                     break
-                payload.extend(line)
+                payload.append(line)
                 count += 1
             if not count:
                 self._pace(0, label, flush=True)
                 return checkpoint, progress
-            key = f'backfill/{self.job}/{label}/{start:020d}-{end:020d}.parquet'
-            data = encode(bytes(payload), self.client.prefix.rsplit("/", 1)[-1], key)
+            key = self._part_name(label, start, end)
             self._check(label)
-            progress['pending'] = dict(key=key, payload=stage(staged, data), end=end,
-                                       rows=count, bytes=len(payload))
+            pending, data = stage_parts(staged, payload, self.client, key)
+            pending.update(end=end, rows=count, bytes=payload.size)
+            progress['pending'] = pending
             _snapshot(checkpoint, progress, durable=True)
             self._put_part(checkpoint, progress, label, data)
 
@@ -448,7 +456,7 @@ class Backfill:
                                   sort_keys=True).encode() + b'\n'
             _snapshot(pending, stage(staged, manifest), durable=True)
         self._check('manifest')
-        return self.client.put_once(f'backfill/{self.job}/_complete.json', manifest)
+        return self.client.put_once(f'_control/backfill/{self.job}/_complete.json', manifest)
 
     def _finish_move(self, receipt):
         if receipt['destination'] != self.work.name or receipt['totals']['job'] != self.job:
