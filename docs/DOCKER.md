@@ -673,8 +673,8 @@ To test replacement of a populated previous release, first
 [authenticate to GHCR](REGISTRY_ACCESS.md) if required, then run:
 
 ```sh
-docker pull ghcr.io/getbible/api:3.6.0
-GETBIBLE_TEST_PREVIOUS_IMAGE=ghcr.io/getbible/api:3.6.0 tests/integration/docker.sh
+previous="$(bash tests/integration/previous-image.sh)" &&
+GETBIBLE_TEST_PREVIOUS_IMAGE="$previous" tests/integration/docker.sh
 ```
 
 The test uses its own fixture data and Compose project, boots systemd, exercises

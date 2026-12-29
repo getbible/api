@@ -1,0 +1,23 @@
+name: Build Ubuntu manager package
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the architecture-independent manager
+        run: scripts/build-deb.sh dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: manager-debs
+          path: dist/getbible-api_*_all.deb
+          if-no-files-found: error
+          retention-days: 14

@@ -3,16 +3,24 @@
 # shellcheck source=tests/integration/rustfs-iam.sh
 source "$ROOT/tests/integration/rustfs-iam.sh"
 
+# Select release assets and their published checksums together. No version or
+# checksum in this script needs editing when the test dependencies advance.
 rustfs_download() {
-    curl --fail --silent --show-error --location --retry 3 --max-time 180 "$1" -o "$TEST_ROOT/$2"
-    printf '%s  %s\n' "$3" "$TEST_ROOT/$2" | sha256sum -c -
+    local repo=$1 pattern=$2 file=$3 asset url digest
+    asset=$(curl -fsSL --retry 3 --max-time 30 "https://api.github.com/repos/rustfs/$repo/releases/latest" |
+        jq -er --arg pattern "$pattern" '
+            [.assets[] | select(.name | test($pattern))] | select(length == 1) |
+            .[0] | [.browser_download_url, .digest] | @tsv')
+    IFS=$'\t' read -r url digest <<<"$asset"
+    [[ "$url" == "https://github.com/rustfs/$repo/releases/download/"* && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+    curl -fsSL --retry 3 --max-time 180 "$url" -o "$TEST_ROOT/$file"
+    printf '%s  %s\n' "${digest#sha256:}" "$TEST_ROOT/$file" | sha256sum -c -
+    printf 'Verified %s release %s.\n' "$repo" "${url##*/}" >&3
 }
 
 rustfs_tools() {
-    printf 'Preparing pinned RustFS server, CLI and independent DuckDB reader.\n' >&3
-    # Only the checksum-pinned static server binary goes into this image.
-    rustfs_download https://github.com/rustfs/rustfs/releases/download/1.1.0/rustfs-linux-x86_64-musl-v1.1.0.zip \
-        rustfs.zip 13774255d281bd54e0b8d44c63dc9e6923b64fe347eedfd23a2177733a108018
+    printf 'Preparing RustFS server, CLI and independent DuckDB reader.\n' >&3
+    rustfs_download rustfs '^rustfs-linux-x86_64-musl-v[0-9.]+[.]zip$' rustfs.zip
     mkdir "$TEST_ROOT/image"
     unzip -p "$TEST_ROOT/rustfs.zip" rustfs >"$TEST_ROOT/image/rustfs"
     chmod 755 "$TEST_ROOT/image/rustfs"
@@ -23,14 +31,15 @@ COPY rustfs /rustfs
 USER 10001:10001
 ENTRYPOINT ["/rustfs","server","/data"]
 DOCKER
-    rustfs_download https://github.com/rustfs/cli/releases/download/v0.1.40/rustfs-cli-linux-amd64-v0.1.40.tar.gz \
-        rc.tar.gz 3cf9eb5216626f9600a51daecadb068af311adf466efcf95eb115b1bf0c78e85
+    rustfs_download cli '^rustfs-cli-linux-amd64-v[0-9.]+[.]tar[.]gz$' rc.tar.gz
     tar -C "$TEST_ROOT" -xzf "$TEST_ROOT/rc.tar.gz" rc
     python3 -m venv "$TEST_ROOT/reader"
-    "$TEST_ROOT/reader/bin/python" -m pip install --no-cache-dir --only-binary=:all: duckdb==2.0.1 boto3==1.45.9
-    rustfs_download https://extensions.duckdb.org/v2.0.1/linux_amd64/httpfs.duckdb_extension.gz \
-        httpfs.gz c88a9686336b93d2cde3ef574ad7101f1c7be5396a2af8a6eb53c9cad1db2dc2
-    gzip -dc "$TEST_ROOT/httpfs.gz" >"$TEST_ROOT/httpfs.duckdb_extension"
+    "$TEST_ROOT/reader/bin/python" -m pip install --no-cache-dir --only-binary=:all: 'duckdb>=1.4.4,<3' 'boto3>=1.34,<2'
+    # DuckDB checks the signature when loading its matching official extension.
+    local version
+    version=$("$TEST_ROOT/reader/bin/python" -c 'import duckdb; print(duckdb.__version__)')
+    curl -fsSL --retry 3 --max-time 90 "https://extensions.duckdb.org/v$version/linux_amd64/httpfs.duckdb_extension.gz" |
+        gzip -dc >"$TEST_ROOT/httpfs.duckdb_extension"
     (cd "$TEST_ROOT" && HOME="$TEST_ROOT" reader/bin/python - <<'PY'
 import duckdb
 duckdb.execute("INSTALL './httpfs.duckdb_extension'")
@@ -92,11 +101,11 @@ db = sqlite3.connect("file:/var/lib/getbible/telemetry/traffic.sqlite3?mode=ro",
 for _ in range(45):
     found = {i for i, in db.execute("SELECT request_id FROM requests WHERE edge_json IS NOT NULL")}
     if ids <= found:
-        print("Verified",len(ids),"measured requests committed in 3.8.0.")
+        print("Verified",len(ids),"measured requests committed by the legacy collector.")
         break
     time.sleep(1)
 else:
-    print("Missing 3.8.0 origins",len(ids-found))
+    print("Missing legacy origins",len(ids-found))
     sys.exit(1)
 ' < "$TEST_ROOT/baseline.json" >&3
 }
@@ -113,7 +122,7 @@ rustfs_ready() {
 }
 
 rustfs_cutover() {
-    printf 'Snapshotting stopped 3.8.0 data and starting isolated RustFS.\n' >&3
+    printf 'Snapshotting stopped baseline data and starting isolated RustFS.\n' >&3
     # Keep a pristine copy. The disposable working set retains its original
     # filesystem identities so that 3.x cursors still identify overlapping logs.
     mkdir "$TEST_ROOT/before"
@@ -147,7 +156,7 @@ rustfs_cutover() {
 }
 
 rustfs_reader() {
-    HOME="$TEST_ROOT" AWS_ENDPOINT_URL="$S3_URL" S3_BUCKET="$S3_BUCKET" S3_PREFIX="$S3_PREFIX" \
+    GB_PRIOR_LOGS="${prior_logs:?}" HOME="$TEST_ROOT" AWS_ENDPOINT_URL="$S3_URL" S3_BUCKET="$S3_BUCKET" S3_PREFIX="$S3_PREFIX" \
         AWS_ACCESS_KEY_ID="$(<"$TEST_ROOT/read.key")" AWS_SECRET_ACCESS_KEY="$(<"$TEST_ROOT/read.secret")" \
         GB_TEST_TOKEN="${released_token:?}" rustfs_python "$TEST_ROOT/reader/bin/python" \
         "$ROOT/tests/integration/rustfs_reader.py" "$TEST_ROOT" "$1" >&3
@@ -207,6 +216,6 @@ rustfs_acceptance() {
     rustfs_tools
     extract_deployment_files "$BASE_IMAGE" "$TEST_ROOT/candidate"
     cmp "$ROOT/compose.yaml" "$TEST_ROOT/candidate/compose.yaml"
-    printf 'Deploying the pinned 3.8.0 baseline with isolated data.\n' >&3
+    printf 'Deploying the latest published baseline with isolated data.\n' >&3
     upgrade_released_image "$GETBIBLE_TEST_PREVIOUS_IMAGE"
 }

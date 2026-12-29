@@ -57,9 +57,15 @@ jobs:
           version="$(python3 -c 'from pathlib import Path; print(Path("VERSION").read_text().strip())')"
           printf 'build=true\nimage_version=%s\nnumbered_version=%s\n' "$version" "$version" >> "$GITHUB_OUTPUT"
 
+  manager-build:
+    name: Build native manager package
+    needs: plan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/debian-build.yml
+
   manager-package:
     name: Test native manager package
-    needs: plan
+    needs: [plan, manager-build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.build == 'true'
     uses: ./.github/workflows/debian-package.yml
 
@@ -113,8 +119,6 @@ jobs:
     permissions:
       contents: read
       packages: read
-    env:
-      GETBIBLE_TEST_PREVIOUS_IMAGE: ghcr.io/getbible/api:3.6.0
     steps:
       - uses: actions/checkout@v7
         with:
@@ -155,11 +159,10 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Pull the previous stable image for upgrade acceptance
+      - name: Resolve the latest published API image for this job
         run: |
-          baseline="${GETBIBLE_TEST_PREVIOUS_IMAGE%:*}@sha256:3e75a5db338222e5375924cedd5a94c2e8fb186dfbadfd7a08458925c09ff545"
-          docker pull "$baseline"
-          docker tag "$baseline" "$GETBIBLE_TEST_PREVIOUS_IMAGE"
+          baseline="$(bash tests/integration/previous-image.sh)"
+          echo "GETBIBLE_TEST_PREVIOUS_IMAGE=$baseline" >> "$GITHUB_ENV"
       - name: Real systemd, offline deployment, HAProxy, token access and recreation
         shell: bash
         run: tests/integration/docker.sh 2>&1 | tee "$RUNNER_TEMP/image-acceptance.log"

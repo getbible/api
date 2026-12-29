@@ -2,24 +2,52 @@
 # Sourced by docker.sh. Run both releases with the operator's original Compose
 # files and the same mounts, then leave the fresh-install acceptance isolated.
 
-# Record the actual stopped 3.x database and any committed WAL bytes. A 4.x
-# startup may read these only during an explicit, independently selected import.
+# Retain a genuine 3.x collector's database and WAL. When the baseline already
+# ships logs, seed separate legacy inputs before its first boot in the RustFS
+# suite only. All measured baseline traffic then remains in the live queue.
 released_history() {
-    container /usr/bin/python3 - "$1" <<'PY'
+    local schema=""
+    local -a python=(container /usr/bin/python3)
+    if [[ "$1" == seed ]]; then
+        [[ "$prior_logs" == shipper && "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]
+        schema="$(python3 -IB -c 'import sys; sys.path.insert(0,sys.argv[1]); from test_backfill import SCHEMA; print(SCHEMA)' "$ROOT/tests/python")"
+        python=(compose run --rm --no-deps -T --entrypoint /usr/bin/python3 getbible)
+    fi
+    "${python[@]}" -IB - "$1" "$prior_logs" "${GETBIBLE_TEST_RUSTFS:-}" "$schema" <<'PY'
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
 
+phase, prior, rustfs, schema = sys.argv[1:]
 root = Path("/var/lib/getbible")
+db = root / "telemetry/traffic.sqlite3"
 snapshot = root / "state/upgrade-traffic.json"
 archive = Path("/var/log/getbible/static.example.test/archive/access.log-old.spool")
-if sys.argv[1] == "before":
+if phase == "seed":
+    import sqlite3
+    db.parent.mkdir()
+    db.with_suffix(".collector.lock").touch(exist_ok=False)
+    snapshot.parent.mkdir()
+    archive.parent.mkdir(parents=True)
+    edge = dict(time=1699999999, status=200, request_id="feedface" * 4)
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.executescript(schema)
+        conn.execute("PRAGMA user_version=1")
+        conn.execute("""INSERT INTO requests
+            (id, endpoint, request_id, stamp, method, path, query, version, status, duration_ms,
+             bytes, remote_addr, token_id, auth, cache, translation, book, reference, search,
+             operation, user_agent, edge_json)
+            VALUES(1,'static.example.test',?,?,'GET','/v2/test/1/1.json','','v2',200,1,100,
+                   '192.0.2.1','','','','test','1','','','static','fixture',?)""",
+            (edge["request_id"], edge["time"], json.dumps(edge)))
+    conn.close()
+elif phase == "before" and prior == "telemetry":
     subprocess.run(["systemctl", "stop", "getbible-logrotate.timer", "getbible-logrotate.service",
                     "getbible-telemetry.service"], check=True)
     archive.parent.mkdir(exist_ok=True)
-    archive.write_text(json.dumps(dict(time=1700000000, status=200, request_id="deadbeef" * 4)) + "\n")
     # Persist a dashboard vhost just as an enabled legacy installation would.
     nginx = Path("/etc/nginx")
     route = nginx / "sites-available/getbible-dashboard.conf"
@@ -31,12 +59,19 @@ else:
     for unit in ("getbible-dashboard.service", "getbible-admin.service", "getbible-telemetry.service",
                  "getbible-logrotate.timer", "getbible-backfill.service"):
         assert subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode, unit
+    if prior == "shipper" and rustfs != "1":
+        assert not db.exists() and not archive.exists()
+        sys.exit(0)
 
-db = root / "telemetry/traffic.sqlite3"
+record = phase == "seed" or (phase == "before" and prior == "telemetry")
+if record:
+    with archive.open("x") as out:
+        out.write(json.dumps(dict(time=1700000000, status=200, request_id="deadbeef" * 4)) + "\n")
 assert db.stat().st_size > 0
+assert archive.stat().st_size > 0
 files = (db, Path(str(db) + "-wal"), archive)
 hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_file()}
-if sys.argv[1] == "before":
+if record:
     snapshot.write_text(json.dumps(hashes))
 else:
     assert json.loads(snapshot.read_text()) == hashes, "legacy history changed"
@@ -81,7 +116,7 @@ released_domain_state() {
 
 upgrade_released_image() {
     local prior=$1 candidate_repo=$GETBIBLE_IMAGE_REPOSITORY candidate_tag=$GETBIBLE_IMAGE_TAG
-    local prior_version candidate_version old_manager command diagnostic kind released_token
+    local prior_version candidate_version prior_logs old_manager command diagnostic kind released_token
     local -x GETBIBLE_DATA_ROOT="$TEST_ROOT/upgrade-data" GETBIBLE_IMAGE_REPOSITORY GETBIBLE_IMAGE_TAG
     # The extracted production .env warms KJV. This deployment serves the test corpus.
     local -x GETBIBLE_QUERY_WARM_TRANSLATIONS=test GETBIBLE_SEARCH_WARM_TRANSLATIONS=test
@@ -92,7 +127,21 @@ upgrade_released_image() {
     DEPLOYMENT_ENV="$TEST_ROOT/released/.env"
     GETBIBLE_IMAGE_REPOSITORY="${prior%:*}"
     GETBIBLE_IMAGE_TAG="${prior##*:}"
+    candidate_version="$(docker run --rm --network=none --entrypoint /usr/bin/getbible-api "$BASE_IMAGE" --version)"
+    dpkg --compare-versions "$candidate_version" ge "$GETBIBLE_IMAGE_TAG"
     compose config --quiet
+    if [[ -f "$TEST_ROOT/released/systemd/getbible-shipper.service.tmpl" ]]; then
+        prior_logs=shipper
+        if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
+            printf 'Seeding separate legacy history before the shipping baseline starts.\n' >&3
+            released_history seed
+        fi
+    elif [[ -f "$TEST_ROOT/released/systemd/getbible-telemetry.service.tmpl" ]]; then
+        prior_logs=telemetry
+    else
+        printf 'Unsupported baseline log service.\n' >&2
+        return 1
+    fi
     compose up -d --wait --wait-timeout 240
     CONTAINER="$(compose ps -q getbible)"
     prior_version="$(container getbible --version)"
@@ -136,7 +185,7 @@ ENV
     released_domain_state > "$TEST_ROOT/released-state"
     if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
         rustfs_traffic baseline
-        rustfs_wait_for_history
+        if [[ "$prior_logs" == telemetry ]]; then rustfs_wait_for_history; fi
     fi
     released_history before
     old_manager="$(container sed -n 's/^ExecStart=\([^ ]*\) infrastructure-prepare .*/\1/p' /etc/systemd/system/getbible-prepare.service)"
@@ -152,8 +201,6 @@ ENV
     if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
         rustfs_cutover
     fi
-    candidate_version="$(docker run --rm --network=none --entrypoint /usr/bin/getbible-api "$BASE_IMAGE" --version)"
-    dpkg --compare-versions "$candidate_version" gt "$prior_version"
     compose up -d --wait --wait-timeout 240
     CONTAINER="$(compose ps -q getbible)"
     wait_image_update "$candidate_version"
@@ -175,5 +222,9 @@ ENV
         rustfs_exercise
     fi
     compose down --timeout 120
-    printf 'Verified populated %s -> %s package-backed image migration.\n' "$prior_version" "$candidate_version"
+    if [[ "$prior_version" == "$candidate_version" ]]; then
+        printf 'Verified populated image recreation at version %s.\n' "$candidate_version"
+    else
+        printf 'Verified populated %s -> %s package-backed image migration.\n' "$prior_version" "$candidate_version"
+    fi
 }

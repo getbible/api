@@ -35,6 +35,11 @@ args = sys.argv[1:]
 with open(os.environ['TEST_RELEASE_EVENTS'], 'a') as stream:
     stream.write(json.dumps([client, *args]) + '\\n')
 if client == 'docker':
+    if args[0] == 'pull' or args[0] == 'tag':
+        sys.exit(0)
+    if args[:2] == ['image', 'inspect']:
+        print(os.environ['TEST_RELEASE_METADATA'])
+        sys.exit(0)
     if args[:3] == ['buildx', 'imagetools', 'inspect']:
         mode = 'CANDIDATE' if '@sha256:' in args[-1] else 'EXISTING'
         print(os.environ.get('TEST_RELEASE_' + mode, '{"schemaVersion":2,"manifests":[]}'))
@@ -147,6 +152,34 @@ class DockerReleaseTest(unittest.TestCase):
         published = [event[event.index("-t") + 1] for event in events
                      if event[:4] == ["docker", "buildx", "imagetools", "create"]]
         return result, events, published
+
+    def test_upgrade_tracks_latest_and_aliases_the_inspected_image_id(self):
+        helper = ROOT / 'tests/integration/previous-image.sh'
+        image = 'ghcr.io/getbible/api'
+        for version in ('3.9.9', '4.1.0', '5.0.0', '', 'latest'):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                location = Path(directory)
+                docker = location / 'docker'
+                docker.write_text(FAKE_CLIENT)
+                docker.chmod(0o755)
+                events = location / 'events'
+                labels = {'org.opencontainers.image.version': version, 'org.opencontainers.image.revision': 'b' * 40}
+                meta = {'Config': {'Labels': labels}, 'Id': 'sha256:' + 'a' * 64,
+                        'RepoDigests': [image + '@' + CANDIDATE_DIGEST]}
+                env = dict(os.environ, PATH=f"{location}:{os.environ['PATH']}", TEST_RELEASE_EVENTS=str(events),
+                           TEST_RELEASE_METADATA=json.dumps([meta]))
+                run = subprocess.run(['bash', str(helper)], text=True, env=env, capture_output=True)
+                calls = [json.loads(line) for line in events.read_text().splitlines()]
+                self.assertEqual(calls[:2], [['docker', 'pull', '--quiet', image + ':latest'],
+                                             ['docker', 'image', 'inspect', image + ':latest']])
+                if version in ('', 'latest'):
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertEqual(len(calls), 2)
+                    continue
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout.strip(), 'getbible-ci-baseline:' + version)
+                self.assertIn(CANDIDATE_DIGEST, run.stderr)
+                self.assertEqual(calls[2:], [['docker', 'tag', meta['Id'], run.stdout.strip()]])
 
     def test_workflow_builds_only_on_main_push_and_requires_merge_gate(self):
         workflow = WORKFLOW.read_text()

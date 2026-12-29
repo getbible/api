@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compare archived 3.8.0 and candidate workers on a local synthetic corpus.
+"""Compare base and candidate workers on a local synthetic corpus.
 
 Run on Linux with the project's locked query, search and MCP requirements:
-    python tests/compatibility/runtime_contract.py [--candidate COMMIT] [--corpus DIR]
+    python tests/compatibility/runtime_contract.py [--base REF] [--candidate COMMIT] [--corpus DIR]
 
+The default base is the local origin/main ref. CI supplies the event's base.
 The default candidate is a private Git snapshot of the current working tree's
 runtime files. No branch, checkout or real index changes. The measured round
 trip is through the in-process WSGI/ASGI clients, excluding nginx and the
@@ -36,7 +37,6 @@ import time
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-BASE = "d70ecbc90444239c17395d07ff722486773948c9"
 APPS = ["src/apps/" + kind for kind in ("common", "query", "search", "mcp")]
 FIXTURES = "tests/python/fixtures/repository"
 FILES = ["VERSION", *APPS, FIXTURES]
@@ -46,7 +46,8 @@ def git(*args, env=None):
     return subprocess.check_output(["git", *args], cwd=ROOT, env=env)
 
 
-def archives(tmp, candidate, corpus):
+def archives(tmp, base, candidate, corpus):
+    base = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").strip().decode()
     env = dict(os.environ)
     if candidate is None:
         objects = tmp / "objects"
@@ -54,10 +55,10 @@ def archives(tmp, candidate, corpus):
         repo_objects = ROOT / os.fsdecode(git("rev-parse", "--git-path", "objects").strip())
         env.update(GIT_INDEX_FILE=str(tmp / "index"), GIT_OBJECT_DIRECTORY=str(objects),
                    GIT_ALTERNATE_OBJECT_DIRECTORIES=str(repo_objects.resolve()))
-        git("read-tree", BASE, env=env)
+        git("read-tree", base, env=env)
         git("add", "-A", "--", *FILES, env=env)
         candidate = git("write-tree", env=env).strip().decode()
-    for label, revision in (("base", BASE), ("candidate", candidate)):
+    for label, revision in (("base", base), ("candidate", candidate)):
         root = tmp / label
         root.mkdir()
         snapshot = git("archive", "--format=tar", revision, "--", *FILES, env=env)
@@ -263,7 +264,6 @@ async def worker(samples):
     from getbible_query_api.app import create_app as query
     from getbible_search_api.app import create_app as search
 
-    assert version("getbible") == "3.1.1" and version("getbible-mcp") == "2.2.0"
     results = {}
     for kind, factory in (("query", query), ("search", search)):
         for api in ("v2", "v3"):
@@ -276,7 +276,12 @@ async def worker(samples):
 def run(args):
     with tempfile.TemporaryDirectory(prefix="getbible-ab-") as directory:
         tmp = Path(directory)
-        archives(tmp, args.candidate, args.corpus)
+        archives(tmp, args.base, args.candidate, args.corpus)
+        # Both archived workers use the same candidate dependencies so this
+        # comparison isolates changes to the repository's runtime code.
+        requirements = (tmp / "candidate/src/apps/mcp/requirements.txt").read_text().splitlines()
+        for package in ("getbible", "getbible-mcp"):
+            assert f"{package}=={version(package)}" in requirements, f"Install the candidate's {package} pin"
         reports = {"base": [], "candidate": []}
         for index, label in enumerate(("base", "candidate", "candidate", "base")):
             root = tmp / label
@@ -303,7 +308,8 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", help="Git tree or commit to compare with 3.8.0")
+    parser.add_argument("--base", default="origin/main", help="Base Git commit or ref (default: origin/main)")
+    parser.add_argument("--candidate", help="Git tree or commit to compare with the base")
     parser.add_argument("--corpus", type=Path, help="Optional local KJV chapters and captured query responses")
     parser.add_argument("--samples", type=int, default=200, help="warm requests per mode and worker per pass")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)

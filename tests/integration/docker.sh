@@ -155,11 +155,13 @@ extract_deployment_files() (
     trap 'docker rm "$template" >/dev/null' EXIT
     docker cp "$template:/usr/share/getbible/api/compose.yaml" "$directory/compose.yaml"
     docker cp "$template:/usr/share/getbible/api/.env.example" "$directory/.env"
+    docker cp "$template:/usr/share/getbible/api/src/systemd" "$directory/systemd"
 )
 
 BASE_IMAGE="$GETBIBLE_IMAGE_REPOSITORY:$GETBIBLE_IMAGE_TAG"
 if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
-    [[ "${GB_CI_DISPOSABLE_HOST:-}" == 1 && "$GETBIBLE_TEST_PREVIOUS_IMAGE" == ghcr.io/getbible/api:3.8.0 ]]
+    [[ "${GB_CI_DISPOSABLE_HOST:-}" == 1 ]]
+    [[ "${GETBIBLE_TEST_PREVIOUS_IMAGE:-}" =~ ^(getbible-ci-baseline|ghcr\.io/getbible/api):[0-9]+\.[0-9]+\.[0-9]+$ ]]
     # Only explicit aggregate results go to Actions. Even the error trap,
     # Compose diagnostics and journal go to the disposable test directory.
     exec 3>&1 >"$TEST_ROOT/private.log" 2>&1
