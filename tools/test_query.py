@@ -75,6 +75,18 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(("legacy_request", "def", 2.25), result[1][:3])
             self.assertEqual(("origin", "example.test", None, 1, 1, 0), db.execute(DAILY).fetchone()[1:])
 
+    def test_same_journal_cursor_deduplicates_per_origin_without_hiding_raw_history(self):
+        live = self.event("runtime", event="service_journal", cursor="s=abc;i=42")
+        legacy = self.event("legacy_event", event="service_journal", record_key="journal:s=abc;i=42")
+        old = self.write("backfill/job/a.parquet", [legacy, self.event("legacy_event", record_key="other")])
+        new = self.write("live/a.parquet", [live, live])
+        other = self.write("live/a.parquet", [live], "second")
+        with duckdb.connect() as db:
+            register(db, old, new, other)
+            self.assertEqual((5,), db.execute("SELECT count(*) FROM events").fetchone())
+            self.assertEqual([("origin", "legacy_event"), ("second", "runtime")],
+                             db.execute("SELECT source_id, source FROM journal_events ORDER BY 1").fetchall())
+
     def test_malformed_fields_and_fallback_timestamps_keep_complete_records(self):
         records = [
             self.event(event="unstructured_log", message="nginx diagnostic", status=504),

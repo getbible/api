@@ -21,6 +21,10 @@ from .settings import numeric_setting
 from .shipper import _snapshot
 
 
+class JournalGap(ValueError):
+    """A saved position is no longer present. Never silently reset it."""
+
+
 class Monitor:
     def __init__(self, root, logs, env=None, notify="/usr/local/lib/getbible/getbible-notify"):
         self.root = Path(root)
@@ -36,6 +40,7 @@ class Monitor:
         self.metrics = MetricsSampler(disks=[str(logs), str(self.root)])
         self.instance = uuid.uuid4().hex
         self.next_sample = 0
+        self.journal_state = {"healthy": False, "error": "no_sample"}
         defaults = dict(ALERT_COOLDOWN_SECONDS=900, ALERT_REMINDER_SECONDS=86400,
                         ALERT_HOLD_SECONDS=60, ALERT_SYNC_GRACE_SECONDS=3600,
                         ALERT_CPU_PERCENT=95, ALERT_MEMORY_PERCENT=90,
@@ -51,9 +56,19 @@ class Monitor:
             return {}
 
     def __call__(self, status):
-        if time.monotonic() < self.next_sample:
+        sample_due = time.monotonic() >= self.next_sample
+        if sample_due:
+            self.next_sample = time.monotonic() + 5
+            self.collect_journal()
+        status["journal"] = self.journal_state
+        status["delivery_healthy"] = status["healthy"]
+        problems = {"delivery": status["errors"]} if status["errors"] else {}
+        if not self.journal_state["healthy"]:
+            problems["journal"] = self.journal_state["error"]
+            status["errors"] = [*status["errors"], self.journal_state["error"]]
+            status["healthy"] = False
+        if not sample_due:
             return
-        self.next_sample = time.monotonic() + 5
         try:
             sample = self.metrics.sample()
             sample["services"] = self.inspector.current(grace_seconds=self.alert_settings["ALERT_SYNC_GRACE_SECONDS"])
@@ -64,24 +79,35 @@ class Monitor:
                          retained_archive_bytes=status["legacy_bytes"], consumed_rotated_bytes=0,
                          spool_max_bytes=self.spool_max_bytes, collector_instance=self.instance,
                          committed_bytes=status["uploaded_bytes"], compressed_pending_bytes=0,
-                         committed_records=status["uploaded_files"], problems={"delivery": status["errors"]} if status["errors"] else {})
+                         committed_records=status["uploaded_files"], problems=problems)
             self.health(sample, spool)
             self.capacity.observe(sample, spool)
             self.app.mkdir(mode=0o750, parents=True, exist_ok=True)
             emit_event("metrics", dict(sample, delivery=status), path=str(self.app / "metrics.log"))
-            self.journal()
         except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
             print("Operational sampling failed:", type(exc).__name__, file=sys.stderr, flush=True)
 
+    def collect_journal(self, executable="/usr/bin/journalctl"):
+        try:
+            self.app.mkdir(mode=0o750, parents=True, exist_ok=True)
+            records = self.journal(executable)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+            error = "journal_cursor_gap" if isinstance(exc, JournalGap) else "journal_collection_failed"
+            self.journal_state = dict(healthy=False, error=error, sampled_at=time.time(),
+                                      failures=self.journal_state.get("failures", 0) + 1)
+        else:
+            self.journal_state = dict(healthy=True, records=records, failures=0, sampled_at=time.time())
+
     def journal(self, executable: str = "/usr/bin/journalctl") -> int:
-        """Read bounded getBible service events using a durable journal cursor."""
-        if not os.access(executable, os.X_OK):
-            return 0
+        """Commit a bounded batch only after a clean exit or a deliberate read limit."""
         previous = self._load("journal")
+        cursor = previous.get("cursor")
         args = [executable, "--no-pager", "--output=json", "--all", "--unit=getbible-*",
                 "--output-fields=MESSAGE,_SYSTEMD_UNIT,PRIORITY,_BOOT_ID,_PID"]
-        if previous.get("cursor"):
-            args += ["--after-cursor", previous["cursor"]]
+        if cursor:
+            # --after-cursor may seek past a vacuumed position without a warning.
+            # Read the checkpoint itself first and require an exact match.
+            args += ["--cursor", cursor]
         elif previous.get("stamp"):
             args += ["--since", "@" + str(int(previous["stamp"]))]
         proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -91,29 +117,37 @@ class Monitor:
         deadline = time.monotonic() + 2
         try:
             assert proc.stdout is not None
-            while len(entries) < self.batch_size and size < self.journal_budget and time.monotonic() < deadline:
+            while len(entries) < self.batch_size and size < self.journal_budget:
                 ready, _, _ = select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))
-                if not ready:
-                    break
+                if not ready or time.monotonic() >= deadline:
+                    if entries:
+                        break
+                    raise subprocess.TimeoutExpired(executable, 2)
                 data = os.read(proc.stdout.fileno(), 65536)
                 if not data:
+                    # poll() can still return None after EOF. Wait for the actual exit.
+                    if proc.wait(timeout=2) or pending:
+                        raise OSError("Journal read failed")
+                    if cursor:
+                        raise JournalGap("Journal checkpoint unavailable")
                     break
                 pending.extend(data)
-                if len(pending) > self.max_line_bytes:
-                    if entries:
-                        break  # Commit earlier entries before reporting the blocked cursor.
-                    raise ValueError("Oversize service journal entry")
                 while b"\n" in pending and len(entries) < self.batch_size and size < self.journal_budget:
-                    line, _, rest = pending.partition(b"\n")
-                    pending = bytearray(rest)
-                    size += len(line)
-                    try:
-                        entry = json.loads(line)
-                        if isinstance(entry, dict) and "__CURSOR" in entry:
-                            entries.append(entry)
-                    except (ValueError, UnicodeError):
+                    line, _, pending = pending.partition(b"\n")
+                    if len(line) > self.max_line_bytes:
+                        raise ValueError("Oversize service journal entry")
+                    entry = json.loads(line)
+                    if not isinstance(entry, dict) or not entry.get("__CURSOR"):
+                        raise ValueError("Journal entry missing cursor")
+                    if cursor:
+                        if entry["__CURSOR"] != cursor:
+                            raise JournalGap("Journal checkpoint unavailable")
+                        cursor = None
                         continue
-            status = proc.poll()
+                    size += len(line)
+                    entries.append(entry)
+                if len(pending) > self.max_line_bytes:
+                    raise ValueError("Oversize service journal entry")
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -139,8 +173,6 @@ class Monitor:
                 stream.flush()
                 os.fsync(stream.fileno())
             _snapshot(self.root / "journal.json", {"cursor": entries[-1]["__CURSOR"], "stamp": stamp}, durable=True)
-        elif status not in (0, None) and previous.get("cursor"):
-            _snapshot(self.root / "journal.json", {"stamp": previous.get("stamp", 0)}, durable=True)
         return len(entries)
 
     def _notify(self, level: str, title: str, body: str) -> None:
@@ -182,8 +214,12 @@ class Monitor:
             "memory_pressure": (pressure.get("avg10"), self.alert_settings["ALERT_MEMORY_PRESSURE_PERCENT"], "Memory pressure is stalling work; inspect caches and concurrency."),
             "disk": (disk, self.alert_settings["ALERT_DISK_PERCENT"] / 100, "The data filesystem exceeds its usage threshold."),
             "telemetry_spool": (usage, allowance, details),
-            "rustfs_delivery": (int(bool(state["problems"])) if "problems" in state else None, 1,
+            "rustfs_delivery": (int(bool(state["problems"].get("delivery"))) if "problems" in state else None, 1,
                                 "Log uploads are impaired. Inspect getbible logs status and free space."),
+            "journal_collection": (int("journal" in state["problems"]) if "problems" in state else None, 1,
+                                   "Service journal collection failed. Inspect getbible logs status and the saved cursor."),
+            "rustfs_oldest": (state.get("oldest_pending_age_seconds") or 0 if usage is not None else None, 300,
+                              "A log segment has been pending for five minutes. Inspect the oldest queued file."),
         }
         services = sample.get("services", {})
         fresh_services = services.get("available") and 0 <= now - services.get("sampled_at", now) <= 90

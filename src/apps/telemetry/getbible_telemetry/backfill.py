@@ -6,6 +6,7 @@ import fcntl
 import gzip
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -13,10 +14,11 @@ import stat
 import threading
 import time
 
+from . import legacy_wal
 from .redaction import event_line, redact
 from .parquet import encode
 from .shipper import _legacy_signature, _snapshot
-from .spools import inspect_spool, legacy_archive
+from .spools import LIVE, inspect_spool, legacy_archive
 
 MIB = 1024 ** 2
 TABLES = {'requests': 'legacy_request', 'events': 'legacy_event',
@@ -52,6 +54,23 @@ def _history_line(table, row):
     return (json.dumps(obj, allow_nan=False, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
 
 
+def _retention_archive(db):
+    # 3.x folds retention entries older than the last 1,000 into this
+    # aggregate. "events" counts retention reports, "diagnostics" lost logs.
+    row = db.execute("SELECT value FROM metadata WHERE key='retention_archive'").fetchone()
+    if row is None:
+        return None
+    value = json.loads(row[0])
+    counts = ("events", "requests", "diagnostics", "metrics")
+    bounds = ("first_stamp", "last_stamp")
+    if (not isinstance(value, dict)
+            or any(type(value.get(k)) is not int or value[k] < 0 for k in counts)
+            or any(k not in value or (value[k] is not None and
+                   (type(value[k]) not in (int, float) or not math.isfinite(value[k]))) for k in bounds)):
+        raise RuntimeError("Invalid historical retention summary")
+    return {k: value[k] for k in counts + bounds}
+
+
 class Backfill:
     """One acknowledged checkpoint per part. A crash replays the same conditional PUT."""
 
@@ -65,9 +84,11 @@ class Backfill:
         self.rate, self.batch = rate*MIB, batch
         self.status = self.directory / 'status.json'
         self.total = {}
+        self.unknown_files = 0
 
     def _report(self, state, **details):
-        _snapshot(self.status, dict(self.total, heartbeat=time.time(), state=state, **details), durable=True)
+        _snapshot(self.status, dict(self.total, heartbeat=time.time(), state=state,
+                                   unknown_files=self.unknown_files, **details), durable=True)
         self._heartbeat = time.monotonic()
 
     def _stop(self, _number, _frame):
@@ -96,6 +117,7 @@ class Backfill:
         self._began = time.monotonic()
 
     def _archives(self):
+        self.unknown_files = 0
         for domain in sorted(self.logs.iterdir()):
             folder = domain / 'archive'
             if domain.is_symlink() or folder.is_symlink():
@@ -105,6 +127,8 @@ class Backfill:
             for path in sorted(folder.iterdir()):
                 if legacy_archive(path.name):
                     yield path
+                elif not LIVE.fullmatch(path.name):
+                    self.unknown_files += 1
 
     def _inventory(self):
         # Preserve the original source set across process restarts.
@@ -119,14 +143,6 @@ class Backfill:
             if not shm.is_file() or shm.is_symlink() or not shm.stat().st_size:
                 raise RuntimeError("Nonempty legacy WAL requires its original shared-memory file")
             inputs["wal"] = _signature(wal)
-            with wal.open("rb") as stream:
-                header = stream.read(32)
-            page = int.from_bytes(header[8:12], 'big')
-            if (len(header) != 32 or int.from_bytes(header[:4], 'big') not in (0x377f0682, 0x377f0683)
-                    or int.from_bytes(header[4:8], 'big') != 3007000
-                    or not 512 <= page <= 65536 or page & (page - 1)
-                    or (inputs["wal"][0] - 32) % (24 + page)):
-                raise RuntimeError("Malformed legacy WAL. Restore a complete snapshot")
         return inputs
 
     @staticmethod
@@ -153,6 +169,15 @@ class Backfill:
     def _seal_inputs(self, source_list, cutover):
         initial = self._inventory()
         self._check_cutover(initial, cutover)
+        if "database" in initial:
+            self._began, self._cost = time.monotonic(), 0
+
+            def progress(amount):
+                self._check("wal")
+                self._pace(amount, "wal")
+
+            self._wal_index = legacy_wal.validate(self._source("wal"), self._source("shm"),
+                                                  "wal" in initial, progress)
         if source_list.exists():
             if initial != json.loads(source_list.read_text()):
                 raise RuntimeError('Legacy source set changed')
@@ -251,7 +276,8 @@ class Backfill:
             self._pace(max(lookup_bytes, len(raw)), label)
             record = json.loads(item)["record"]
             req = record.get("request_id")
-            if req and (kind == "edge" or (kind == "runtime" and record.get("event") == "request")):
+            request = req and (kind == "edge" or (kind == "runtime" and record.get("event") == "request"))
+            if request:
                 column = "edge_json" if kind == "edge" else "runtime_json"
                 old = db.execute(f"SELECT {column} FROM requests WHERE endpoint=? AND request_id=?",
                                  (endpoint, str(req))).fetchone()
@@ -260,7 +286,18 @@ class Backfill:
                 old = db.execute("SELECT payload FROM events WHERE record_key=?", (key,)).fetchone()
             if old and old[0]:
                 try:
-                    return redact(json.loads(old[0])) == record
+                    saved = redact(json.loads(old[0]))
+                    if saved == record:
+                        return True
+                    if not request and record.get("event") == "unstructured_log":
+                        # Only after an exact hash match on endpoint, logical
+                        # file, byte offset and raw line: reproduce the old
+                        # collector's fallback envelope, including CR handling.
+                        return saved == redact({
+                            "event": "unstructured_log", "message": raw.decode("utf-8", "replace").rstrip("\n"),
+                            "source": kind, "level": "ERROR" if kind == "diagnostic" else "WARNING",
+                            "malformed": kind != "diagnostic",
+                        })
                 except ValueError:
                     pass
             return False
@@ -308,6 +345,13 @@ class Backfill:
             db.execute('BEGIN')
             if db.execute('PRAGMA user_version').fetchone()[0] not in (1, 2, 3):
                 raise RuntimeError('Unsupported historical schema')
+            if self._wal_index and self._wal_index.frames:
+                if (legacy_wal.read_index(self._source("shm")) != self._wal_index
+                        or db.execute("PRAGMA page_count").fetchone()[0] != self._wal_index.pages):
+                    raise RuntimeError("SQLite recovered a different legacy snapshot")
+            summary = _retention_archive(db)
+            if summary is not None:
+                self.total["retention_archive"] = summary
             for table in TABLES:
                 first = db.execute(f'SELECT id FROM {table} ORDER BY id LIMIT 1').fetchone()
                 if first and first[0] <= 0:
@@ -365,6 +409,7 @@ class Backfill:
         if receipt['destination'] != self.work.name or receipt['totals']['job'] != self.job:
             raise RuntimeError('Unexpected historical delivery receipt')
         self.total = receipt['totals']
+        self.unknown_files = receipt.get('unknown_files', 0)
         if receipt.get('cleared'):
             self._report('complete')
             return
@@ -454,7 +499,8 @@ class Backfill:
                 manifest = json.dumps({'schema': 1, **self.total, 'inventory': _hash(initial)},
                                       sort_keys=True).encode() + b'\n'
                 key = self.client.put_once(f'backfill/{self.job}/_complete.json', manifest)
-                delivery = dict(destination=target, key=key, totals=self.total, files=plan)
+                delivery = dict(destination=target, key=key, totals=self.total, files=plan,
+                                unknown_files=self.unknown_files)
                 # No source deletion before the destination-specific ACK is durable.
                 _snapshot(receipt, delivery, durable=True)
                 self._finish_move(delivery)

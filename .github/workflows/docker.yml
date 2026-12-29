@@ -97,7 +97,7 @@ jobs:
           VDM_PACKAGES_TOKEN: ${{ secrets.VDM_PACKAGES_TOKEN }}
         run: scripts/publish-deb.sh dist/*.deb
       - name: Attest the DEB served by both suites
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        uses: actions/attest@v4
         with:
           subject-path: ${{ steps.publish.outputs.path }}
           create-storage-record: false

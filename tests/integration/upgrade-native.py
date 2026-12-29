@@ -15,7 +15,7 @@ MANAGER = "/usr/bin/getbible-api"
 QUERY = "runtime/query.package.example.test/v2"
 SEARCH = "runtime/search.package.example.test/v2"
 DB = VAR / "telemetry/traffic.sqlite3"
-ARCHIVE = Path("/var/log/getbible/package.example.test/archive/access.log-old.spool")
+ARCHIVE = Path("/var/log/getbible/package.example.test/archive/access.log-20240906-120102-1725624062000000000.spool")
 
 
 def plan():

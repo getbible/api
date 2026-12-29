@@ -25,6 +25,25 @@ failures preserve the affected segment. Delivery can lag during outages.
 New and older files share the queue. The rotation interval is a target.
 Local queue alerts never authorize discarding unacknowledged events.
 
+Each normal runtime event uses one append. A leading tab (legal JSON
+whitespace) lets the reader separate the next complete event after an
+interrupted write. Check the service warning and `incomplete_appends` in
+the affected envelope. Lost bytes cannot be recreated. Invalid UTF-8 bytes
+in an otherwise structured line become replacement characters, with an
+`encoding_error` marker and ordinary field redaction.
+
+The OS journal keeps its own local retention. The shipper also exports
+redacted messages from `getbible-*` units, including retained messages on
+its first read. `live.journal` and `live.delivery_healthy` report collection
+and PUT health independently. A failed read leaves the last good cursor
+intact. A `journal_cursor_gap` requires investigation of journal retention
+and the saved `/var/lib/getbible/shipper/journal.json`. Before intentionally
+starting over, stop the shipper, preserve that checkpoint separately and
+record the gap. Restarting without the checkpoint replays retained entries
+and cannot recover vacuumed events. Deduplicate by source ID and journal
+cursor off-host with the `journal_events` view. The live worker never
+consults legacy SQLite.
+
 ## Configure RustFS
 
 Create a private bucket on RustFS. Grant the writer `s3:PutObject` only
@@ -77,6 +96,13 @@ getbible capacity
 Check that the live heartbeat advances, `healthy` is true, new traffic
 advances `last_success` and pending bytes drain. Uploaded counters cover
 the current process. A probe alone does not show that rotation works.
+Check `live.spool_failures` for counts by producer, operation and errno.
+Both workers use systemd's default system account. They need CAP_SETUID
+to take a read lease as the producer in an isolated helper. A writer that
+still has the file open prevents removal. No Docker capability needs to
+be added. Watch `live.oldest_pending_age_seconds` even while uploads
+succeed. A five-minute age or a journal failure triggers an independent
+alert after the configured hold period.
 An unconfigured or inaccessible bucket leaves data on disk. Check
 `journalctl -u getbible-shipper.service` and available disk space when
 the queue grows. A `batch_held` error means a source changed while a PUT
@@ -114,14 +140,22 @@ to pause it, then `start` to resume. Inspect
 `journalctl -u getbible-backfill.service` on failure. The importer locks the
 original collector lock, inventories closed sources and reads SQLite in
 read-only mode. A nonempty WAL requires its matching SHM on the read-only
-mount. Missing sidecars or changed inputs require investigation. Never
+mount. Before opening SQLite the importer checks the original index
+headers, salts and committed frame checksums, then compares the snapshot
+SQLite actually reads. An unreconciled commit stops the job with the
+originals intact. Missing sidecars or changed inputs require investigation. Never
 discard a WAL to force an import. Checkpoints live in
 `/var/lib/getbible/shipper-backfill` and are scoped to the source and
 destination. Preserve both state directories for retries.
 
 The job exports retained request, event, metric and retention rows and
 remaining 3.x archives. It excludes dashboard accounts and derived reporting
-tables. It skips confirmed overlaps and keeps uncertain data. It cannot
+tables. The completion manifest carries the older `retention_archive`
+counts and time bounds, when present, separately from the detailed
+retention entries. Only recognized producer rotations, including date-based
+gzip files and explicit cutover names, qualify for import and removal.
+`unknown_files` counts excluded archive entries. Review them separately.
+The importer skips confirmed overlaps and keeps uncertain data. It cannot
 recover previously pruned records absent from every source. The job writes
 a small completion manifest after every part has been acknowledged. It
 persists the acknowledgement before clearing any original and resumes
@@ -141,7 +175,9 @@ that are no longer in the primary database and are outside this import.
 
 Keys begin with `<prefix>/<source-id>/`. Live parts use
 `live/date=YYYY-MM-DD/hour=HH/`. The shipper groups small files across
-domains into one object, recording membership before sending it. It splits
+domains within one UTC rotation hour, recording membership before
+sending it. Older and newer files share bounded selection windows,
+with a turn for large files even when every PUT takes several seconds. It splits
 large files into parts with domain, source and byte offsets. Each event
 retains its own originating domain. Historical parts live under
 `backfill/<job>/`. A completion object starts with `_complete-`.

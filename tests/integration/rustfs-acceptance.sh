@@ -159,7 +159,7 @@ rustfs_summary() {
     # Never expose producer records, request bodies, keys, or service journals.
     container getbible logs status --json | jq -c '{
         live:(.live | {healthy, state, errors, active_bytes, pending_bytes, pending_files,
-                      uploaded_bytes, uploaded_files, legacy_files}),
+                      uploaded_bytes, uploaded_files, legacy_files, spool_failures, oldest_pending_age_seconds, journal}),
         backfill:(.backfill | {state, error, rows, parts, cleared_files})}' >&3
     container systemctl show getbible-shipper.service -p ActiveState -p Result -p NRestarts -p MemoryPeak >&3
 }
@@ -189,6 +189,8 @@ rustfs_wait() {
 }
 
 rustfs_exercise() {
+    container sh -c 'cat > /run/getbible/infrastructure-ci.py' < "$ROOT/tests/integration/infrastructure.py"
+    container env GB_CI_DISPOSABLE_HOST=1 /usr/bin/python3 -IB /run/getbible/infrastructure-ci.py --leases-only >&3
     container getbible logs check --json | jq -e '.acknowledged | contains("/_probe/")' >/dev/null
     rustfs_traffic live
     rustfs_summary
@@ -214,12 +216,12 @@ rustfs_exercise() {
     rustfs_reader final
     container sh -e <<'SH'
         for suffix in "" -wal -shm; do test ! -e "/var/lib/getbible/telemetry/traffic.sqlite3$suffix"; done
-        test ! -e /var/log/getbible/static.example.test/archive/access.log-old.spool
+        test ! -e /var/log/getbible/static.example.test/archive/access.log-20240906-120102-1725624062000000000.spool
         test -s /var/lib/getbible/state/image-update.conf
         test -s /srv/getbible/static.example.test/v2/test/1/1.json
 SH
     sudo test -s "$TEST_ROOT/before/state/telemetry/traffic.sqlite3"
-    sudo test -s "$TEST_ROOT/before/logs/static.example.test/archive/access.log-old.spool"
+    sudo test -s "$TEST_ROOT/before/logs/static.example.test/archive/access.log-20240906-120102-1725624062000000000.spool"
     docker rm -f "$RUSTFS_CONTAINER"
     RUSTFS_CONTAINER=""
     printf 'Verified outage buffering, independent reads, migration and acknowledged cleanup.\n' >&3
