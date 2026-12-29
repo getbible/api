@@ -18,6 +18,8 @@ def check_routes(port, phase, directory):
 
     def fetch(service, path, status=200, method="GET", headers=None, *, stable=False):
         route = f"{service} {method} {path} {status}"
+        if headers and "If-None-Match" in headers:
+            route += " conditional"
         client = HTTPConnection("127.0.0.1", port, timeout=10)
         try:
             client.request(method, path, headers={"Host": service + ".example.test", **(headers or {})})
@@ -28,7 +30,14 @@ def check_routes(port, phase, directory):
         assert response.status == status, (route, response.status)
         result = response.headers
         assert result.get("Access-Control-Allow-Origin") == "*" and result.get("X-Content-Type-Options") == "nosniff", route
-        assert not any(name.lower().startswith("x-getbible-telemetry-") for name in result), route
+        # Both releases return public operation labels on the MCP health probes.
+        labels = {name.lower(): value for name, value in result.items()
+                  if name.lower().startswith("x-getbible-telemetry-")}
+        if service == "mcp" and path in ("/healthz", "/readyz"):
+            assert labels == {"x-getbible-telemetry-endpoint-kind": "mcp",
+                              "x-getbible-telemetry-operation": "health" if path == "/healthz" else "readiness"}, route
+        else:
+            assert not labels, route
         if status in (204, 304) or method == "HEAD":
             assert not data, route
         if status >= 400:
@@ -123,9 +132,14 @@ def check_routes(port, phase, directory):
         fetch("static", prefix + "/missing.json", 404)
         query = prefix + "/test/Ge1:1"
         assert fetch("query", prefix + "/Ge1:1", 301, headers=auth)[0]["Location"] == query
-        tag = fetch("query", query, headers=auth, stable=True)[0]["ETag"]
+        response, body = fetch("query", query, headers=auth, stable=True)
+        tag = response["ETag"]
         assert tag and fetch("query", query, method="HEAD", headers=auth)[0]["ETag"] == tag
-        assert fetch("query", query, 304, headers={**auth, "If-None-Match": tag})[0]["ETag"] == tag
+        # Protected queries bypass nginx's cache. A matching validator still
+        # returns the private response, while public static documents return 304.
+        conditional, data = fetch("query", query, headers={**auth, "If-None-Match": tag})
+        assert data == body and conditional["ETag"] == tag
+        assert conditional["X-Cache-Status"] == "BYPASS" and "no-store" in conditional["Cache-Control"]
         for method, status in (("GET", 301), ("POST", 308)):
             alias, _ = fetch("search", prefix + "/beginning?limit=1", status, method)
             assert alias["Location"] == prefix + "/test/beginning?limit=1"

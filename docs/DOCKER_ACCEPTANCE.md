@@ -27,7 +27,11 @@ read access to the five input repositories.
 The pinned action sets up an isolated Git home. The test fetches only selected
 paths from the default branches via shallow, blob-filtered Git over SSH.
 No personal access token or production storage credentials are needed. Missing
-access fails the private job. There is no fallback to a live API.
+credentials trigger a clearly labelled rehearsal with generated data so the
+Docker and storage tests can still run. That job fails its final check until
+it has run with all five real repositories. Once the six secrets are set,
+re-run the failed job. A failed SSH login or missing path fails immediately.
+There is no fallback to a live API.
 
 - `getbible/v2_scripture` and `getbible/v3_scripture` supply the same selected book,
   its first chapter and book index. The fixture limits the index and translation
