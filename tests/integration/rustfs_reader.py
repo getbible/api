@@ -90,8 +90,8 @@ def reconcile(db, expected):
                 "mcp", record["mcp_method"], record["mcp_outcome"], record.get("mcp_tool")
             ), f"MCP metadata mismatch in {phase}"
     if waiting or len(seen) != len(expected):
-        missing = Counter(expected[i]["phase"] for i in expected.keys() - seen)
-        raise Pending(f"Missing origins by phase {dict(missing)}, awaiting MCP metadata for {waiting}")
+        missing = Counter((expected[i]["phase"], expected[i]["endpoint"]) for i in expected.keys() - seen)
+        raise Pending(f"Missing origins by phase and test domain {dict(missing)}, awaiting MCP metadata for {waiting}")
     return len(imported)
 
 
@@ -107,7 +107,7 @@ def inspect(db, s3, bucket, prefix, keys, expected, live_only):
     assert len(keys) == len(probes) + len(manifests) + len(files), "Unexpected object format"
     assert not live_only or not history, "Backfill started without operator approval"
     if not probes or not files or (not live_only and not manifests):
-        raise Pending("Waiting for RustFS probe, event objects or completion manifest")
+        raise Pending(f"Waiting for delivery. Probes {len(probes)}, Parquet files {len(files)}, manifests {len(manifests)}")
     assert control(probes[0]) == {"schema": 1, "event": "getbible_probe"}
     paths = [f"s3://{bucket}/{prefix}{name}" for name in files]
     codecs = db.execute("SELECT DISTINCT compression FROM parquet_metadata(?)", [paths]).fetchall()
@@ -171,7 +171,9 @@ def main():
                     inspect(db, s3, bucket, prefix, keys, expected, live_only)
                     return
                 except Pending as exc:
+                    # Pending messages contain counts and test domain names only.
                     reason = str(exc)
+                    print(reason, flush=True)
                 previous = keys
             if time.monotonic() >= deadline:
                 raise SystemExit(reason)

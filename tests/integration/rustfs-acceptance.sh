@@ -155,11 +155,23 @@ rustfs_cutover() {
     printf 'Starting candidate from the local build on populated mounts.\n' >&3
 }
 
+rustfs_summary() {
+    # Never expose producer records, request bodies, keys, or service journals.
+    container getbible logs status --json | jq -c '{
+        live:(.live | {healthy, state, errors, active_bytes, pending_bytes, pending_files,
+                      uploaded_bytes, uploaded_files, legacy_files}),
+        backfill:(.backfill | {state, error, rows, parts, cleared_files})}' >&3
+    container systemctl show getbible-shipper.service -p ActiveState -p Result -p NRestarts -p MemoryPeak >&3
+}
+
 rustfs_reader() {
-    GB_PRIOR_LOGS="${prior_logs:?}" HOME="$TEST_ROOT" AWS_ENDPOINT_URL="$S3_URL" S3_BUCKET="$S3_BUCKET" S3_PREFIX="$S3_PREFIX" \
+    if ! GB_PRIOR_LOGS="${prior_logs:?}" HOME="$TEST_ROOT" AWS_ENDPOINT_URL="$S3_URL" S3_BUCKET="$S3_BUCKET" S3_PREFIX="$S3_PREFIX" \
         AWS_ACCESS_KEY_ID="$(<"$TEST_ROOT/read.key")" AWS_SECRET_ACCESS_KEY="$(<"$TEST_ROOT/read.secret")" \
         GB_TEST_TOKEN="${released_token:?}" rustfs_python "$TEST_ROOT/reader/bin/python" \
-        "$ROOT/tests/integration/rustfs_reader.py" "$TEST_ROOT" "$1" >&3
+        "$ROOT/tests/integration/rustfs_reader.py" "$TEST_ROOT" "$1" >&3; then
+        rustfs_summary
+        return 1
+    fi
 }
 
 rustfs_wait() {
@@ -179,6 +191,7 @@ rustfs_wait() {
 rustfs_exercise() {
     container getbible logs check --json | jq -e '.acknowledged | contains("/_probe/")' >/dev/null
     rustfs_traffic live
+    rustfs_summary
     rustfs_reader live
     docker stop -t 15 "$RUSTFS_CONTAINER"
     rustfs_traffic offline
@@ -199,11 +212,12 @@ rustfs_exercise() {
     rustfs_traffic recovery
     rustfs_wait '.live.healthy and .live.pending_files == 0 and .backfill.state == "complete" and .backfill.cleared_files >= 2'
     rustfs_reader final
-    container sh -ec '
+    container sh -e <<'SH'
         for suffix in "" -wal -shm; do test ! -e "/var/lib/getbible/telemetry/traffic.sqlite3$suffix"; done
         test ! -e /var/log/getbible/static.example.test/archive/access.log-old.spool
         test -s /var/lib/getbible/state/image-update.conf
-        test -s /srv/getbible/static.example.test/v2/test/1/1.json'
+        test -s /srv/getbible/static.example.test/v2/test/1/1.json
+SH
     sudo test -s "$TEST_ROOT/before/state/telemetry/traffic.sqlite3"
     sudo test -s "$TEST_ROOT/before/logs/static.example.test/archive/access.log-old.spool"
     docker rm -f "$RUSTFS_CONTAINER"
