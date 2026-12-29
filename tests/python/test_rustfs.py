@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import fcntl
-import gzip
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import find_spec
@@ -23,7 +22,7 @@ sys.path.insert(0, str(ROOT / "src/apps/telemetry"))
 sys.path.insert(0, str(ROOT / "src/apps/common"))
 from getbible_api_common.logging import configure_logging
 from getbible_telemetry.redaction import event_line, redact
-from getbible_telemetry.rustfs import RustFS, DeliveryError, pack
+from getbible_telemetry.rustfs import RustFS, DeliveryError
 from getbible_telemetry.shipper import Shipper
 from getbible_telemetry.spools import inspect_spool, LIVE
 
@@ -89,15 +88,17 @@ class RustFSTest(unittest.TestCase):
             client = RustFS.from_env(self.config(ENDPOINT=f"http://127.0.0.1:{server.server_port}",
                                                   ALLOW_HTTP="true", SECRET_KEY_FILE=str(secret), SECRET_KEY=""))
             self.assertNotEqual(client.probe(), client.probe())
-            data = pack(b'{"event":"sample"}\n')
-            key = client.put_once("live/test.ndjson.gz", data)
-            self.assertEqual(key, client.put_once("live/test.ndjson.gz", data))
-            self.assertNotEqual(key, client.put_once("live/test.ndjson.gz", pack(b"{}\n")))
+            data = b"PAR1samplePAR1"
+            key = client.put_once("live/test.parquet", data)
+            self.assertEqual(key, client.put_once("live/test.parquet", data))
+            self.assertNotEqual(key, client.put_once("live/test.parquet", b"PAR1changedPAR1"))
             self.assertEqual(4, len(server.objects))
             self.assertEqual(5, len(server.headers))
             self.assertFalse(server.forbidden)
-            self.assertEqual(f"api/logs/test/live/test-{hashlib.sha256(data).hexdigest()}.ndjson.gz", key)
+            self.assertEqual(f"api/logs/test/live/test-{hashlib.sha256(data).hexdigest()}.parquet", key)
             self.assertEqual(data, server.objects["/archive/" + key])
+            self.assertEqual(server.headers[-1]["Content-Type"], "application/vnd.apache.parquet")
+            self.assertFalse(server.headers[-1].get("Content-Encoding"))
             for request in server.headers:
                 signature = request["Authorization"]
                 self.assertIn("AWS4-HMAC-SHA256 Credential=sample-id", signature)
@@ -119,7 +120,7 @@ class RustFSTest(unittest.TestCase):
         event = event_line("host","diagnostic","error.log",12,b'warning: GET /?token=bad Bearer bad\n')
         self.assertNotIn(b"bad", event)
         self.assertEqual(12, json.loads(event)["offset"])
-        self.assertEqual(pack(event), pack(event))
+        self.assertEqual("diagnostic", json.loads(event)["source"])
 
     def test_diagnostics_nested_tokens_and_encoded_assignments(self):
         event = {"request_id": "id", "auth_state": "valid", "token": "known-id",
@@ -155,11 +156,11 @@ class RustFSTest(unittest.TestCase):
         duplicate = RuntimeError("private error")
         duplicate.response = {"ResponseMetadata": {"HTTPStatusCode": 412}, "Error": {"Code": "PreconditionFailed"}}
         s3.put_object.side_effect = [TimeoutError("private error"), conflict, {}, duplicate]
-        data = pack(b'{"event":"retry"}\n')
+        data = b"PAR1retryPAR1"
         for error in ("put_failed", "put_failed_409", "put_unacknowledged"):
             with self.assertRaisesRegex(DeliveryError, "^" + error + "$"):
-                client.put_once("live/retry.ndjson.gz", data)
-        key = client.put_once("live/retry.ndjson.gz", data)
+                client.put_once("live/retry.parquet", data)
+        key = client.put_once("live/retry.parquet", data)
         self.assertEqual([key] * 4, [call.kwargs["Key"] for call in s3.put_object.call_args_list])
         forbidden = (s3.get_object, s3.list_objects, s3.list_objects_v2, s3.head_bucket, s3.head_object)
         for method in forbidden:
@@ -172,7 +173,7 @@ class RustFSTest(unittest.TestCase):
         error.response = {"ResponseMetadata": {"HTTPStatusCode": 412}}
         s3.put_object.side_effect = error
         with self.assertRaisesRegex(DeliveryError, "^put_failed_412$"):
-            client.put_once("live/test.ndjson.gz", b"body")
+            client.put_once("live/test.parquet", b"body")
         error.response["Error"] = {"Code": "PreconditionFailed"}
         with self.assertRaisesRegex(DeliveryError, "^put_failed_412$"):
             client.probe()
@@ -184,6 +185,8 @@ def record(index):
 
 
 class Sink:
+    prefix = "logs/test"
+
     def __init__(self):
         self.objects = {}
         self.failure = False
@@ -198,6 +201,8 @@ class Sink:
 
 def _blocked_put(logs, state, entered, release):
     class Stalled:
+        prefix = "logs/test"
+
         def put_once(self, key, data):
             entered.set()
             if not release.wait(15):
@@ -230,7 +235,10 @@ class ShippingTest(unittest.TestCase):
         return path
 
     def records(self):
-        return [json.loads(line) for data in self.sink.objects.values() for line in gzip.decompress(data).splitlines()]
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        return [json.loads(line) for data in self.sink.objects.values()
+                for line in pq.ParquetFile(pa.BufferReader(data)).read(columns=["envelope"])["envelope"].to_pylist()]
 
     def test_fresh_rotation_retains_metadata_and_ownership(self):
         self.create().chmod(0o640)
@@ -274,6 +282,22 @@ class ShippingTest(unittest.TestCase):
         self.assertEqual({},self.sink.objects)
         self.assertEqual(record(1),next(self.archive.iterdir()).read_bytes())
 
+    def test_cutover_retries_initial_snapshot_before_rotating_any_source(self):
+        path = self.create(self.archive / "access.log-old.spool", record(0))
+        self.create()
+        ship = self.make()
+        with patch("getbible_telemetry.shipper._snapshot", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                ship.tick()
+        self.assertEqual(record(1), self.app.read_bytes())
+        ship.tick()
+        marker = json.loads((self.state / "cutover.json").read_text())
+        self.assertEqual({}, marker["pending"])
+        self.assertIn(str(path.relative_to(self.logs)), marker["inventory"])
+        original, = self.archive.glob("v2.log-legacy-*.spool")
+        self.assertEqual(original.stat().st_ino, marker["originals"][0][-1])
+        self.assertFalse(self.sink.objects)
+
     def test_outage_keeps_bytes_then_replays_only_acknowledged_key(self):
         self.create()
         self.sink.failure = True
@@ -287,6 +311,44 @@ class ShippingTest(unittest.TestCase):
         self.assertEqual(0,self.make().tick()["pending_files"])  # process restart
         self.assertEqual(1,len(self.sink.objects))
         self.assertFalse(any(self.archive.iterdir()))
+
+    def test_small_sources_share_parquet_and_replay_original_group_only(self):
+        self.create()
+        other = self.logs/"search.example.test"/"app"/"v3.log"
+        other.parent.mkdir(parents=True)
+        self.create(other, record(2))
+        self.sink.failure = True
+        result = self.make().tick()
+        self.assertEqual(2, result["pending_files"])
+        self.assertEqual(1, len(self.sink.objects))
+        self.assertEqual({"api.example.test", "search.example.test"}, {e["endpoint"] for e in self.records()})
+        self.sink.failure = False
+        self.create(data=record(3))
+        self.assertEqual(1, self.make().tick()["pending_files"])
+        self.assertEqual(1, len(self.sink.objects))
+        self.assertEqual(0, self.make().tick()["pending_files"])
+        self.assertEqual(["1", "2", "3"], sorted(e["record"]["request_id"] for e in self.records()))
+        self.assertTrue(all(k.endswith(".parquet") for k in self.sink.objects))
+
+    def test_acknowledged_group_resumes_cleanup_without_another_upload(self):
+        self.create()
+        self.create(self.app.parent / "v3.log", record(2))
+        removes = 0
+
+        def interrupt(path, info, *, remove=False):
+            nonlocal removes
+            if remove:
+                removes += 1
+                if removes == 2:
+                    raise OSError("interrupted")
+            return inspect_spool(path, info, remove=remove)
+
+        with patch("getbible_telemetry.shipper.inspect_spool", side_effect=interrupt):
+            self.assertEqual(1, self.make().tick()["pending_files"])
+        with patch.object(self.sink, "put_once") as put:
+            self.assertEqual(0, self.make().tick()["pending_files"])
+            put.assert_not_called()
+        self.assertEqual(2, len(self.records()))
 
     def test_no_configuration_never_discards_or_requires_database(self):
         self.create()

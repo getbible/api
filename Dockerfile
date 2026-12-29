@@ -36,7 +36,9 @@ apt-get install -y --no-install-recommends \
     "getbible-api${GETBIBLE_VERSION:+=$GETBIBLE_VERSION}" \
     systemd-sysv dbus tzdata certbot python3-certbot-dns-cloudflare
 test -x /usr/lib/getbible-api/src/bin/getbible-shipper
-/usr/bin/python3 -IB -c 'import boto3, botocore'
+# Preload the two log workers' encoder. No package index is needed at boot.
+/usr/bin/python3 -IB /usr/lib/getbible-api/src/bin/getbible-log-deps install
+/usr/bin/python3 -IB /usr/lib/getbible-api/src/bin/getbible-log-deps check
 test "$(dpkg-query -W -f='${Version} ${Architecture}' getbible-api)" = "$(cat /usr/lib/getbible-api/VERSION) all"
 if [ -n "${GETBIBLE_REVISION:-}" ]; then
     test "$(cat /usr/lib/getbible-api/DEBIAN_REVISION)" = "$GETBIBLE_REVISION"

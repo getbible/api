@@ -449,6 +449,7 @@ mcp_protocol > /dev/null
 mcp_service_checks
 container test -f /var/log/getbible/recreation-sentinel
 container systemctl is-active --quiet getbible-shipper.service
+container /usr/bin/python3 -IB /usr/lib/getbible-api/src/bin/getbible-log-deps check
 container systemctl is-active --quiet getbible-sync-static_example_test-v2.timer
 request query.example.test /v2/test/Ge1:1 --fail -H "Authorization: Bearer $TOKEN" >/dev/null
 [[ "$(request query.example.test /v2/test/Ge1:1 -o /dev/null -w '%{http_code}')" == 401 ]]

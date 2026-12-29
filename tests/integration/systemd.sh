@@ -20,7 +20,7 @@ export CURL_CA_BUNDLE=/srv/getbible-ci/ca-bundle.crt
 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
 # Exercise the distribution's SDK against a write-only loopback bucket as
 # well as testing the real service's queue with the remote disabled below.
-/usr/bin/python3 -IB -c 'import boto3, botocore'
+/usr/bin/python3 -IB "$ROOT/src/bin/getbible-log-deps" check
 (cd "$ROOT" && /usr/bin/python3 -B -m unittest tests.python.test_rustfs.RustFSTest)
 GB="$ROOT/getbible.sh"
 Q=query.ci.example.test

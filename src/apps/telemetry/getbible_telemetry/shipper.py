@@ -18,8 +18,9 @@ import time
 import uuid
 
 from .redaction import event_line
-from .rustfs import DeliveryError, RustFS, pack
-from .spools import LIVE, inspect_spool
+from .parquet import encode
+from .rustfs import DeliveryError, RustFS
+from .spools import LIVE, inspect_spool, legacy_archive
 
 
 _MIB = 1024 * 1024
@@ -48,7 +49,12 @@ def _snapshot(path: Path, data: dict, *, durable: bool = False) -> None:
 
 
 def _signature(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _legacy_signature(info):
+    """Match the importer's on-disk size, mtime and filesystem identity."""
+    return [info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino]
 
 
 def _swap(path: Path, archive: Path, info: os.stat_result, legacy: bool) -> None:
@@ -109,7 +115,7 @@ def _part(stream, endpoint: str, filename: str) -> bytes:
         if len(raw) > _LIMIT:
             raise ValueError("Oversize record, preserving the spool")
         batch.extend(event_line(endpoint, source, filename, offset, raw))
-    return pack(bytes(batch))
+    return bytes(batch)
 
 
 class Shipper:
@@ -137,7 +143,7 @@ class Shipper:
         self._cutover = (json.loads(self._cutover_path.read_text(encoding="utf-8"))
                          if self._cutover_path.exists() else None)
 
-    def _scan(self, errors):
+    def _scan(self, errors, inventory=None):
         active, queue = [], []
         legacy_count = legacy_bytes = 0
         for domain in self.root.iterdir():
@@ -157,29 +163,48 @@ class Shipper:
                     info = entry.stat(follow_symlinks=False)
                     if LIVE.fullmatch(entry.name):
                         queue.append((Path(entry.path), info))
-                    elif ".log-" in entry.name or entry.name.endswith((".gz", ".spool")):
+                    elif legacy_archive(entry.name):
                         legacy_count += 1
                         legacy_bytes += info.st_size
+                        if inventory is not None:
+                            inventory[str(Path(entry.path).relative_to(self.root))] = _legacy_signature(info)
         return active, queue, legacy_count, legacy_bytes
 
-    def _rotate(self, active, legacy_count, errors):
+    def _rotate(self, active, inventory, errors):
         if self._cutover is None:
             # Persist original identities *before* touching any active path.
             # A crash midway can only resume those identities, never newly
             # written traffic in a replacement file with the same name.
-            old = bool(legacy_count or (self.state.parent / "telemetry/traffic.sqlite3").is_file())
+            db = self.state.parent / "telemetry/traffic.sqlite3"
+            for key, path in (("database", db), ("wal", Path(str(db) + "-wal"))):
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if key == "database" or info.st_size:
+                    inventory[key] = _legacy_signature(info)
+            old = bool(inventory)
             pending = {str(path): [info.st_dev, info.st_ino] for _, path, info in active} if old else {}
-            self._cutover = {"time": time.time(), "legacy": old, "files": len(pending), "pending": pending}
-            _snapshot(self._cutover_path, self._cutover, durable=True)
+            # The active files change names during exchange, but their original
+            # inodes must still reach the import, including any final writes.
+            originals = [_legacy_signature(info) for _, _, info in active] if old else []
+            marker = {"time": time.time(), "legacy": old, "files": len(pending), "pending": pending,
+                      "inventory": inventory, "originals": originals}
+            _snapshot(self._cutover_path, marker, durable=True)
+            self._cutover = marker
         pending = self._cutover["pending"]
         remaining, seen = {}, {}
         now = time.time()
         rotated = 0
+        # Close small producers together when one reaches the time threshold.
+        # One batch amortizes the Parquet footer across quiet domains.
+        flush = not pending and any(now - self._seen.get((i.st_dev, i.st_ino), min(now, i.st_mtime))
+                                    >= self.interval for _, _, i in active)
         for domain, path, info in active:
             identity = (info.st_dev, info.st_ino)
             first = self._seen.get(identity, min(now, info.st_mtime))
             legacy = pending.get(str(path)) == list(identity)
-            if not legacy and info.st_size < self.threshold and now - first < self.interval:
+            if not legacy and not flush and info.st_size < self.threshold and now - first < self.interval:
                 seen[identity] = first
                 continue
             try:
@@ -192,8 +217,9 @@ class Shipper:
                 if legacy:
                     remaining[str(path)] = list(identity)
         if remaining != pending:
-            self._cutover["pending"] = remaining
-            _snapshot(self._cutover_path, self._cutover, durable=True)
+            marker = dict(self._cutover, pending=remaining)
+            _snapshot(self._cutover_path, marker, durable=True)
+            self._cutover = marker
         self._seen = seen
         return rotated
 
@@ -211,16 +237,95 @@ class Shipper:
             errors.add("nginx_reopen_failed")
             self._reopen_after = time.monotonic() + 5
 
+    def _closed(self, path, info):
+        reason = inspect_spool(path, info)
+        if (reason == "writer_open" and LIVE.fullmatch(path.name)[1] in _SOURCE
+                and time.monotonic() - self._sent_at >= 5):
+            self._reopen.touch()
+        return reason
+
+    def _send_small(self, order, outstanding, deadline, segmented):
+        """One durable batch at a time. A lost reply must retry exactly its original membership."""
+        receipt = self.state / "batch.json"
+        saved = json.loads(receipt.read_bytes()) if receipt.exists() else None
+        ready, payload, seen = {}, bytearray(), set()
+        if saved:
+            paths = [self.root / name for name in saved["files"]]
+        else:
+            paths = [path for path, info in order if 0 < info.st_size <= _LIMIT // 2]
+        for path in paths:
+            info = outstanding.get(path)
+            if saved and not info:
+                if saved["ack"]:
+                    continue
+                raise ValueError("Missing unacknowledged batch member")
+            if saved and list(_signature(info)) != saved["files"][str(path.relative_to(self.root))]:
+                raise ValueError("Changed batch member")
+            if saved and saved["ack"]:
+                ready[path] = info
+                continue
+            filename, stamp, _ = LIVE.fullmatch(path.name).groups()
+            endpoint = path.parent.parent.name
+            if not saved and (endpoint, filename) in seen:
+                continue
+            if not saved and time.monotonic() >= deadline:
+                break
+            reason = self._closed(path, info)
+            if reason != "ok":
+                if saved:
+                    raise ValueError("Batch source no longer closed")
+                self._blocked[path] = (time.monotonic() + (2 if reason == "writer_open" else 30), reason)
+                continue
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                if _signature(os.fstat(stream.fileno())) != _signature(info):
+                    raise ValueError("Replaced batch file")
+                data = _part(stream, endpoint, filename)
+                if stream.tell() != info.st_size or _signature(os.fstat(stream.fileno())) != _signature(info):
+                    if saved:
+                        raise ValueError("Changed batch bytes")
+                    if stream.tell() < info.st_size and _signature(os.fstat(stream.fileno())) == _signature(info):
+                        segmented.add(path)
+                    continue  # Expanded beyond a single part. Use the segmented path.
+            if not saved and ready and len(payload) + len(data) > _LIMIT:
+                break
+            if not ready:
+                day = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
+                key = f"live/date={day}/hour={stamp[9:11]}/{uuid.uuid4().hex}.parquet"
+            ready[path] = info
+            seen.add((endpoint, filename))
+            payload.extend(data)
+        if not saved:
+            if not ready:
+                return
+            saved = {"key": key, "files": {str(p.relative_to(self.root)): list(_signature(i))
+                                           for p, i in ready.items()}, "ack": False}
+            _snapshot(receipt, saved, durable=True)
+        if not saved["ack"]:
+            key = saved["key"]
+            self.client.put_once(key, encode(bytes(payload), self.client.prefix.rsplit("/", 1)[-1], key))
+            self._last_success = time.time()
+            saved["ack"] = True
+            _snapshot(receipt, saved, durable=True)
+        for path, info in ready.items():
+            if inspect_spool(path, info, remove=True) != "ok":
+                raise ValueError("Changed batch source after acknowledgement")
+            self._uploaded += 1
+            self._bytes += info.st_size
+            self._blocked.pop(path, None)
+            outstanding.pop(path)
+        receipt.unlink()
+        _sync_dir(self.state)
+        self._deadline = self._failures = 0
+        self._error = None
+
     def _send(self, path, info, deadline):
         match = LIVE.fullmatch(path.name)
         if not match:
             raise ValueError("Unexpected archive")
         filename, stamp, spool = match.groups()
         endpoint = path.parent.parent.name
-        reason = inspect_spool(path, info)
+        reason = self._closed(path, info)
         if reason != "ok":
-            if reason == "writer_open" and filename in _SOURCE and time.monotonic() - self._sent_at >= 5:
-                self._reopen.touch()
             return reason
         identity, offset = self._resume.get(path, (None, 0))
         if identity != _signature(info):
@@ -239,20 +344,26 @@ class Shipper:
                 data = _part(stream, endpoint, filename)
                 if stream.tell() <= start or _signature(os.fstat(stream.fileno())) != _signature(info):
                     return "source_changed"
-                key = f"{base}-{start:020d}-{stream.tell():020d}.ndjson.gz"
-                self.client.put_once(key, data)
+                key = f"{base}-{start:020d}-{stream.tell():020d}.parquet"
+                self.client.put_once(key, encode(data, self.client.prefix.rsplit("/", 1)[-1], key))
                 self._resume[path] = (_signature(info), stream.tell())
                 self._last_success = time.time()
                 if time.monotonic() >= deadline and stream.tell() < info.st_size:
                     return "pending"
         return inspect_spool(path, info, remove=True)
 
+    def _backoff(self, exc):
+        self._failures += 1
+        self._error = str(exc)
+        self._deadline = time.monotonic() + min(60, 2 ** min(self._failures, 6))
+
     def tick(self) -> dict:
         """Run one bounded work pass. The caller owns the process lock."""
         errors = set()
         try:
-            active, queue, legacy, legacy_bytes = self._scan(errors)
-            rotated = self._rotate(active, legacy, errors)
+            inventory = {} if self._cutover is None else None
+            active, queue, legacy, legacy_bytes = self._scan(errors, inventory)
+            rotated = self._rotate(active, inventory, errors)
             if rotated:
                 active, queue, legacy, legacy_bytes = self._scan(errors)
         except OSError:
@@ -268,19 +379,27 @@ class Shipper:
         queue = sorted((entry for entry in queue if self._blocked.get(entry[0], (0,))[0] <= started),
                        key=lambda entry: entry[1].st_mtime_ns)
         deadline = started + 2
-        for step in range(min(32, len(queue))):
+        order = [queue[step // 2 if step % 2 else -1 - step // 2] for step in range(min(32, len(queue)))]
+        segmented = set()
+        if self.client and self.running and started >= self._deadline:
+            try:
+                self._send_small(order, outstanding, deadline, segmented)
+            except DeliveryError as exc:
+                self._backoff(exc)
+            except (ImportError, OSError, ValueError, OverflowError, RecursionError, subprocess.SubprocessError):
+                errors.add("source_changed" if (self.state / "batch.json").exists() else "batch_delivery_failed")
+        for path, info in order:
+            if path not in outstanding or (0 < info.st_size <= _LIMIT // 2 and path not in segmented):
+                continue
             now = time.monotonic()
             if self.client is None or not self.running or now < self._deadline or now > deadline:
                 break
-            path, info = queue[step // 2 if step % 2 else -1 - step // 2]
             try:
                 reason = self._send(path, info, deadline)
             except DeliveryError as exc:
-                self._failures += 1
-                self._error = str(exc)
-                self._deadline = time.monotonic() + min(60, 2 ** min(self._failures, 6))
+                self._backoff(exc)
                 break
-            except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+            except (ImportError, OSError, ValueError, OverflowError, RecursionError, subprocess.SubprocessError):
                 reason = "spool_delivery_failed"
             if reason == "ok":
                 self._uploaded += 1

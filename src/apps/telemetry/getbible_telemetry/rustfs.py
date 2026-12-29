@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
-import io
 import os
 from pathlib import Path
 import re
@@ -15,14 +13,6 @@ import uuid
 
 class DeliveryError(RuntimeError):
     """Safe to report. Never include HTTP bodies, request headers or credentials."""
-
-
-def pack(data: bytes) -> bytes:
-    """Recreate identical gzip streams after a restart, without host or timestamp metadata."""
-    out = io.BytesIO()
-    with gzip.GzipFile(fileobj=out, mode="wb", compresslevel=3, mtime=0) as stream:
-        stream.write(data)
-    return out.getvalue()
 
 
 def _component(value: str) -> bool:
@@ -110,7 +100,9 @@ class RustFS:
 
     def put_once(self, key: str, data: bytes, *, allow_duplicate: bool = True) -> str:
         """Accept only successful PUT or a duplicate of this exact content-addressed key."""
-        suffix = ".ndjson.gz"
+        # All traffic objects are Parquet. Only control records use JSON.
+        control = key.startswith("_probe/") or key.endswith("/_complete.json")
+        suffix = ".json" if control else ".parquet"
         if not key.endswith(suffix) or not all(map(_component, key.split("/"))):
             raise ValueError("Invalid object key")
         digest = hashlib.sha256(data).hexdigest()
@@ -119,7 +111,7 @@ class RustFS:
             raise ValueError("Object key too long")
         try:
             response = self.s3.put_object(Bucket=self.bucket, Key=qualified, Body=data,
-                                          ContentType="application/x-ndjson", ContentEncoding="gzip",
+                                          ContentType="application/json" if control else "application/vnd.apache.parquet",
                                           Metadata={"sha256": digest})
         except Exception as exc:
             # A previous attempt might have committed before the connection failed.
@@ -136,5 +128,5 @@ class RustFS:
 
     def probe(self) -> str:
         """Exercise a fresh conditional write, without any read, list or delete."""
-        data = pack(b'{"schema":1,"event":"getbible_probe"}\n')
-        return self.put_once(f"_probe/{uuid.uuid4().hex}.ndjson.gz", data, allow_duplicate=False)
+        data = b'{"schema":1,"event":"getbible_probe"}\n'
+        return self.put_once(f"_probe/{uuid.uuid4().hex}.json", data, allow_duplicate=False)

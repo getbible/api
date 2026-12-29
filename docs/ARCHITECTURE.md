@@ -104,10 +104,18 @@ rest (`getbible-render`, `getbible-tokens`, `getbible-capacity`,
 
 ## Logging boundary
 
-nginx and the application logger append locally. Only the shipping service
-rotates and compresses live logs, sends S3 PUTs and manages retries. The manual
-historical importer runs independently, under a separate CPU and I/O budget.
+nginx and the application logger append locally. The live shipper rotates
+and compresses records, sends conditional S3 PUTs and manages retries.
 The public path has no remote logging client. Analysis runs on another system.
+
+Upgrade preserves the historical inputs. A separate service moves 3.x history
+under its own CPU and I/O budget. **Its first operator-authorized start
+allows local cleanup after delivery.** It reads the legacy traffic database
+in read-only mode. After RustFS acknowledges all data parts and the completion
+manifest, a durable local receipt records permission to finish cleanup, even
+after an interruption. Only unchanged inventoried `traffic.sqlite3`, WAL/SHM
+sidecars and closed legacy archives qualify for removal. Active logs, CLI and
+API serving state, and separately managed backups remain outside the import.
 See [Logging](LOGGING.md) for the event contract and recovery behavior.
 
 ## nginx layout

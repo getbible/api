@@ -154,9 +154,14 @@ Backups preserve numeric ownership, ACLs, symlinks and hard links.
 
 In 4.0 the CLI and menu own management. Remove the former dashboard route,
 broker, collector and log rotation timer before restoring persisted services.
-Keep existing history, ingestion cursors and archived files intact. A separate
-operator-started import reads legacy sources without pruning them. Preserve
-independent backups. See [log delivery](LOGGING.md) for import details.
+Upgrade alone keeps 3.x history in place. The historical move is an
+operator decision. **Starting backfill authorizes automatic local source
+removal after delivery.** Once RustFS acknowledges all parts and the
+completion manifest, persist a durable receipt before removing only
+unchanged inventoried database files, their WAL/SHM sidecars and closed
+legacy archives. Resume interrupted cleanup from that receipt. Exclude
+active files, independent recovery backups, CLI state and API serving
+data. See [log delivery](LOGGING.md) for the cutover procedure.
 
 Keep object storage out of the public request path. Producers write local
 buffers. An independent systemd shipper closes batches and sends them to

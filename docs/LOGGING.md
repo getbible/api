@@ -17,7 +17,7 @@ use persistent volumes. Do not put the spool on a network filesystem.
 
 `getbible-shipper.service` rotates nonempty files by age or size with an
 atomic exchange and requests a log reopen from Nginx using USR1. It checks
-for writers using Linux leases. It packages closed segments into gzip NDJSON
+for writers using Linux leases. It encodes closed segments as Zstandard-compressed Parquet
 parts, signs a conditional PUT and removes a live segment only after all
 parts are acknowledged and the same file is still closed. Unavailable
 leases, oversized live records (over 2 MiB), unreadable files and delivery
@@ -82,7 +82,11 @@ An unconfigured or inaccessible bucket leaves data on disk. Check
 the queue grows. Never clean the queue by hand. Keep the log and state
 mounts together through upgrades and restores.
 
-## Protect and import 3.x history
+## Move 3.x history to RustFS
+
+**Starting backfill authorizes automatic removal of exported local history**
+once RustFS acknowledges the entire move. No age or size threshold triggers
+deletion.
 
 1. Before upgrading, stop the 3.x collector and its rotation jobs and confirm
    they stay stopped. Closing the dashboard does not do this. Confirm that
@@ -116,23 +120,35 @@ The job exports retained request, event, metric and retention rows and
 remaining 3.x archives. It excludes dashboard accounts and derived reporting
 tables. It skips confirmed overlaps and keeps uncertain data. It cannot
 recover previously pruned records absent from every source. The job writes
-a completion object and reports `complete` only after acknowledgement.
-**It leaves the database and all historical logs in place.** This protects
-the sole remaining copy during migration. Plan any eventual offloading of
-those original volumes separately after auditing the archive off-host.
+a small completion manifest after every part has been acknowledged. It
+persists the acknowledgement before clearing any original and resumes
+interrupted cleanup from that receipt. It requires the same closed files,
+identities, sizes and timestamps. A missing source before transfer, a changed
+file or an active writer blocks completion. Inspect status before retrying.
+
+On completion the original 3.x traffic database, its WAL and SHM and the
+exported legacy archives are removed. The job reports cleared bytes and files.
+It retains small checkpoints and the collector lock. It never removes serving
+data, active log paths, credentials or independently managed backups.
+In particular, keep earlier recovery snapshots in
+`/var/backups/getbible/telemetry` separately. They may contain pruned rows
+that are no longer in the primary database and are outside this import.
 
 ## Object and retry contract
 
 Keys begin with `<prefix>/<source-id>/`. Live parts use
-`live/date=YYYY-MM-DD/hour=HH/endpoint=DOMAIN/source=SOURCE/` and a
-segment ID, offsets and digest. Historical parts live under
+`live/date=YYYY-MM-DD/hour=HH/`. The shipper groups small files across
+domains into one object, recording membership before sending it. It splits
+large files into parts with domain, source and byte offsets. Each event
+retains its own originating domain. Historical parts live under
 `backfill/<job>/`. A completion object starts with `_complete-`.
-Every part is a gzip stream of one JSON object per line. Schema 1 has
-`schema`, `endpoint`, `source`, `file`, `offset` and `record`. Source
-fields include correlation IDs, timestamps, client IP, user agent,
-operation and outcome where recorded. Credentials are redacted. Restrict
-access to the remaining sensitive data. Partition time reflects rotation
-in UTC. Use event time for reports.
+Both jobs write the same Zstandard-compressed Parquet event schema directly
+to RustFS. Only probes and completion manifests are JSON. Typed columns
+include `event_time` (UTC), source, domain, request ID, client IP, user agent,
+operation and status where present. The UTF-8 `envelope` preserves the
+complete redacted record with file and offset. Missing timestamps remain
+null. Partition time reflects rotation in UTC. Use event time for reports.
+Restrict access to the data. The writer runs only in the delivery services.
 
 The writer sends `If-None-Match: *` on each PUT. Require conditional create
 support on the destination. A lost acknowledgement retries the same bytes
@@ -140,6 +156,5 @@ and key. A duplicate response must be an S3 precondition failure for that
 content-addressed key. Ordinary errors retain local data. There is no
 download or metadata fetch after PUT. A fresh probe needs a successful
 write. Transport retries and matching different records for the same
-request are separate concerns. Use the [off-host DuckDB example](../tools/README.md)
-to count correlated events across batches and compact them into Zstandard
-Parquet without loading analytics dependencies onto the API server.
+request are separate concerns. See the [off-host DuckDB example](../tools/README.md)
+for reading event objects directly across both prefixes without conversion.

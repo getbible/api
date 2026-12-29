@@ -38,6 +38,10 @@ doctor_image_dependencies() {
         if gb_have "$tool"; then doctor_check "$tool" ok "$(command -v "$tool")"
         else doctor_check "$tool" MISS "missing from this image"; missing=1; fi
     done < <(doctor_required_tools)
+    if [[ -z "$GB_PREFIX" ]] && ! /usr/bin/python3 -IB "$GB_TOOLS/getbible-log-deps" check; then
+        doctor_check "log dependencies" MISS "missing boto3 or Zstd Parquet encoder"
+        missing=1
+    fi
     bundle="$(py_bundle_root)"
     catalog="$bundle/distributions.lock"
     if [[ ! -s "$catalog" ]]; then
@@ -190,6 +194,9 @@ doctor_install_deps() {
     gb_step "Installing packages: ${packages[*]}"
     DEBIAN_FRONTEND=noninteractive apt-get update || return 1
     DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}" || return 1
+    if [[ -z "$GB_PREFIX" ]]; then
+        /usr/bin/python3 -IB "$GB_TOOLS/getbible-log-deps" install || return 1
+    fi
     if apt-cache show libnginx-mod-http-brotli-static >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive apt-get install -y libnginx-mod-http-brotli-static || true
     fi

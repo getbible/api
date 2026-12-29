@@ -1,4 +1,4 @@
-"""Explicit read-only 3.x import. No database dependency in the live shipper."""
+"""Move sealed 3.x history after the full export is acknowledged. No database dependency in the live shipper."""
 from __future__ import annotations
 
 from contextlib import ExitStack, closing
@@ -14,9 +14,9 @@ import threading
 import time
 
 from .redaction import event_line, redact
-from .rustfs import pack
-from .shipper import _snapshot
-from .spools import LIVE, inspect_spool
+from .parquet import encode
+from .shipper import _legacy_signature, _snapshot
+from .spools import inspect_spool, legacy_archive
 
 MIB = 1024 ** 2
 TABLES = {'requests': 'legacy_request', 'events': 'legacy_event',
@@ -35,7 +35,7 @@ def _signature(path):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("Expected a regular input")
-    return [info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino]
+    return [*_legacy_signature(info), info.st_ctime_ns]
 
 
 def _history_line(table, row):
@@ -103,9 +103,7 @@ class Backfill:
             if not folder.is_dir():
                 continue
             for path in sorted(folder.iterdir()):
-                if LIVE.fullmatch(path.name):
-                    continue
-                if '.log-' in path.name or path.name.endswith(('.gz', '.spool')):
+                if legacy_archive(path.name):
                     yield path
 
     def _inventory(self):
@@ -114,14 +112,47 @@ class Backfill:
         wal = Path(str(self.db) + "-wal")
         if self.db.exists() or self.db.is_symlink():
             inputs["database"] = _signature(self.db)
-        if wal.exists() and wal.stat().st_size:
+        if (wal.exists() or wal.is_symlink()) and _signature(wal)[0]:
             if "database" not in inputs:
                 raise RuntimeError("Legacy database missing beside a nonempty WAL")
+            shm = Path(str(self.db) + "-shm")
+            if not shm.is_file() or shm.is_symlink() or not shm.stat().st_size:
+                raise RuntimeError("Nonempty legacy WAL requires its original shared-memory file")
             inputs["wal"] = _signature(wal)
+            with wal.open("rb") as stream:
+                header = stream.read(32)
+            page = int.from_bytes(header[8:12], 'big')
+            if (len(header) != 32 or int.from_bytes(header[:4], 'big') not in (0x377f0682, 0x377f0683)
+                    or int.from_bytes(header[4:8], 'big') != 3007000
+                    or not 512 <= page <= 65536 or page & (page - 1)
+                    or (inputs["wal"][0] - 32) % (24 + page)):
+                raise RuntimeError("Malformed legacy WAL. Restore a complete snapshot")
         return inputs
 
-    def _seal_inputs(self, source_list):
+    @staticmethod
+    def _check_cutover(initial, cutover):
+        # A mount or old source can disappear before the first import attempt.
+        # Never certify a smaller set just because it stayed stable during this run.
+        if not initial:
+            raise RuntimeError("No historical sources available")
+        for name, expected in cutover.get("inventory", {}).items():
+            actual = initial.get(name)
+            if actual and actual[:4] == expected:
+                continue
+            # A producer with an open descriptor may have finished an append.
+            if (name not in ("database", "wal") and actual
+                    and actual[2:4] == expected[2:] and actual[0] > expected[0]):
+                continue
+            raise RuntimeError("Legacy source missing or changed since live cutover")
+        archives = {tuple(info[2:4]): info for name, info in initial.items() if name not in ("database", "wal")}
+        for expected in cutover.get("originals", []):
+            actual = archives.get(tuple(expected[2:]))
+            if not actual or (actual[:4] != expected and actual[0] <= expected[0]):
+                raise RuntimeError("Original producer file missing or changed since live cutover")
+
+    def _seal_inputs(self, source_list, cutover):
         initial = self._inventory()
+        self._check_cutover(initial, cutover)
         if source_list.exists():
             if initial != json.loads(source_list.read_text()):
                 raise RuntimeError('Legacy source set changed')
@@ -172,8 +203,8 @@ class Backfill:
             if not count:
                 self._pace(0, label, flush=True)
                 return checkpoint, progress
-            key = f'backfill/{self.job}/{label}/{start:020d}-{end:020d}.ndjson.gz'
-            data = pack(bytes(payload))
+            key = f'backfill/{self.job}/{label}/{start:020d}-{end:020d}.parquet'
+            data = encode(bytes(payload), self.client.prefix.rsplit("/", 1)[-1], key)
             self._check(label)
             self.client.put_once(key, data)
             progress['next'] = end
@@ -190,9 +221,13 @@ class Backfill:
             path, progress = result
             _snapshot(path, dict(progress, complete=True), durable=True)
 
-    def _spool(self, path, db=None):
-        signature = _signature(path)
-        if inspect_spool(path, path.stat()) != 'ok':
+    def _sealed_spools(self, initial, db=None):
+        for name, signature in initial.items():
+            if name not in ('database', 'wal'):
+                self._spool(self._source(name), signature, db)
+
+    def _spool(self, path, signature, db):
+        if _signature(path) != signature or inspect_spool(path, path.lstat()) != 'ok':
             raise RuntimeError('Legacy file still open or cannot prove closure')
         endpoint, name = path.parent.parent.name, path.name.partition('.log-')[0] + '.log'
         kind = {'access.log':'edge', 'error.log':'diagnostic'}.get(name, 'runtime')
@@ -232,6 +267,9 @@ class Backfill:
 
         def lines(offset):
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as raw:
+                info = os.fstat(raw.fileno())
+                if [*_legacy_signature(info), info.st_ctime_ns] != signature:
+                    raise RuntimeError('Archive replaced during import')
                 with (gzip.GzipFile(fileobj=raw, mode='rb') if path.suffix == '.gz' else raw) as stream:
                     stream.seek(offset)
                     while data := stream.readline(16*MIB + 1):
@@ -248,7 +286,7 @@ class Backfill:
         self._complete(result)
         self.total['archives'] += 1
 
-    def _database(self):
+    def _database(self, initial):
         # The legacy database and its WAL are a sealed source, never a scratch area.
         import sqlite3
         wal = Path(str(self.db) + '-wal')
@@ -256,7 +294,9 @@ class Backfill:
         def signature():
             return [_signature(self.db), _signature(wal) if wal.exists() and wal.stat().st_size else None]
 
-        before = signature()
+        before = [initial['database'], initial.get('wal')]
+        if before != signature():
+            raise RuntimeError('Database replaced before import')
         uri = self.db.as_uri() + '?mode=ro'
         if before[1] is None:
             uri += '&immutable=1'  # Deliberately never ignore a non-empty WAL.
@@ -269,6 +309,10 @@ class Backfill:
             if db.execute('PRAGMA user_version').fetchone()[0] not in (1, 2, 3):
                 raise RuntimeError('Unsupported historical schema')
             for table in TABLES:
+                first = db.execute(f'SELECT id FROM {table} ORDER BY id LIMIT 1').fetchone()
+                if first and first[0] <= 0:
+                    raise RuntimeError('Unexpected nonpositive historical row ID')
+
                 def rows(after):
                     for row in db.execute(f'SELECT * FROM {table} WHERE id > ? ORDER BY id', (after,)):
                         yield row['id'], _history_line(table, row)
@@ -277,8 +321,83 @@ class Backfill:
                     raise RuntimeError('Historical database changed while reading')
                 self._complete(result)
             self.total['database'] = True
-            for path in self._archives():
-                self._spool(path, db)
+            self._sealed_spools(initial, db)
+
+    def _source(self, name):
+        # Receipt keys are relative inventory names, never arbitrary deletion paths.
+        if name in ('database', 'wal', 'shm'):
+            if self.db.parent.is_symlink():
+                raise RuntimeError('Unsafe telemetry directory')
+            return Path(str(self.db) + {'database': '', 'wal': '-wal', 'shm': '-shm'}[name])
+        parts = name.split('/')
+        if (len(parts) != 3 or parts[0] in ('', '.', '..') or parts[1] != 'archive'
+                or not legacy_archive(parts[2]) or (self.logs / parts[0]).is_symlink()
+                or (self.logs / parts[0] / 'archive').is_symlink()):
+            raise RuntimeError('Unsafe historical input')
+        return self.logs / name
+
+    def _cleanup_plan(self, initial):
+        # SQLite has closed. Its transient index is not a source of event data.
+        expected = dict(initial)
+        if 'database' in expected:
+            if Path(str(self.db) + '-journal').exists():
+                raise RuntimeError('Unexpected SQLite rollback journal')
+            for name in ('wal', 'shm'):
+                path = self._source(name)
+                if name not in expected and path.exists():
+                    info = _signature(path)
+                    if name == 'wal' and info[0]:
+                        raise RuntimeError('Unexpected new WAL')
+                    expected[name] = info
+        plan = {}
+        for name, signature in expected.items():
+            path = self._source(name)
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or [*_legacy_signature(info), info.st_ctime_ns] != signature):
+                raise RuntimeError('Legacy input changed before completion')
+            if name in ('database', 'wal', 'shm') and inspect_spool(path, info, historical=True) != 'ok':
+                raise RuntimeError('Legacy database is still writable by another process')
+            plan[name] = signature
+        return plan
+
+    def _finish_move(self, receipt):
+        if receipt['destination'] != self.work.name or receipt['totals']['job'] != self.job:
+            raise RuntimeError('Unexpected historical delivery receipt')
+        self.total = receipt['totals']
+        if receipt.get('cleared'):
+            self._report('complete')
+            return
+        self._report('cleaning')
+        plan = receipt['files']
+        pending = []
+        # Check every remaining source before unlinking any. Never run a fresh
+        # glob as a deletion list. Recheck the exact file under a kernel lease.
+        for name in sorted(plan, key=lambda k: {'shm': 1, 'wal': 2, 'database': 3}.get(k, 0)):
+            path = self._source(name)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                if not path.parent.is_dir():
+                    raise RuntimeError('Historical mount unavailable')
+                continue  # Already unlinked after the recorded acknowledgement.
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or [*_legacy_signature(info), info.st_ctime_ns] != plan[name]):
+                raise RuntimeError('Refusing to clear changed historical file')
+            pending.append((path, info))
+        if 'database' in plan:
+            for name in ('wal', 'shm'):
+                if name not in plan and self._source(name).exists():
+                    raise RuntimeError('Unexpected SQLite sidecar during cleanup')
+            if Path(str(self.db) + '-journal').exists():
+                raise RuntimeError('Unexpected SQLite rollback journal')
+        for path, info in pending:
+            self._check('cleanup')
+            if inspect_spool(path, info, historical=True, remove=True) != 'ok':
+                raise RuntimeError('Historical cleanup blocked by changed or open file')
+        self.total.update(cleared_files=len(plan), cleared_bytes=sum(sig[0] for sig in plan.values()))
+        _snapshot(self.work / 'delivery.json', dict(receipt, cleared=True), durable=True)
+        self._report('complete')
 
     def run(self):
         with (self.directory/'import.lock').open('a') as lock, ExitStack() as guards:
@@ -292,7 +411,7 @@ class Backfill:
                 cutover = json.loads((self.live/'cutover.json').read_text())
                 if cutover.get('pending') or 'time' not in cutover:
                     raise RuntimeError('Wait for live cutover to finish')
-                self.job = _hash(['v1', cutover['time']])[:24]
+                self.job = _hash(['parquet-v1', cutover['time']])[:24]
                 # Never skip PUTs based on another destination's checkpoints.
                 target = _hash([self.client.s3.meta.endpoint_url, self.client.bucket, self.client.prefix, self.job])
                 self.work = self.directory / target
@@ -305,18 +424,26 @@ class Backfill:
                         raise RuntimeError('Expected the original 3.x collector lock')
                     handle = guards.enter_context(old_lock.open('rb'))
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                initial = self._seal_inputs(self.work / 'inputs.json')
+                receipt = self.work / 'delivery.json'
+                if receipt.is_file():
+                    self._finish_move(json.loads(receipt.read_text()))
+                    return
+                initial = self._seal_inputs(self.work / 'inputs.json', cutover)
                 if 'database' in initial:
-                    self._database()
+                    self._database(initial)
                 else:
-                    for path in self._archives():
-                        self._spool(path)
+                    self._sealed_spools(initial)
                 if self._inventory() != initial:
                     raise RuntimeError('Legacy inputs changed')
                 self._check('manifest')
-                manifest = json.dumps({'schema': 1, **self.total}, sort_keys=True).encode() + b'\n'
-                self.client.put_once(f'backfill/{self.job}/_complete.ndjson.gz', pack(manifest))
-                self._report('complete')
+                plan = self._cleanup_plan(initial)
+                manifest = json.dumps({'schema': 1, **self.total, 'inventory': _hash(initial)},
+                                      sort_keys=True).encode() + b'\n'
+                key = self.client.put_once(f'backfill/{self.job}/_complete.json', manifest)
+                delivery = dict(destination=target, key=key, totals=self.total, files=plan)
+                # No source deletion before the destination-specific ACK is durable.
+                _snapshot(receipt, delivery, durable=True)
+                self._finish_move(delivery)
             except _Stopped:
                 self._report('stopped')
             except Exception as exc:

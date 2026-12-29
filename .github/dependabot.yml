@@ -9,6 +9,7 @@ updates:
       - /src/apps/query
       - /src/apps/search
       - /src/apps/mcp
+      - /src/apps/telemetry
       - /src/python
     schedule:
       interval: daily

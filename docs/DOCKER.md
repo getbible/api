@@ -407,7 +407,7 @@ All managed persistent data uses one host parent, normally
 | Host subdirectory | Container path | Contents |
 | --- | --- | --- |
 | `config` | `/etc/getbible` | Global/domain settings, bearer tokens, notification/Cloudflare credentials |
-| `state` | `/var/lib/getbible` | Ledger, sync homes and endpoint SSH keys, identities, machine ID, shipping checkpoints and preserved legacy history |
+| `state` | `/var/lib/getbible` | Ledger, sync homes and endpoint SSH keys, identities, machine ID, shipping checkpoints, receipts and any 3.x history awaiting transfer |
 | `backups` | `/var/backups/getbible` | Manager configuration backups and any legacy history backups |
 | `data` | `/srv/getbible` | Published static trees and all release targets |
 | `runtime` | `/opt/getbible` | Managed Python, application releases, active/previous generations |
@@ -418,7 +418,7 @@ All managed persistent data uses one host parent, normally
 | `nginx-cache` | `/var/cache/nginx/getbible` | nginx's shared runtime proxy cache |
 | `systemd` | `/etc/systemd/system` | Managed units, drop-ins and enable links |
 | `certificates` | `/etc/letsencrypt` | Local managed-TLS certificates when that mode is used |
-| `logs` | `/var/log/getbible` | Temporary access/application/error buffers and any legacy archives |
+| `logs` | `/var/log/getbible` | Temporary access/application/error buffers and legacy archives awaiting transfer |
 | `journal` | `/var/log/journal` | Persistent systemd journal |
 
 `/run` and temporary sockets/PIDs are ephemeral. The image's management code
@@ -491,9 +491,19 @@ docker compose exec -T --user root getbible getbible capacity --json
 
 `logs check` creates a unique probe object with a conditional PUT and checks
 the acknowledgement. It performs no object reads. Verify actual delivery and
-local queue progress in `logs status`. Historical import is a separate,
-explicit operation. Follow [LOGGING.md](LOGGING.md) before starting it.
-The importer leaves legacy sources in place.
+local queue progress in `logs status`. Upgrading leaves 3.x history in place.
+Before transferring it, confirm your separate recovery backup and follow
+[LOGGING.md](LOGGING.md).
+
+**The first `getbible logs backfill start` authorizes removal of the local
+historical sources on completion.** The importer waits for RustFS to
+acknowledge every part and the completion manifest, then records a durable
+receipt under `state/shipper-backfill`. It automatically removes only
+unchanged files from its inventory of `state/telemetry/traffic.sqlite3`,
+the matching `-wal` and `-shm` files, and closed legacy archives in `logs`.
+Keep the receipt across replacements so interrupted cleanup can resume.
+Active logs, the `backups` mount, separately managed recovery backups,
+CLI state and API serving files are outside this operation.
 
 For a consistent simple backup during a planned maintenance window, stop the container cleanly and archive the
 whole persistent parent with numeric ownership, ACLs, extended attributes,

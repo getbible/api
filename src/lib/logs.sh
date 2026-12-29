@@ -51,7 +51,11 @@ logs_delivery() {
                 start|stop)
                     sd_available || gb_die "The import requires systemd."
                     if [[ "$GB_DRY_RUN" == true ]]; then gb_log "Would $1 the historical import."; return 0; fi
+                    if [[ "$1" == start ]]; then
+                        printf 'After full RustFS acknowledgement the importer removes the exported logs and old traffic database.\n'
+                    fi
                     "$GB_SYSTEMCTL" "$1" --no-block getbible-backfill.service || return 1
+                    printf 'Submitted %s request. Check getbible logs backfill status for progress.\n' "$1"
                     tg_notify info 'RustFS historical import' "Requested $1. Check getbible logs status."
                     return ;;
                 status) action=status; set -- ;;
@@ -65,8 +69,12 @@ logs_delivery() {
 }
 
 logs_archives() {
-    ep_exists "$1" || gb_die "Unknown domain: $1"
-    find "$(ep_log_dir "$1")/archive" -maxdepth 1 -type f -printf '%f %s bytes\n'
+    local dir
+    gb_valid_domain "$1" || gb_die 'Expected a valid domain'
+    dir="$(ep_log_dir "$1")"
+    [[ -d "$dir/archive" && ! -L "$dir" && ! -L "$dir/archive" ]] || { printf 'No local archives for this domain.\n'; return 0; }
+    find "$dir/archive" -maxdepth 1 -type f -name '*.log-rustfs-*.spool' -printf 'Live queue  %f  %s bytes\n' \
+        -o -type f ! -name '*.log-rustfs-*.spool' -printf 'Retained  %f  %s bytes\n'
 }
 
 logs_tail() {

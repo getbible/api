@@ -111,12 +111,18 @@ the protocol endpoint, not a generated documentation page or version index.
 
 - Support fresh installations and ongoing maintenance of this implementation.
   Preserve normal updates, redeployment, certificate renewal and generation
-  rollback. Preserve the 3.x database, sidecars and pending log files on upgrade.
-  Only the explicit read-only backfill may open old traffic databases. Keep
-  request handling independent of compression, object storage and retries.
-  Acknowledge a closed live file only after all its parts succeed with
-  create-only PUTs. Never delete historical inputs or lose an unacknowledged
-  segment. See docs/LOGGING.md.
+  rollback. Preserve the 3.x database, sidecars and pending logs on upgrade.
+  Keep request handling independent of compression, object storage and retries.
+  Reclaim a closed live file only after acknowledgement of all its parts
+  through create-only PUTs. Never discard unacknowledged data.
+- Only operator-started backfill may read the legacy traffic database. Open it
+  read-only. Warn that the first start authorizes automatic removal of local
+  historical sources after delivery. Require acknowledgement of all parts and
+  the completion manifest, then persist a durable local receipt before removing
+  anything. Resume interrupted cleanup from that receipt. Remove only unchanged
+  inventoried legacy traffic databases, matching WAL/SHM sidecars and closed
+  legacy log archives. Never include active files, separately managed recovery
+  backups, CLI state or serving data. See docs/LOGGING.md.
 
 - Preserve both native and Docker execution modes. Docker is one Linux system
   container with systemd, nginx and managed services; keep service identities,

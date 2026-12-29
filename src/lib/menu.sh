@@ -200,21 +200,23 @@ menu_endpoint() {
 
 menu_endpoint_logs() {
     local domain="$1" choice out
+    local -a items=(access "Access log (last 200 lines)" error "Error log (last 200 lines)")
+    case "$(ep_get "$domain" TYPE)" in
+        runtime|mcp) items+=(app "Application log") ;;
+    esac
     while true; do
         choice="$(ui_menu "Logs: $domain" "$(ep_log_dir "$domain")" \
-            access "Access log (last 200 lines)" \
-            error "Error log (last 200 lines)" \
-            app "Application log (runtime domains)" \
+            "${items[@]}" \
             journal "Service journal" \
-            archives "Pending log files" \
+            archives "Local queue and retained legacy files" \
             back "Back")" || return 0
         [[ "$choice" == back ]] && return 0
         out="$(gb_tmpdir)/log.$$"
         case "$choice" in
-            archives) logs_archives "$domain" > "$out" ;;
-            *) cmd_logs "$domain" "$choice" --lines 200 > "$out" 2>&1 || true ;;
+            archives) ( logs_archives "$domain" ) > "$out" 2>&1 || true ;;
+            *) ( cmd_logs "$domain" "$choice" --lines 200 ) > "$out" 2>&1 || true ;;
         esac
-        ui_textbox "$choice: $domain" "$out"
+        ui_textbox "$choice: $domain" "$out" || true
     done
 }
 
@@ -267,8 +269,10 @@ menu_logs() {
         back "Back")" || return 0
     case "$choice" in
         view) domain="$(menu_pick_domain)" || return 0; menu_endpoint_logs "$domain" ;;
-        status|check) ui_run "RustFS delivery" logs_delivery "$choice" ;;
-        start|stop) ui_run "Historical import" logs_delivery backfill "$choice" ;;
+        status|check) ( ui_run "RustFS delivery" logs_delivery "$choice" ) || true ;;
+        start) ui_yesno "Move historical logs" "After RustFS acknowledges the whole export, remove the imported logs and traffic database from this host?" no || return 0
+               ( ui_run "Request historical import start" logs_delivery backfill start ) || true ;;
+        stop) ( ui_run "Request historical import $choice" logs_delivery backfill "$choice" ) || true ;;
     esac
 }
 
