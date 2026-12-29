@@ -3,12 +3,16 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 import duckdb
 
 from tests.integration.rustfs_reader import attach_timings, check_latency, latency_layers
-from tests.integration.rustfs_load import probe_schedule, schedule, shipping_windows
+from tests.integration.rustfs_load import SAMPLER, overlap_counts, probe_schedule, schedule
 
 
 class LatencyLayersTest(unittest.TestCase):
@@ -100,10 +104,44 @@ class LatencyLayersTest(unittest.TestCase):
                 self.assertEqual(mix, now)
             mix = now
 
+    def test_sampler_tracks_real_inode_and_worker_changes_in_the_right_service(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = SAMPLER
+            for path in ("/sys/fs/cgroup", "/var/log/getbible", "/var/lib/getbible"):
+                source = source.replace(path, directory)
+            log = root / "query.example.test/app/v2.log"
+            log.parent.mkdir(parents=True)
+            log.touch()
+            procs = root / "system.slice/getbible-search-v3-fixture.service/cgroup.procs"
+            procs.parent.mkdir(parents=True)
+            procs.write_text("14\n15\n")
+            (procs.parent / "cpu.stat").write_text("nr_throttled 8\n")
+            (root / "cpu.stat").write_text("nr_throttled 0\n")
+            (root / "io.pressure").write_text("some avg10=0.01 total=0\n")
+            with subprocess.Popen([sys.executable, "-IBu", "-c", source, "live"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sampler:
+                self.assertEqual(sampler.stdout.readline(), b"ready\n")
+                replacement = log.with_suffix(".new")
+                replacement.touch()
+                replacement.replace(log)
+                procs.write_text("14\n16\n")
+                (procs.parent / "cpu.stat").write_text("nr_throttled 9\n")
+                (root / "cpu.stat").write_text("nr_throttled 2\n")
+                (root / "io.pressure").write_text("some avg10=0.01 total=5500\n")
+                metrics = json.loads(sampler.communicate(timeout=10)[0])
+            self.assertEqual(metrics["worker_groups"], 1)
+            events = {k: v for _, _, flags in metrics["samples"] for k, v in flags.items()}
+            self.assertEqual(events, {"rotation": ["query-v2"], "workers": ["search-v3"],
+                                      "nr_throttled": ["all"], "service_throttled": ["search-v3"],
+                                      "io_pressure_usec": ["all"]})
+
     def test_unrelated_rows_are_excluded_from_rotation_comparison(self):
         rows = [dict(route="v2/query", started_at=t, elapsed_ms=ms) for t, ms in [(1, 3), (4.8, 30)]]
-        self.assertEqual(shipping_windows([[5, None, 1, 0]], rows + [{}]),
-                         {"ticks": 1, "near": [1, 1], "other": [1, 0]})
+        events = [[4.5, 5, {"rotation": ["query-v2"], "workers": ["search-v2"]}],
+                  [4.825, 5.3, {"nr_throttled": ["all"], "rotation": ["query-v2"]}]]
+        self.assertEqual(overlap_counts(events, rows + [{}]),
+                         {"all": [2, 1, 0], "rotation": [1, 1, 0], "nr_throttled": [1, 1, 0]})
 
     def test_previous_sustained_regression_fails_even_with_correct_http(self):
         self.enterContext(redirect_stdout(StringIO()))

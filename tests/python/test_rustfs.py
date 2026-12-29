@@ -6,13 +6,14 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import find_spec
 import json
+import logging
 from io import StringIO
 import multiprocessing
 import os
 from pathlib import Path
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -426,6 +427,56 @@ class ShippingTest(unittest.TestCase):
             release.set()
             child.join(10)
         self.assertEqual(0, child.exitcode)
+
+    def test_append_handler_honors_rejections_and_replacement_records(self):
+        logger = configure_logging("test.filters", "INFO", str(self.app))
+        handler = logger.handlers[0]
+
+        def reject(record):
+            return False
+
+        handler.addFilter(reject)
+        logger.info("blocked")
+        self.assertFalse(self.app.exists())
+        handler.removeFilter(reject)
+        if sys.version_info >= (3, 12):
+            handler.addFilter(lambda record: logging.makeLogRecord(dict(vars(record), msg="replacement")))
+            logger.info("original")
+            self.assertEqual(json.loads(self.app.read_bytes())["message"], "replacement")
+
+    def test_stalled_local_append_does_not_block_another_request_in_the_same_worker(self):
+        logger = configure_logging("test.siblings", "INFO", str(self.app))
+        started, release, finished = Event(), Event(), Event()
+        write = os.write
+
+        def hold_first(fd, data):
+            if b'"request_id":"first"' in data:
+                started.set()
+                if not release.wait(10):
+                    raise TimeoutError("first write was never released")
+            return write(fd, data)
+
+        def log(identity):
+            logger.info("request", extra={"request_id": identity})
+            if identity == "second":
+                finished.set()
+
+        first = Thread(target=log, args=("first",))
+        second = Thread(target=log, args=("second",))
+        with patch("os.write", new=hold_first):
+            first.start()
+            try:
+                self.assertTrue(started.wait(5))
+                second.start()
+                self.assertTrue(finished.wait(3), "unrelated request waited on the first append")
+                self.assertEqual(json.loads(self.app.read_bytes())["request_id"], "second")
+            finally:
+                release.set()
+                first.join(5)
+                if second.ident is not None:
+                    second.join(5)
+        self.assertEqual([json.loads(line)["request_id"] for line in self.app.read_bytes().splitlines()],
+                         ["second", "first"])
 
     def test_append_errors_cannot_escape_api_hooks_or_echo_request_details(self):
         for call in ("open", "write", "close"):

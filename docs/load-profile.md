@@ -74,11 +74,16 @@ It also reports mean CPU cores, sampled peak memory including file cache,
 block I/O byte deltas and peak pending bytes and oldest pending age. A single
 process samples origin memory every two seconds, reads the latest shipper
 snapshot twice a second, and reports CPU throttling and pressure deltas.
-Rotation windows count dynamic starts and responses over 20 ms within the
-half second preceding a rotation heartbeat and outside that window. The
-heartbeat marks completion of a tick. It cannot identify an exact rename
-or establish a cause.
-A null value means the corresponding controller or shipper is unavailable.
+For each half-second interval the sampler checks for application log inode
+changes, service process changes, CPU throttling per service and on the
+origin, and at least 5 ms of CPU, I/O or memory pressure on the origin. The reported
+`overlap_counts` arrays count dynamic requests, those exceeding 20 ms
+and those exceeding 50 ms, in that order. The `all` entry covers the full
+phase. Rotation and process changes only count for the corresponding API
+and version. A request may overlap several conditions. A sampled change
+shows timing proximity and cannot establish a cause. `worker_groups`
+counts observed service groups at the end, with four expected. A null
+counter means the corresponding controller or shipper is unavailable.
 
 Recovery starts from the failed offline import. The sampler must observe
 the same job acknowledge additional parts and rows before the last scheduled
@@ -99,7 +104,8 @@ query and search units on both images before warm-up. It times the Python
 logging handler and records garbage collections of at least 1 ms in the
 serving process. The observer and trace files live under `/run` in the
 test containers. The reader uses temporary response IDs to correlate
-measurements. Only aggregate results reach Actions.
+measurements. A missing handler trace for a measured dynamic request
+fails the comparison. Only aggregate results reach Actions.
 
 After recovery, four 12-second blocks compare the same warm API processes
 with shipping active, paused, paused and active. Each block sends 576

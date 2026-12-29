@@ -25,8 +25,11 @@ failures preserve the affected segment. Delivery can lag during outages.
 New and older files share the queue. The rotation interval is a target.
 Local queue alerts never authorize discarding unacknowledged events.
 
-Each normal runtime event uses one append. A leading tab (legal JSON
-whitespace) lets the reader separate the next complete event after an
+Each runtime thread opens its own descriptor, issues one local `O_APPEND`
+write for the complete event and closes it. A slow append can delay that
+request. Other threads do not wait for the handler to release a shared
+stream lock. The filesystem and CPU remain shared resources. A leading tab
+(legal JSON whitespace) lets the reader separate the next complete event after an
 interrupted write. Check the service warning and `incomplete_appends` in
 the affected envelope. Lost bytes cannot be recreated. Invalid UTF-8 bytes
 in an otherwise structured line become replacement characters, with an

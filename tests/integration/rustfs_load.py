@@ -191,17 +191,57 @@ before = counters()
 memory = age = None
 pending = 0
 samples = []
+def workers():
+    identities = {}
+    for kind in ('query', 'search'):
+        for version in ('v2', 'v3'):
+            label = kind + '-' + version
+            log = Path('/var/log/getbible') / (kind + '.example.test') / 'app' / (version + '.log')
+            try:
+                inode = log.stat().st_ino
+            except FileNotFoundError:
+                inode = None
+            processes = []
+            throttled = 0
+            for unit in (root / 'system.slice').glob('getbible-' + label + '-*.service'):
+                processes.extend((controller(unit / 'cgroup.procs') or '').split())
+                match = re.search(r'^nr_throttled ([0-9]+)$', controller(unit / 'cpu.stat') or '', re.M)
+                if match:
+                    throttled += int(match[1])
+            identities[label] = (inode, sorted(processes), throttled)
+    return identities
+
+previous = workers()
+previous_cpu = before
+previous_time = time.time()
 next_check = start
 print('ready', flush=True)
 done = False
 while True:
-    if status.is_file():
+    if sys.argv[1] not in ("probe1", "probe2") and status.is_file():
         state = json.loads(status.read_bytes())
         pending = max(pending, state['pending_bytes'])
         age = max(age or 0, state.get('oldest_pending_age_seconds') or 0)
-        stamp = state.get('heartbeat')
-        if stamp and (not samples or samples[-1][0] != stamp):
-            samples.append([stamp, state.get('last_success'), state.get('rotated', 0), state.get('uploaded_files', 0)])
+    current_cpu = counters()
+    current_workers = workers()
+    flags = {}
+    for label, (inode, pids, throttled) in current_workers.items():
+        old_inode, old_pids, old_throttled = previous[label]
+        if throttled > old_throttled:
+            flags.setdefault('service_throttled', []).append(label)
+        if inode and old_inode and old_inode != inode:
+            flags.setdefault('rotation', []).append(label)
+        if pids != old_pids:
+            flags.setdefault('workers', []).append(label)
+    for name, limit in [('nr_throttled', 1), ('cpu_pressure_usec', 5000), ('io_pressure_usec', 5000),
+                        ('memory_pressure_usec', 5000)]:
+        a, b = previous_cpu[name], current_cpu[name]
+        if a is not None and b is not None and b - a >= limit:
+            flags[name] = ['all']
+    stamp = time.time()
+    if flags:
+        samples.append([previous_time, stamp, flags])
+    previous, previous_cpu, previous_time = current_workers, current_cpu, stamp
     now = time.monotonic()
     if done or now >= next_check:
         next_check = now + 2
@@ -225,7 +265,8 @@ deltas = {key: value - before[key] if value is not None and before[key] is not N
 used = deltas.pop('usage_usec')
 print(json.dumps(dict(**deltas, cpu_cores=None if used is None else round(used/1e6/(time.monotonic()-start), 3),
     peak_memory_mib=None if memory is None else round(memory/2**20, 1),
-    shipper_samples=samples, peak_pending_bytes=pending if age is not None else None,
+    worker_groups=sum(bool(pids) for _, pids, _ in previous.values()), samples=samples,
+    peak_pending_bytes=pending if age is not None else None,
     oldest_pending_s=None if age is None else round(age, 1),
     progress_at=progress_at, backfill_failed=failed)))
 """
@@ -236,22 +277,27 @@ def percentiles(values, prefix=""):
     return {f"{prefix}p{p}_ms": round(values[math.ceil(len(values) * p / 100) - 1], 3) for p in (95, 99)}
 
 
-def shipping_windows(samples, rows):
-    """Compare request starts near observed rotation ticks with all others."""
-    # The heartbeat marks the end of a tick, not the exact time of rename.
-    # Treat the preceding 500 ms as a comparison window, never as causality.
-    ticks = [stamp for stamp, _, rotated, _ in samples if rotated]
-    if not ticks:
-        return None
-    counts = {"near": [0, 0], "other": [0, 0]}
+def overlap_counts(windows, rows):
+    """Overlapping samples are evidence of timing, not causality."""
+    counts = defaultdict(lambda: [0, 0, 0])
     for row in rows:
-        if row.get("route", "").split("/")[-1] not in ("cold", "query", "post"):
+        if "route" not in row:
             continue
-        nearby = any(0 <= stamp - row["started_at"] <= .5 for stamp in ticks)
-        group = counts["near" if nearby else "other"]
-        group[0] += 1
-        group[1] += row["elapsed_ms"] > 20
-    return dict(ticks=len(ticks), **counts)
+        version, route = row["route"].split("/")
+        if route not in ("cold", "query", "post"):
+            continue
+        unit = ("query-" if route == "query" else "search-") + version
+        start = row["started_at"]
+        end = start + row["elapsed_ms"] / 1000
+        seen = {"all"}
+        for a, b, events in windows:
+            if start <= b and end >= a:
+                seen.update(k for k, targets in events.items() if unit in targets or "all" in targets)
+        for name in seen:
+            counts[name][0] += 1
+            counts[name][1] += row["elapsed_ms"] > 20
+            counts[name][2] += row["elapsed_ms"] > 50
+    return dict(counts)
 
 
 def probe_schedule(block):
@@ -264,26 +310,13 @@ def probe_schedule(block):
                next(offset) if route == "cold" else 0)
 
 
-def probe(port, directory, sample, corpus, block):
-    """The shell controls the disposable worker. Keep all receipts for reconciliation."""
-    mode = ("active", "paused", "paused", "active")[block]
-    path = directory / "recovery.json"
-    rows = json.loads(path.read_bytes())
-    jobs = []
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        start = time.monotonic()
-        for at, route, client, version, offset in probe_schedule(block):
-            time.sleep(max(0, start + at - time.monotonic()))
-            jobs.append(pool.submit(request, port, route, client, version, sample, corpus[version], offset, start + at))
-    times = []
-    for job in jobs:
-        row, elapsed, _ = job.result()
-        assert row["status"] == 200
-        row["probe"] = mode
-        rows.append(row)
-        times.append(elapsed)
-    print("Worker comparison", block, mode, json.dumps(dict(count=len(times), **percentiles(times))))
-    path.write_text(json.dumps(rows))
+def workload(phase):
+    if phase.startswith("probe"):
+        yield from probe_schedule(int(phase[-1]))
+    else:
+        for i, (at, route, client, version) in enumerate(schedule(), 1):
+            # Keep cache-miss pagination keys distinct across all phases.
+            yield at, route, client, version, i * len(PHASES) + PHASES.index(phase)
 
 
 def main(port, phase, directory, container):
@@ -291,26 +324,24 @@ def main(port, phase, directory, container):
     assert os.environ["GB_TEST_TOKEN"] and re.fullmatch("[0-9a-f]{12,64}", container)
     sample = json.loads((directory / "selection.json").read_bytes())
     corpus = {version: fixture(directory, sample, version) for version in ("v2", "v3")}
-    if re.fullmatch("probe[0-3]", phase):
-        return probe(port, directory, sample, corpus, int(phase[-1]))
-    assert phase in PHASES
-    receipts = directory / f"{phase}.json"
+    probe = bool(re.fullmatch("probe[0-3]", phase))
+    assert phase in PHASES or probe
+    receipts = directory / ("recovery.json" if probe else f"{phase}.json")
     rows = json.loads(receipts.read_bytes())
     jobs = []
-    print("Starting sustained HTTP", phase, SECONDS, "seconds", flush=True)
+    previous_count = len(rows)
+    print("Starting sustained HTTP", phase, flush=True)
     cmd = ["docker", "exec", "-i", "--user", "root", container, "python3", "-IBu", "-c", SAMPLER, phase]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sampler:
         assert sampler.stdout.readline() == b"ready\n"
         start = time.monotonic()
         with ThreadPoolExecutor(max_workers=16) as pool:
-            for i, (at, route, client, version) in enumerate(schedule(), 1):
+            for i, (at, route, client, version, offset) in enumerate(workload(phase), 1):
                 time.sleep(max(0, start + at - time.monotonic()))
                 if phase == "recovery" and i == 17:
                     jobs[0][1].result()
                     recovery_start = time.time()
                     (directory / "recovery.measuring").touch()
-                # Separate cold keys even if a previous phase's cache survives.
-                offset = i * len(PHASES) + PHASES.index(phase)
                 assert offset <= 10000
                 job = pool.submit(request, port, route, client, version, sample, corpus[version], offset, start + at)
                 jobs.append((f"{version}/{route}", job))
@@ -319,7 +350,7 @@ def main(port, phase, directory, container):
         metrics = json.loads(sampler.communicate(timeout=10)[0])
         assert sampler.returncode == 0
 
-    samples = metrics.pop("shipper_samples")
+    samples = metrics.pop("samples")
     progress_at = metrics.pop("progress_at")
     failed = metrics.pop("backfill_failed")
     if phase == "recovery":
@@ -340,8 +371,10 @@ def main(port, phase, directory, container):
         codes[row["status"]] += 1
         times[route].append(elapsed)
         dispatch[route].append(delay)
+        if probe:
+            row["probe"] = ("active", "paused", "paused", "active")[int(phase[-1])]
         rows.append(row)
-    metrics["rotation_windows"] = shipping_windows(samples, rows)
+    metrics["overlap_counts"] = overlap_counts(samples, rows[previous_count:])
     rates = dict(achieved_rps=round(sum(codes.values()) / duration, 2), http_200_rps=round(codes[200] / duration, 2))
     print("Sustained HTTP", phase, json.dumps(dict(
         seconds=round(duration, 2), sent=len(jobs), status=codes, unexpected=sum(errors.values()),
@@ -356,7 +389,11 @@ def main(port, phase, directory, container):
         timings[name] = stats
         previous = {"baseline": reference["routes"][name]} if reference else {}
         print("Sustained route", phase, name, json.dumps(dict(count=len(values), **stats, **previous)))
-    assert not errors and codes[401] and codes[429]
+    assert not errors
+    if probe:
+        assert codes == {200: 576}
+    else:
+        assert codes[401] and codes[429]
     assert codes[200] / duration >= 11.6
     if phase == "baseline":
         baseline.write_text(json.dumps(dict(routes=timings, summary=dict(**rates, **metrics))))
