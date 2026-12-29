@@ -1,0 +1,176 @@
+"""Read the disposable RustFS archive independently of the API container."""
+
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+import boto3
+from botocore.config import Config
+import duckdb
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.query import register
+
+
+class Pending(Exception):
+    """The last rotation or upload may still be in flight."""
+
+
+def expected_requests(directory, live_only):
+    expected = {}
+    phases = ("live",) if live_only else ("baseline", "live", "offline", "recovery")
+    for phase in phases:
+        records = json.loads((directory / f"{phase}.json").read_text())
+        assert records and any("mcp_method" in r for r in records), f"No MCP requests for {phase}"
+        for record in records:
+            identity = record["request_id"]
+            assert identity not in expected, "Duplicate response ID in HTTP traffic"
+            expected[identity] = dict(record, phase=phase)
+    if not live_only:
+        expected["deadbeef" * 4] = dict(phase="archive", endpoint="static.example.test",
+                                      status=200, time=1700000000)
+    return expected
+
+
+def reconcile(db, expected):
+    # The 3.x table and archived logs can overlap. A 4.x request must have
+    # exactly one raw nginx observation, even if its upload was retried.
+    edges = Counter()
+    imported = set()
+    for identity, source, key in db.execute(
+            "SELECT request_id, source, object_key FROM events WHERE origin_candidate").fetchall():
+        if identity not in expected:
+            continue  # Deployment and readiness checks also exercise these fixtures.
+        phase = expected[identity]["phase"]
+        historical = phase in ("baseline", "archive")
+        assert key.startswith("backfill/" if historical else "live/"), f"Wrong prefix for {phase}"
+        if source == "legacy_request":
+            imported.add(identity)
+        else:
+            edges[identity] += 1
+            assert edges[identity] == 1, f"Duplicate nginx record in {phase}"
+    if any(r["phase"] == "baseline" for r in expected.values()):
+        assert imported, "No measured requests imported from the 3.x database"
+        assert edges["deadbeef" * 4] == 1, "Missing unread 3.x archive record"
+
+    seen = set()
+    waiting = 0
+    for identity, domain, status, size, stamp, cache, kind, method, outcome, tool in db.execute("""
+            SELECT request_id, endpoint, status, response_bytes, epoch(event_time), cache,
+                   endpoint_kind, mcp_method, mcp_outcome, mcp_tool FROM origins""").fetchall():
+        if identity not in expected:
+            continue
+        assert identity not in seen, "Duplicate origin in the DuckDB reader"
+        seen.add(identity)
+        record = expected[identity]
+        phase = record["phase"]
+        assert (domain, status) == (record["endpoint"], record["status"]), f"HTTP mismatch in {phase}"
+        if "bytes" in record:
+            assert size == record["bytes"], f"{phase} {domain} HTTP {status} response bytes differ"
+        if "cache" in record:
+            assert cache == record["cache"], f"{phase} {domain} cache status differs"
+        tolerance = 0 if phase == "archive" else 15
+        assert stamp is not None and abs(stamp - record["time"]) <= tolerance, f"Wrong {phase} event time"
+        if "mcp_method" in record:
+            if not outcome:
+                waiting += 1  # The MCP worker and nginx can rotate in different batches.
+                continue
+            assert (kind, method, outcome, tool) == (
+                "mcp", record["mcp_method"], record["mcp_outcome"], record.get("mcp_tool")
+            ), f"MCP metadata mismatch in {phase}"
+    if waiting or len(seen) != len(expected):
+        missing = Counter(expected[i]["phase"] for i in expected.keys() - seen)
+        raise Pending(f"Missing origins by phase {dict(missing)}, awaiting MCP metadata for {waiting}")
+    return len(imported)
+
+
+def inspect(db, s3, bucket, prefix, keys, expected, live_only):
+    def control(key):
+        with s3.get_object(Bucket=bucket, Key=prefix + key)["Body"] as body:
+            return json.load(body)
+
+    probes = [k for k in keys if k.startswith("_probe/")]
+    history = [k for k in keys if k.startswith("backfill/")]
+    files = [k for k in keys if k.endswith(".parquet")]
+    manifests = [k for k in history if "/_complete-" in k]
+    assert len(keys) == len(probes) + len(manifests) + len(files), "Unexpected object format"
+    assert not live_only or not history, "Backfill started without operator approval"
+    if not probes or not files or (not live_only and not manifests):
+        raise Pending("Waiting for RustFS probe, event objects or completion manifest")
+    assert control(probes[0]) == {"schema": 1, "event": "getbible_probe"}
+    paths = [f"s3://{bucket}/{prefix}{name}" for name in files]
+    codecs = db.execute("SELECT DISTINCT compression FROM parquet_metadata(?)", [paths]).fetchall()
+    assert codecs == [("ZSTD",)], "Expected Zstandard compression on every Parquet column"
+    # A later rotation may have added objects since the preceding snapshot.
+    db.execute("DROP VIEW IF EXISTS origins")
+    db.execute("DROP VIEW IF EXISTS events")
+    register(db, *paths)
+    token = os.environ["GB_TEST_TOKEN"]
+    assert token and not db.execute("SELECT count(*) FROM events WHERE contains(envelope, ?)",
+                                    [token]).fetchone()[0], "Test bearer credential leaked"
+    assert db.execute("SELECT DISTINCT source_id FROM events").fetchall() == [(prefix.split("/")[-2],)]
+    if not live_only:
+        assert len(manifests) == 1, "Expected a single completed historical move"
+        manifest = control(manifests[0])
+        assert manifest["database"] and manifest["archives"] and manifest["schema"] == 1
+        assert all(k.startswith(f"backfill/{manifest['job']}/") for k in history)
+        assert manifest["parts"] == len(history) - 1, "Backfill manifest part count differs"
+        rows = db.execute("SELECT count(*) FROM events WHERE starts_with(object_key, 'backfill/')").fetchone()[0]
+        assert manifest["rows"] == rows, "Backfill manifest row count differs"
+    imported = reconcile(db, expected)
+    print(f"DuckDB verified {len(expected)} unique origins ({imported} from SQLite), "
+          f"{len(files)} Zstd Parquet objects, {len(manifests)} completion manifests.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("phase", choices=["live", "final"], nargs="?", default="final")
+    args = parser.parse_args()
+    if not __debug__:
+        raise SystemExit("Assertions must be enabled for acceptance tests")
+    live_only = args.phase == "live"
+    expected = expected_requests(args.directory, live_only)
+    endpoint = os.environ["AWS_ENDPOINT_URL"]
+    assert re.fullmatch(r"http://127\.0\.0\.1:\d+", endpoint), "Use only the local test server"
+    bucket = os.environ["S3_BUCKET"]
+    prefix = os.environ["S3_PREFIX"].rstrip("/") + "/"
+    key = os.environ["AWS_ACCESS_KEY_ID"]
+    secret = os.environ["AWS_SECRET_ACCESS_KEY"]
+    s3 = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1",
+                      aws_access_key_id=key, aws_secret_access_key=secret,
+                      config=Config(s3={"addressing_style": "path"}, signature_version="s3v4"))
+    with duckdb.connect() as db:
+        db.execute("LOAD httpfs")
+        # These are generated exclusively for this reader. No persistent secret.
+        try:
+            db.execute(f"""CREATE TEMPORARY SECRET reader (
+                TYPE S3, KEY_ID '{key.replace("'", "''")}', SECRET '{secret.replace("'", "''")}',
+                REGION 'us-east-1', ENDPOINT '{endpoint.removeprefix("http://")}',
+                USE_SSL false, URL_STYLE 'path')""")
+        except duckdb.Error:
+            raise RuntimeError("Cannot configure the isolated DuckDB reader") from None
+        previous = None
+        deadline = time.monotonic() + 90
+        while True:
+            pages = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+            keys = sorted(item["Key"][len(prefix):] for page in pages for item in page.get("Contents", []))
+            if keys != previous:
+                try:
+                    inspect(db, s3, bucket, prefix, keys, expected, live_only)
+                    return
+                except Pending as exc:
+                    reason = str(exc)
+                previous = keys
+            if time.monotonic() >= deadline:
+                raise SystemExit(reason)
+            time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()

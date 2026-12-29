@@ -54,17 +54,24 @@ jobs:
 
   docker:
     needs: manager-package
-    name: Candidate package / Docker upgrade / ${{ matrix.arch }}
+    name: Candidate package / ${{ matrix.suite }} / ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
             runner: ubuntu-24.04
+            suite: Docker upgrade
           - arch: arm64
             runner: ubuntu-24.04-arm
+            suite: Docker upgrade
+          - arch: amd64
+            runner: ubuntu-24.04
+            suite: RustFS
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+    timeout-minutes: ${{ matrix.suite == 'RustFS' && 35 || 75 }}
+    env:
+      PRIVATE_ORIGIN_TEST: ${{ matrix.suite == 'RustFS' && github.actor != 'dependabot[bot]' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) }}
     permissions:
       contents: read
       packages: read
@@ -84,6 +91,7 @@ jobs:
         run: |
           mv dist/getbible-api_*_all.deb dist/candidate.deb
           test "$(dpkg-deb -f dist/candidate.deb Version)" = "$(cat VERSION)"
+          # shellcheck disable=SC2016 # Match literal Dockerfile parameters.
           sed -e '/^RUN <<.SH.$/i COPY --from=manager /candidate.deb /tmp/candidate.deb' \
               -e 's/"getbible-api${GETBIBLE_VERSION:+=\$GETBIBLE_VERSION}"/\/tmp\/candidate.deb/' \
               Dockerfile > Dockerfile.acceptance
@@ -103,7 +111,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           provenance: false
           cache-from: type=gha,scope=getbible-upgrade-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=getbible-upgrade-${{ matrix.arch }}
+          cache-to: ${{ matrix.suite == 'Docker upgrade' && format('type=gha,mode=max,scope=getbible-upgrade-{0}', matrix.arch) || '' }}
       - name: Install acceptance prerequisites
         run: |
           for list in /etc/apt/sources.list.d/*; do
@@ -112,7 +120,7 @@ jobs:
             fi
           done
           sudo apt-get update
-          sudo apt-get install -y haproxy shellcheck
+          sudo apt-get install -y haproxy shellcheck python3-venv jq unzip
       # The production baseline is private. Forks still exercise the complete
       # offline candidate; main always requires the real cross-image migration.
       - uses: docker/login-action@v4
@@ -121,8 +129,51 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      - name: Set up the isolated Git identity
+        if: env.PRIVATE_ORIGIN_TEST == 'true'
+        uses: octoleo/git-user@467d99df51e136ec37d9fcb8eb1b6ba882eca6e7 # v2
+        env:
+          HOME: ${{ runner.temp }}/getbible-git
+          GNUPGHOME: ${{ runner.temp }}/getbible-git/.gnupg
+        with:
+          gpg-key: ${{ secrets.GPG_KEY }}
+          gpg-user: ${{ secrets.GPG_USER }}
+          ssh-key: ${{ secrets.SSH_KEY }}
+          ssh-pub: ${{ secrets.SSH_PUB }}
+          git-user: ${{ secrets.GIT_USER }}
+          git-email: ${{ secrets.GIT_EMAIL }}
+      - name: Sparse private Git checkout for the disposable origin
+        if: env.PRIVATE_ORIGIN_TEST == 'true'
+        timeout-minutes: 5
+        env:
+          HOME: ${{ runner.temp }}/getbible-git
+          GB_CI_DISPOSABLE_HOST: '1'
+        run: bash tests/integration/rustfs-corpus.sh
+      - name: Remove the Git identity before running any containers
+        if: always() && matrix.suite == 'RustFS'
+        run: |
+          git_home="${RUNNER_TEMP:?}/getbible-git"
+          if [[ -d "$git_home/.gnupg" ]]; then
+            GNUPGHOME="$git_home/.gnupg" gpgconf --kill gpg-agent
+          fi
+          rm -rf -- "$git_home"
+      - name: Exercise the PR image with a populated 3.8.0 origin and isolated RustFS
+        if: env.PRIVATE_ORIGIN_TEST == 'true'
+        env:
+          GETBIBLE_TEST_PREVIOUS_IMAGE: ghcr.io/getbible/api:3.8.0
+          GETBIBLE_TEST_RUSTFS: '1'
+          GB_CI_DISPOSABLE_HOST: '1'
+        run: |
+          baseline="ghcr.io/getbible/api@sha256:e2cc210c03564c14ef8d3ba4c47d379f50d7b41bc1599dc3d6815b1f80bc55a1"
+          docker pull "$baseline"
+          docker tag "$baseline" "$GETBIBLE_TEST_PREVIOUS_IMAGE"
+          test "$(docker run --rm --network=none --entrypoint /bin/cat getbible-api-test:ci /usr/lib/getbible-api/DEBIAN_REVISION)" = "$GITHUB_SHA"
+          tests/integration/docker.sh
+      - name: Discard temporary Git inputs even if container setup failed
+        if: always() && matrix.suite == 'RustFS'
+        run: rm -rf -- "${RUNNER_TEMP:?}/getbible-input"
       - name: Pull the previous source-based image for migration acceptance
-        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+        if: matrix.suite == 'Docker upgrade' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
           IMAGE: ghcr.io/getbible/api:3.5.1
         run: |
@@ -131,10 +182,11 @@ jobs:
           docker tag "$baseline" "$IMAGE"
           printf 'GETBIBLE_TEST_PREVIOUS_IMAGE=%s\n' "$IMAGE" >> "$GITHUB_ENV"
       - name: Exercise actual systemd, offline deployment and container recreation
+        if: matrix.suite == 'Docker upgrade'
         shell: bash
         run: tests/integration/docker.sh 2>&1 | tee "$RUNNER_TEMP/upgrade-acceptance.log"
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && matrix.suite == 'Docker upgrade'
         with:
           name: upgrade-acceptance-log-${{ matrix.arch }}
           path: ${{ runner.temp }}/upgrade-acceptance.log

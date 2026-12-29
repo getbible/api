@@ -19,7 +19,7 @@ if sys.argv[1] == "before":
     subprocess.run(["systemctl", "stop", "getbible-logrotate.timer", "getbible-logrotate.service",
                     "getbible-telemetry.service"], check=True)
     archive.parent.mkdir(exist_ok=True)
-    archive.write_bytes(b"unread legacy fixture\n")
+    archive.write_text(json.dumps(dict(time=1700000000, status=200, request_id="deadbeef" * 4)) + "\n")
     # Persist a dashboard vhost just as an enabled legacy installation would.
     nginx = Path("/etc/nginx")
     route = nginx / "sites-available/getbible-dashboard.conf"
@@ -107,7 +107,25 @@ upgrade_released_image() {
         manager deploy runtime --domain "$kind.example.test" --kind "$kind" --repository /srv/getbible/ci-fixture \
             --warm test --default-translation test --default-reference Ge1:1 --access open --staged
     done
-    manager deploy mcp --domain "$MCP_DOMAIN" --access open --origin http://127.0.0.1:80 --staged
+    local -a mcp_settings=()
+    if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
+        manager version add static.example.test v3 --repo file:///srv/getbible/ci-origin.git --path v3
+        manager sync static.example.test v3 --force
+        rustfs_study_domains
+        container sh -c 'cat > /etc/getbible/mcp-fixture.env' <<'ENV'
+GETBIBLE_API_V2_BASE=https://static.example.test/v2
+GETBIBLE_API_V3_BASE=https://static.example.test/v3
+GETBIBLE_QUERY_V2_BASE=https://query.example.test/v2
+GETBIBLE_QUERY_V3_BASE=https://query.example.test/v3
+GETBIBLE_BOOKMARKS_BASE=https://bookmarks.example.test/v1
+GETBIBLE_DICTIONARIES_BASE=https://dictionaries.example.test/v1
+GETBIBLE_COMMENTARIES_BASE=https://commentaries.example.test/v1
+GETBIBLE_SEARCH_V2_BASE=https://search.example.test/v2
+GETBIBLE_SEARCH_V3_BASE=https://search.example.test/v3
+ENV
+        mcp_settings=(--env-file /etc/getbible/mcp-fixture.env)
+    fi
+    manager deploy mcp --domain "$MCP_DOMAIN" --access open --origin http://127.0.0.1:80 "${mcp_settings[@]}" --staged
     for kind in query search; do
         manager version add "$kind.example.test" v3 --repository /srv/getbible/ci-fixture \
             --warm test --default-translation test --default-reference Ge1:1
@@ -116,13 +134,24 @@ upgrade_released_image() {
         python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
     manager access query.example.test token
     released_domain_state > "$TEST_ROOT/released-state"
+    if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
+        rustfs_traffic baseline
+        rustfs_wait_for_history
+    fi
     released_history before
     old_manager="$(container sed -n 's/^ExecStart=\([^ ]*\) infrastructure-prepare .*/\1/p' /etc/systemd/system/getbible-prepare.service)"
     container test -x "$old_manager"
     compose down --timeout 120
 
+    if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
+        DEPLOYMENT_COMPOSE="$TEST_ROOT/candidate/compose.yaml"
+        DEPLOYMENT_ENV="$TEST_ROOT/candidate/.env"
+    fi
     GETBIBLE_IMAGE_REPOSITORY="$candidate_repo"
     GETBIBLE_IMAGE_TAG="$candidate_tag"
+    if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
+        rustfs_cutover
+    fi
     candidate_version="$(docker run --rm --network=none --entrypoint /usr/bin/getbible-api "$BASE_IMAGE" --version)"
     dpkg --compare-versions "$candidate_version" gt "$prior_version"
     compose up -d --wait --wait-timeout 240
@@ -142,6 +171,9 @@ upgrade_released_image() {
     released_history after
     released_domain_state > "$TEST_ROOT/candidate-state"
     cmp "$TEST_ROOT/released-state" "$TEST_ROOT/candidate-state"
+    if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
+        rustfs_exercise
+    fi
     compose down --timeout 120
     printf 'Verified populated %s -> %s package-backed image migration.\n' "$prior_version" "$candidate_version"
 }

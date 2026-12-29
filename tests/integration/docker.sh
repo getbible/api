@@ -23,6 +23,7 @@ CONTAINER=""
 MCP_DOMAIN=mcp.example.test
 MCP_ROOT=/opt/getbible/mcp/mcp_example_test
 UPGRADE_IMAGES=()
+RUSTFS_CONTAINER=""
 compose() { docker compose --env-file "${DEPLOYMENT_ENV:-/dev/null}" -p "$PROJECT" -f "${DEPLOYMENT_COMPOSE:-$ROOT/compose.yaml}" "$@"; }
 container() { compose exec -T --user root getbible "$@"; }
 manager() { container env GB_UI=none GB_YES=true GB_VERIFY_PUBLIC=false getbible "$@" --yes; }
@@ -38,6 +39,9 @@ cleanup() {
         [[ -z "$CONTAINER" ]] || docker exec "$CONTAINER" journalctl --no-pager -n 150 || true
     fi
     [[ -z "$PROXY_PID" ]] || { kill "$PROXY_PID" 2>/dev/null || true; wait "$PROXY_PID" 2>/dev/null || true; }
+    if [[ -n "${RUSTFS_CONTAINER:-}" ]]; then
+        docker rm -f "$RUSTFS_CONTAINER" || true
+    fi
     compose down --timeout 120 || true
     (( ${#UPGRADE_IMAGES[@]} == 0 )) || docker image rm "${UPGRADE_IMAGES[@]}" || true
     # Files belong to the real service users in the image.
@@ -115,10 +119,14 @@ mcp_log_check() {
 }
 
 prepare_fixture_repository() {
-    docker cp "$ROOT/tests/python/fixtures/repository" "$CONTAINER:/srv/getbible/ci-fixture"
+    if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
+        docker cp "$TEST_ROOT/corpus" "$CONTAINER:/srv/getbible/ci-fixture"
+    else
+        docker cp "$ROOT/tests/python/fixtures/repository" "$CONTAINER:/srv/getbible/ci-fixture"
+    fi
     container bash -Eeuo pipefail -c 'chown -R root:root /srv/getbible/ci-fixture
     chmod -R a+rX /srv/getbible/ci-fixture
-    cp -a /srv/getbible/ci-fixture/v2 /srv/getbible/ci-fixture/v3
+    test -d /srv/getbible/ci-fixture/v3 || cp -a /srv/getbible/ci-fixture/v2 /srv/getbible/ci-fixture/v3
     git -C /srv/getbible/ci-fixture init --initial-branch=master
     git -C /srv/getbible/ci-fixture add .
     git -C /srv/getbible/ci-fixture -c user.name=Fixture -c user.email=fixture@example.test commit -m Fixture
@@ -150,6 +158,20 @@ extract_deployment_files() (
 )
 
 BASE_IMAGE="$GETBIBLE_IMAGE_REPOSITORY:$GETBIBLE_IMAGE_TAG"
+if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
+    [[ "${GB_CI_DISPOSABLE_HOST:-}" == 1 && "$GETBIBLE_TEST_PREVIOUS_IMAGE" == ghcr.io/getbible/api:3.8.0 ]]
+    # Only explicit aggregate results go to Actions. Even the error trap,
+    # Compose diagnostics and journal go to the disposable test directory.
+    exec 3>&1 >"$TEST_ROOT/private.log" 2>&1
+    trap 'printf "RustFS acceptance failed in %s at line %s (exit %s).\n" "${BASH_SOURCE[0]##*/}" "$LINENO" "$?" >&3' ERR
+    # shellcheck source=tests/integration/upgrade-released-image.sh
+    source "$ROOT/tests/integration/upgrade-released-image.sh"
+    # shellcheck source=tests/integration/rustfs-acceptance.sh
+    source "$ROOT/tests/integration/rustfs-acceptance.sh"
+    rustfs_acceptance
+    exit 0
+fi
+
 # Measure a streaming, reproducible archive proxy without writing an image
 # tarball on the runner. This is not an estimate of registry delta downloads.
 image_bytes="$(docker image inspect --format '{{.Size}}' "$BASE_IMAGE")"
