@@ -108,7 +108,7 @@ class RustFS:
                               verify=ca or True, config=config)
         return cls(client, bucket, prefix + "/" + source)
 
-    def put_once(self, key: str, data: bytes) -> str:
+    def put_once(self, key: str, data: bytes, *, allow_duplicate: bool = True) -> str:
         """Accept only successful PUT or a duplicate of this exact content-addressed key."""
         suffix = ".ndjson.gz"
         if not key.endswith(suffix) or not all(map(_component, key.split("/"))):
@@ -124,8 +124,10 @@ class RustFS:
         except Exception as exc:
             # A previous attempt might have committed before the connection failed.
             # A different body would have a different key. 409s and timeouts retry.
-            status = (getattr(exc, "response", None) or {}).get("ResponseMetadata", {}).get("HTTPStatusCode")
-            if status != 412:
+            # A generic HTTP 412 from an intermediary is not an S3 acknowledgement.
+            error = getattr(exc, "response", None) or {}
+            status = error.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if not (allow_duplicate and status == 412 and error.get("Error", {}).get("Code") == "PreconditionFailed"):
                 raise DeliveryError("put_failed" + (f"_{status}" if isinstance(status, int) else "")) from None
         else:
             if response.get("ResponseMetadata", {}).get("HTTPStatusCode") not in (200, 201, 204):
@@ -135,4 +137,4 @@ class RustFS:
     def probe(self) -> str:
         """Exercise a fresh conditional write, without any read, list or delete."""
         data = pack(b'{"schema":1,"event":"getbible_probe"}\n')
-        return self.put_once(f"_probe/{uuid.uuid4().hex}.ndjson.gz", data)
+        return self.put_once(f"_probe/{uuid.uuid4().hex}.ndjson.gz", data, allow_duplicate=False)

@@ -8,6 +8,7 @@ from unittest.mock import patch
 import fcntl
 import gzip
 import json
+import signal
 import sqlite3
 import sys
 import tempfile
@@ -241,9 +242,91 @@ class BackfillTests(unittest.TestCase):
         self.cutover.write_bytes(cutover)
         with self.lock.open('rb') as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
-            self.assert_incomplete()
+            with patch.object(Backfill, "_inventory") as inspect:
+                self.assert_incomplete()
+                inspect.assert_not_called()
+        self.assertFalse(list(self.status.parent.rglob("inputs.json")))
         self.assertFalse(self.archived.calls)
         self.assertEqual(before, self.db.read_bytes())
+
+    def test_missing_collector_lock_never_invents_a_sealed_database(self):
+        self.history().close()
+        self.lock.unlink()
+        self.assert_incomplete()
+        self.assertFalse(self.lock.exists())
+        self.assertFalse(list(self.status.parent.rglob("inputs.json")))
+        self.assertFalse(self.archived.calls)
+
+    def test_inventory_waits_for_last_writer_before_any_table_upload(self):
+        self.history(3).close()
+        path = self.archive / "access.log-legacy.spool"
+        path.write_bytes(b'{"request_id":"before"}\n')
+        with path.open("ab") as writer:
+            self.assert_incomplete()
+            self.assertFalse(self.archived.calls)
+            self.assertFalse(list(self.status.parent.rglob("inputs.json")))
+            writer.write(b'{"request_id":"after"}\n')
+        self.assertEqual(self.run_job()["state"], "complete")
+        ids = [event["record"]["request_id"] for event in self.archived.records()
+               if event["source"] == "edge"]
+        self.assertEqual(ids, ["before", "after"])
+
+    def test_inventory_never_seals_a_file_changed_during_closure_check(self):
+        path = self.archive / "access.log-legacy.spool"
+        path.write_bytes(b'{"request_id":"first"}\n')
+
+        def last_flush(filename, _info):
+            with filename.open("ab") as writer:
+                writer.write(b'{"request_id":"last"}\n')
+            return "ok"
+
+        with patch('getbible_telemetry.backfill.inspect_spool', side_effect=last_flush):
+            self.assert_incomplete()
+        self.assertFalse(self.archived.calls)
+        self.assertFalse(list(self.status.parent.rglob("inputs.json")))
+        self.assertEqual(self.run_job()["rows"], 2)
+
+    def test_sigterm_finishes_acknowledged_part_and_reports_stopped_until_resume(self):
+        self.history(3).close()
+        previous = signal.getsignal(signal.SIGTERM)
+        send = self.archived.put_once
+
+        def stop_after_write(key, data):
+            result = send(key, data)
+            self.assertNotEqual(signal.getsignal(signal.SIGTERM), previous)
+            signal.raise_signal(signal.SIGTERM)
+            return result
+
+        with patch.object(self.archived, 'put_once', side_effect=stop_after_write):
+            status = self.run_job()
+        self.assertEqual(previous, signal.getsignal(signal.SIGTERM))
+        self.assertEqual(status['state'], 'stopped')
+        self.assertEqual(status['parts'], 1)
+        self.assertFalse(self.archived.completed())
+        acknowledged, = self.archived.calls
+        self.assertEqual(self.run_job()['state'], 'complete')
+        self.assertEqual(self.archived.calls.count(acknowledged), 1)
+
+    def test_sigterm_during_lost_ack_retries_exactly_the_uncommitted_part(self):
+        path = self.archive / "access.log-legacy.spool"
+        path.write_bytes(b'{"request_id":"first"}\n')
+        previous = signal.getsignal(signal.SIGTERM)
+        send = self.archived.put_once
+
+        def lost_response(key, data):
+            send(key, data)
+            self.assertNotEqual(signal.getsignal(signal.SIGTERM), previous)
+            signal.raise_signal(signal.SIGTERM)
+            raise DeliveryError("acknowledgement_lost")
+
+        with patch.object(self.archived, 'put_once', side_effect=lost_response):
+            status = self.run_job()
+        self.assertEqual(status['state'], 'stopped')
+        self.assertEqual(status['parts'], 0)
+        self.assertFalse(self.archived.completed())
+        self.assertEqual(self.run_job()['state'], 'complete')
+        self.assertEqual(self.archived.calls[0], self.archived.calls[1])
+        self.assertEqual(len(self.archived.records()), 1)
 
     def test_unrecognized_schema_never_migrates_or_uploads(self):
         self.history(99).close()
@@ -307,6 +390,24 @@ class BackfillTests(unittest.TestCase):
                          ["already-pruned", "new-record"])
         self.assertEqual(next(r["record"]["edge_json"] for r in records
                               if r["source"] == "legacy_request"), json.loads(known))
+
+    def test_duplicate_only_prefix_still_paces_local_index_and_table_reads(self):
+        path = self.archive / "access.log-old.spool"
+        known = '{"request_id":"original-1","time":1}'
+        path.write_text((known + '\n') * 40)
+        info = path.stat()
+        with closing(self.history(3)) as db:
+            page_size = db.execute("PRAGMA page_size").fetchone()[0]
+            with db:
+                db.execute("UPDATE requests SET edge_json=? WHERE id=1", (known,))
+                db.execute("INSERT INTO sources(identity,path,offset,updated) VALUES(?,?,?,?)",
+                           (f"{info.st_dev}:{info.st_ino}", str(path), info.st_size, STAMP))
+        with patch('getbible_telemetry.backfill.time.monotonic', return_value=10), \
+             patch('getbible_telemetry.backfill.time.sleep') as sleep:
+            Backfill(self.archived, self.logs, self.live, 1).run()
+        self.assertGreaterEqual(sum(call.args[0] for call in sleep.call_args_list), 80 * page_size / 2**20)
+        self.assertFalse(any('/spools/' in key for key in self.archived.calls))
+        self.assertTrue(self.archived.completed())
 
     def test_legacy_spool_symlink_is_never_followed(self):
         source = self.logs / "unrelated"

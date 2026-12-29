@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -38,18 +40,37 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
-class AppendHandler(logging.FileHandler):
-    """Keep idle workers from pinning a rotated segment indefinitely."""
+class AppendHandler(logging.Handler):
+    """One append per event. Idle workers never hold rotated segments open."""
+
+    def __init__(self, path: str):
+        super().__init__()
+        self.path = os.path.abspath(path)
+        self._warn_after = 0.0
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            super().emit(record)
-        except OSError:
-            self.handleError(record)
-        finally:
-            if self.stream is not None:
-                stream, self.stream = self.stream, None
-                stream.close()
+            data = (self.format(record) + "\n").encode("utf-8", "backslashreplace")
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o640)
+            try:
+                while data:
+                    written = os.write(fd, data)
+                    if written <= 0:
+                        raise OSError("No progress appending a log record")
+                    data = data[written:]
+            finally:
+                os.close(fd)
+        except Exception as exc:
+            # Logging runs inside the response hook. Even a late close error
+            # must not fail it. Handler.handleError dumps the original record.
+            record._spool_failed = True
+            now = time.monotonic()
+            if now >= self._warn_after:
+                self._warn_after = now + 60
+                try:
+                    sys.stderr.write(f"getBible log append failed ({type(exc).__name__}). Check spool storage.\n")
+                except (OSError, ValueError, AttributeError):
+                    pass
 
 
 def configure_logging(name: str, level: str, path: str = "") -> logging.Logger:
@@ -64,15 +85,14 @@ def configure_logging(name: str, level: str, path: str = "") -> logging.Logger:
         handler.close()
     formatter = JsonFormatter()
     if path:
-        directory = os.path.dirname(path)
-        if directory and os.path.isdir(directory) and os.access(directory, os.W_OK):
-            handler: logging.Handler = AppendHandler(path, encoding="utf-8", delay=True)
-            handler.setFormatter(formatter)
-            logger.addHandler(handler)
-            stderr = logging.StreamHandler()
-            stderr.setFormatter(formatter)
-            stderr.setLevel(logging.WARNING)
-            logger.addHandler(stderr)
+        handler: logging.Handler = AppendHandler(path)
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+        stderr = logging.StreamHandler()
+        stderr.setFormatter(formatter)
+        stderr.setLevel(logging.WARNING)
+        stderr.addFilter(lambda record: not getattr(record, "_spool_failed", False))
+        logger.addHandler(stderr)
     if not logger.handlers:
         handler = logging.StreamHandler()
         handler.setFormatter(formatter)

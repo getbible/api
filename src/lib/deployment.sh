@@ -21,6 +21,13 @@ gb_environment_file() {
 
 gb_environment_direct() {
     local key="$1" name="GETBIBLE_$1" file_name="GETBIBLE_${1}_FILE" value=""
+    # Keep an invalid optional delivery setting out of the captured CLI
+    # configuration. An explicit invalid marker also blocks fallback to any
+    # older destination. The shipper will queue locally until corrected.
+    if [[ "$key" == RUSTFS_* && -n "${!name:-}" ]] && ! gb_setting_validate "$key" "${!name}" 2>/dev/null; then
+        printf '%s\n' '<invalid>'
+        return 0
+    fi
     if [[ -n "${!file_name:-}" ]]; then
         [[ -z "${!name:-}" ]] || { gb_warn "Set $name or $file_name, not both."; return 2; }
         case "$key" in CLOUDFLARE_API_TOKEN|TELEGRAM_BOT_TOKEN) ;; *) gb_warn "$file_name is not supported."; return 2 ;; esac
@@ -98,7 +105,7 @@ gb_setting_validate() {
         RUSTFS_BUCKET) [[ -z "$value" || ( "$value" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ && "$value" != *..* ) ]] ;;
         RUSTFS_ENDPOINT) [[ -z "$value" || "$value" =~ ^https?://[][a-zA-Z0-9.:-]+/?$ ]] ;;
         RUSTFS_REGION) [[ "$value" =~ ^[a-z0-9-]{1,64}$ ]] ;;
-        RUSTFS_PREFIX) [[ "$value" =~ ^[a-zA-Z0-9_.=/-]{1,256}$ && "/$value/" != */../* && "/$value/" != */./* && "$value" != *//* ]] ;;
+        RUSTFS_PREFIX) [[ "$value" != / && "$value" =~ ^[a-zA-Z0-9_.=/-]{1,256}$ && "/$value/" != */../* && "/$value/" != */./* && "$value" != *//* ]] ;;
         RUSTFS_ACCESS_KEY_FILE|RUSTFS_SECRET_KEY_FILE|RUSTFS_CA_FILE) [[ -z "$value" || "$value" == /* ]] ;;
         ADAPTIVE_INTERVAL|ADAPTIVE_COOLDOWN|ADAPTIVE_SUSTAINED_SAMPLES)
             [[ "$value" =~ ^[1-9][0-9]{0,7}$ ]] ;;
@@ -138,6 +145,10 @@ gb_environment_validate() {
     gb_execution_mode >/dev/null || return 1
     while IFS= read -r key; do
         if value="$(gb_environment_direct "$key")"; then
+            if [[ "$key" == RUSTFS_* && "$value" == '<invalid>' ]]; then
+                gb_warn "Invalid GETBIBLE_$key. Uploads disabled until corrected. Monitor available queue space."
+                continue
+            fi
             gb_setting_validate "$key" "$value" || return 1
         else
             status=$?
