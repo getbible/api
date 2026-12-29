@@ -115,6 +115,7 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/getbible-git
           GB_CI_DISPOSABLE_HOST: '1'
+          GH_TOKEN: ${{ github.token }}
         run: bash tests/integration/rustfs-corpus.sh
       - name: Remove the Git identity before running any containers
         if: always() && matrix.suite == 'RustFS'

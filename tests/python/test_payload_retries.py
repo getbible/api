@@ -109,7 +109,9 @@ class PayloadRetryTest(unittest.TestCase):
         self.assertEqual(self.restart()["pending_files"], 1)
         checkpoint = self.state / "batch.json"
         saved = json.loads(checkpoint.read_bytes())
-        if field == "sent":
+        if field == "ack":
+            saved["ack"] = True
+        elif field == "sent":
             saved["sent"] = 2
         else:
             saved["parts"][0][1] += 1
@@ -117,6 +119,9 @@ class PayloadRetryTest(unittest.TestCase):
         self.assertFalse(self.restart()["healthy"])
         self.assertEqual(self.spool.read_bytes(), BOUNDARY)
         self.assertEqual(len(self.store.calls), 1)
+
+    def test_corrupt_acknowledgement_cannot_authorize_cleanup(self):
+        self.corrupt_checkpoint("ack")
 
     def test_corrupt_partition_cursor_cannot_skip_an_hour(self):
         self.corrupt_checkpoint("sent")

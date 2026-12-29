@@ -70,6 +70,8 @@ def validate(old, plan, image):
 def probe(image_id, config, network, env):
     settings = {k: v for k, v in env.items() if k.startswith("GETBIBLE_RUSTFS_") and v}
     require(all("\n" not in v and "\r" not in v for v in settings.values()), "Invalid RustFS setting.")
+    prefix = settings.get("GETBIBLE_RUSTFS_PREFIX", "")
+    require("//" not in prefix and len(prefix) <= 256, "Invalid RustFS prefix.")
     mounts = []
     for name in ("ACCESS_KEY_FILE", "SECRET_KEY_FILE", "CA_FILE"):
         path = settings.get("GETBIBLE_RUSTFS_" + name)

@@ -230,8 +230,9 @@ EOF
     printf 'Running the upgrade helper from the locally built image.\n' >&3
     rustfs_upgrade
     # Reuse the same operator directory and ensure its saved image now wins.
+    [[ "$(env -u GETBIBLE_IMAGE_REPOSITORY -u GETBIBLE_IMAGE_TAG docker compose --env-file "$DEPLOYMENT_ENV" \
+         -p "$PROJECT" -f "$DEPLOYMENT_COMPOSE" config --images)" == "$BASE_IMAGE" ]]
     unset GETBIBLE_IMAGE_REPOSITORY GETBIBLE_IMAGE_TAG
-    [[ "$(compose config --images)" == "$BASE_IMAGE" ]]
     cmp "$DEPLOYMENT_COMPOSE" "$TEST_ROOT/candidate/compose.yaml"
 }
 

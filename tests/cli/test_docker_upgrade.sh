@@ -23,6 +23,8 @@ config = {"GETBIBLE_RUSTFS_ENDPOINT": "https://store.example.test",
           "GETBIBLE_RUSTFS_ACCESS_KEY_FILE": "/etc/getbible/secrets/key",
           "GETBIBLE_RUSTFS_SECRET_KEY_FILE": "/etc/getbible/secrets/secret",
           "GETBIBLE_TELEGRAM_BOT_TOKEN": "SENSITIVE"}
+if case == "bad_prefix":
+    config["GETBIBLE_RUSTFS_PREFIX"] = "//invalid"
 if case == "bad_keys":
     config["GETBIBLE_RUSTFS_ACCESS_KEY_FILE"] = "/etc/getbible/secrets/../secret"
 if case == "changed_env":
@@ -133,7 +135,7 @@ else:
 PY
 chmod +x docker
 printf '%s\n' '# Pin 2.0.0' 'TZ=Pacific/Auckland' 'GETBIBLE_IMAGE_TAG=latest' 'GETBIBLE_TELEGRAM_BOT_TOKEN=SENSITIVE' 'GETBIBLE_STOP_GRACE_PERIOD=120s' > saved
-for CASE in wrong_source old_candidate wrong custom mount port changed_env bad_keys denied missing_ack edited stop_failed failed wrong_destination success; do
+for CASE in wrong_source old_candidate wrong custom mount port changed_env bad_keys bad_prefix denied missing_ack edited stop_failed failed wrong_destination success; do
     export CASE
     rm -f updated
     : >events

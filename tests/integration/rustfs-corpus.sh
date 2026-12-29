@@ -16,7 +16,12 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 # Use the isolated SSH configuration from octoleo/git-user. Check the
 # server against GitHub's published host keys before opening a private repo.
-curl --retry 3 -fsSL https://api.github.com/meta | jq -er '.ssh_keys[] | "github.com " + .' > "$HOME/.ssh/known_hosts"
+# Avoid the shared runner's anonymous API quota. Keep the workflow token
+# out of Git and keep SSH host verification mandatory.
+printf 'Authorization: Bearer %s\n' "${GH_TOKEN:?}" |
+    curl --header @- --retry 3 --retry-all-errors --max-time 20 -fsS https://api.github.com/meta -o github.json
+unset GH_TOKEN
+jq -er '.ssh_keys[] | "github.com " + .' github.json > "$HOME/.ssh/known_hosts"
 sparse() {
     local name=$1 path
     shift

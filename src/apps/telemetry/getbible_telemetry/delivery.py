@@ -66,14 +66,14 @@ def destination(client) -> str:
     return hashlib.sha256("\0".join(fields).encode()).hexdigest()
 
 
-def _checksum(receipt):
+def checkpoint_checksum(receipt):
     # Bind the local cursor and byte boundaries to the staged content. A torn
     # or edited checkpoint must never skip an hour or send a partial Parquet.
-    fields = [receipt.get(k) for k in ("key", "payload", "parts", "sent")]
+    fields = {k: v for k, v in receipt.items() if k != "checksum"}
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
-def stage_parts(path, batch, client, name):
+def stage_parts(path, batch, client, name, **details):
     """One local file per source range. Each UTC hour gets an independent PUT."""
     source = client.prefix.rsplit("/", 1)[-1]
     body = bytearray()
@@ -81,14 +81,14 @@ def stage_parts(path, batch, client, name):
     for folder, lines in batch.groups.items():
         body.extend(encode(lines, source, f"{folder}/{name}"))
         layout.append([folder, len(body)])
-    receipt = dict(key=name, payload=stage(path, body), parts=layout, sent=0)
-    receipt["checksum"] = _checksum(receipt)
+    receipt = dict(key=name, payload=stage(path, body), parts=layout, sent=0, **details)
+    receipt["checksum"] = checkpoint_checksum(receipt)
     return receipt, body
 
 
 def pending_parts(receipt, body, save):
     """Resume with exact bytes. Advance only when the caller returns from a successful PUT."""
-    if receipt.get("checksum") != _checksum(receipt):
+    if receipt.get("checksum") != checkpoint_checksum(receipt):
         raise ValueError("Changed partition checkpoint")
     parts, sent = receipt["parts"], receipt["sent"]
     if not 0 <= sent < len(parts) or parts[-1][1] != len(body):
@@ -100,5 +100,5 @@ def pending_parts(receipt, body, save):
         # The caller commits the last acknowledgement with the source cursor.
         if index + 1 < len(parts):
             receipt["sent"] = index + 1
-            receipt["checksum"] = _checksum(receipt)
+            receipt["checksum"] = checkpoint_checksum(receipt)
             save()

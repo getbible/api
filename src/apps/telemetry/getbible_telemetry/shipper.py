@@ -20,7 +20,8 @@ import subprocess
 import time
 import uuid
 
-from .delivery import destination, discard, load_staged, pending_parts, stage_parts, sync_directory as _sync_dir
+from .delivery import (checkpoint_checksum, destination, discard, load_staged, pending_parts,
+                       stage_parts, sync_directory as _sync_dir)
 from .redaction import event_line
 from .parquet import EventBatch
 from .rustfs import DeliveryError, RustFS
@@ -428,6 +429,7 @@ class Shipper:
                 else:
                     if released:
                         saved["files"] = {name: saved["files"][name] for name in keep}
+                        saved["checksum"] = checkpoint_checksum(saved)
                         _snapshot(receipt, saved, durable=True)
                     self._park(receipt, "cleanup", saved)
 
@@ -468,6 +470,10 @@ class Shipper:
         for kind, name in oldest.items():
             receipt = self.state / name
             saved = json.loads(receipt.read_bytes())
+            if saved.get("checksum") != checkpoint_checksum(saved):
+                errors.add("batch_held")
+                self._park(receipt, "held")
+                continue
             ack = saved["ack"]
             if type(ack) is not bool or (kind == "cleanup" and not ack):
                 raise ValueError("Invalid delivery receipt")
@@ -584,15 +590,16 @@ class Shipper:
                 return
             key = f"{uuid.uuid4().hex}.parquet"
             preparing = self.state / "payloads" / "preparing"
-            saved, body = stage_parts(preparing, payload, self.client, key)
-            saved.update(files={str(p.relative_to(self.root)): list(_signature(i)) for p, i in ready.items()},
-                         ack=False, destination=destination(self.client))
+            files = {str(p.relative_to(self.root)): list(_signature(i)) for p, i in ready.items()}
+            saved, body = stage_parts(preparing, payload, self.client, key, files=files,
+                                      ack=False, destination=destination(self.client))
             _snapshot(receipt, saved, durable=True)
             os.replace(preparing, self._payload_path(saved))
             _sync_dir(preparing.parent)
         if not self._send_partitions(saved, body, receipt, saved, deadline):
             return
         saved["ack"] = True
+        saved["checksum"] = checkpoint_checksum(saved)
         _snapshot(receipt, saved, durable=True)
         self._deadline = self._failures = 0
         self._error = None
@@ -658,8 +665,7 @@ class Shipper:
                     if end <= start or _signature(os.fstat(stream.fileno())) != _signature(info):
                         return "source_changed"
                     key = f"{base}-{start:020d}-{end:020d}.parquet"
-                    part, body = stage_parts(staged, data, self.client, key)
-                    part["end"] = end
+                    part, body = stage_parts(staged, data, self.client, key, end=end)
                     progress["pending"] = part
                     _snapshot(checkpoint, progress, durable=True)
                 if not self._send_partitions(part, body, checkpoint, progress, deadline):

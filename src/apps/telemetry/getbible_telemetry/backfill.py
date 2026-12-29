@@ -269,8 +269,8 @@ class Backfill:
                 return checkpoint, progress
             key = self._part_name(label, start, end)
             self._check(label)
-            pending, data = stage_parts(staged, payload, self.client, key)
-            pending.update(end=end, rows=count, bytes=payload.size)
+            pending, data = stage_parts(staged, payload, self.client, key, end=end,
+                                        rows=count, bytes=payload.size)
             progress['pending'] = pending
             _snapshot(checkpoint, progress, durable=True)
             self._put_part(checkpoint, progress, label, data)
