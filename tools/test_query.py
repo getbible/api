@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import duckdb
 import pyarrow.parquet as pq
@@ -13,6 +14,7 @@ import pyarrow.parquet as pq
 from query import DAILY, MCP, register
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/apps/telemetry"))
+from getbible_telemetry.monitor import _journal_lines
 from getbible_telemetry.parquet import encode
 from getbible_telemetry.redaction import event_line
 
@@ -86,6 +88,37 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual((5,), db.execute("SELECT count(*) FROM events").fetchone())
             self.assertEqual([("origin", "legacy_event"), ("second", "runtime")],
                              db.execute("SELECT source_id, source FROM journal_events ORDER BY 1").fetchall())
+
+    def test_journal_fragments_require_a_complete_consistent_redacted_message(self):
+        original = dict(time=5432, event="service_journal", cursor="s=abc;i=43", unit="getbible-sync",
+                        message="測試" * 500 + " token=test-secret", priority=None)
+        with patch("getbible_telemetry.monitor.MAX_RECORD_BYTES", 1024):
+            fragments = [json.loads(event_line("management", "runtime", "journal.log", i, data))
+                         for i, data in enumerate(_journal_lines(original))]
+        self.assertGreater(len(fragments), 2)
+        first = fragments[0]
+
+        def changed(**fields):
+            return dict(first, record=dict(first["record"], **fields))
+
+        # Parts can arrive out of order, be duplicated on replay, or span files.
+        damaged = changed(data="AAAA" + first["record"]["data"][4:])
+        paths = [
+            self.write("live/a.parquet", fragments[::2] + [first]),
+            self.write("live/b.parquet", fragments[1::2][::-1]),
+            self.write("live/a.parquet", fragments[1:], "missing"),
+            self.write("live/a.parquet", [damaged, *fragments[1:]], "damaged"),
+            self.write("live/a.parquet", [damaged, *fragments], "conflicting"),
+            self.write("live/a.parquet", [changed(parts=7), *fragments[1:]], "wrong-count"),
+            self.write("live/a.parquet", [changed(data="!"), *fragments[1:]], "invalid"),
+        ]
+        with duckdb.connect() as db:
+            register(db, *paths)
+            rows = db.execute("SELECT source_id, event, journal_cursor, envelope FROM journal_events").fetchall()
+            self.assertEqual(1, len(rows))
+            self.assertEqual(("origin", "service_journal", original["cursor"]), rows[0][:3])
+            self.assertEqual(dict(original, message=original["message"].replace("test-secret", "[REDACTED]")),
+                             json.loads(rows[0][3])["record"])
 
     def test_malformed_fields_and_fallback_timestamps_keep_complete_records(self):
         records = [

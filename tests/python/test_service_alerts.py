@@ -1,6 +1,8 @@
 """Failures persist through retries; only real successful work can recover them."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -15,6 +17,8 @@ sys.path.insert(0, str(ROOT / "src/apps/telemetry"))
 from getbible_telemetry.monitor import Monitor
 from getbible_telemetry.health import HealthInspector, timestamp
 from getbible_telemetry.service_alerts import ServiceIncidents, main, parse_units, successful
+from getbible_telemetry.shipper import Shipper
+from getbible_telemetry.spools import MAX_RECORD_BYTES
 
 
 UNIT = "getbible-example.service"
@@ -57,6 +61,64 @@ class ServiceAlertsTest(unittest.TestCase):
         self.assertEqual(monitor.journal(str(executable)), 1)
         self.assertEqual(monitor._load("journal")["cursor"], "0")
         self.assertEqual(json.loads((monitor.app / "journal.log").read_text())["message"], "A" * 10)
+
+    def test_journal_utf8_and_oversize_keep_both_neighbors_deliverable(self):
+        from tests.python.test_backfill import Archive
+
+        monitor = Monitor(self.root, self.root / "logs")
+        executable = self.root / "journalctl"
+        executable.write_text('#!/bin/sh\ncat "$0.json"\n')
+        executable.chmod(0o700)
+        cjk = "经" * 370000
+        big = "x" * (MAX_RECORD_BYTES + 4096) + " token=test-secret"
+        entries = [("before", "one"), ("unicode", cjk), ("large", big), ("after", "last")]
+        with executable.with_suffix(".json").open("w", encoding="utf8") as data:
+            for cursor, message in entries:
+                print(json.dumps({"__CURSOR": cursor, "MESSAGE": message}, ensure_ascii=False), file=data)
+        monitor.collect_journal(str(executable))
+        self.assertTrue(monitor.journal_state["healthy"])
+        self.assertEqual(monitor.journal_state["records"], 4)
+        self.assertEqual(monitor._load("journal")["cursor"], "after")
+        with (monitor.app / "journal.log").open("rb") as spool:
+            self.assertTrue(all(len(line) <= MAX_RECORD_BYTES for line in spool))
+
+        sink = Archive()
+        shipper = Shipper(sink, self.root / "logs", self.root, rotate_mib=1)
+        for _ in range(10):
+            status = shipper.tick()
+            if not status["pending_files"]:
+                break
+        self.assertTrue(status["healthy"], status)
+        self.assertEqual(status["active_bytes"] + status["pending_bytes"], 0)
+        records = [entry["record"] for entry in sink.records()]
+        regular = [r for r in records if r["event"] == "service_journal"]
+        self.assertEqual([r["cursor"] for r in regular], ["before", "unicode", "after"])
+        self.assertEqual(regular[1]["message"], cjk)
+        parts = [r for r in records if r["event"] == "service_journal_fragment"]
+        self.assertGreater(len(parts), 1)
+        self.assertEqual([r["part"] for r in parts], list(range(1, len(parts) + 1)))
+        body = base64.urlsafe_b64decode("".join(r["data"] for r in parts) + "===")
+        self.assertTrue(all(r["parts"] == len(parts) and r["sha256"] == hashlib.sha256(body).hexdigest()
+                            for r in parts))
+        self.assertNotIn(b"test-secret", body)
+        self.assertEqual(json.loads(body)["message"], big.replace("test-secret", "[REDACTED]"))
+
+    def test_journal_interruption_keeps_old_cursor_and_separates_replay(self):
+        monitor = Monitor(self.root, self.root / "logs")
+        monitor.app.mkdir(parents=True)
+        spool = monitor.app / "journal.log"
+        spool.write_bytes(b'{"event":"partial')
+        executable = self.root / "journalctl"
+        executable.write_text('#!/bin/sh\necho \'{"__CURSOR":"new","MESSAGE":"next"}\'\n')
+        executable.chmod(0o700)
+        with patch("getbible_telemetry.monitor._sync_dir", side_effect=OSError):
+            monitor.collect_journal(str(executable))
+        self.assertFalse(monitor.journal_state["healthy"])
+        self.assertFalse((self.root / "journal.json").exists())
+        monitor.collect_journal(str(executable))
+        self.assertEqual(monitor._load("journal")["cursor"], "new")
+        replay = spool.read_text().splitlines()[1:]
+        self.assertEqual([json.loads(line)["cursor"] for line in replay], ["new", "new"])
 
     def test_failed_journal_keeps_position_and_reports_collection_separately(self):
         monitor = Monitor(self.root, self.root / "logs")

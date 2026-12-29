@@ -15,6 +15,7 @@ import threading
 import time
 
 from . import legacy_wal
+from .delivery import discard, load_staged, stage
 from .redaction import event_line, redact
 from .parquet import encode
 from .shipper import _legacy_signature, _snapshot
@@ -198,6 +199,26 @@ class Backfill:
         _snapshot(source_list, initial, durable=True)
         return initial
 
+    def _put_part(self, checkpoint, progress, label, data):
+        """Commit the exact staged range before advancing the source cursor."""
+        pending = progress['pending']
+        start, end = progress['next'], pending['end']
+        key = f'backfill/{self.job}/{label}/{start:020d}-{end:020d}.parquet'
+        if (end <= start or pending['key'] != key
+                or pending['rows'] <= 0 or pending['bytes'] <= 0):
+            raise ValueError('Invalid pending historical range')
+        self._check(label)
+        self.client.put_once(key, data)
+        progress.pop('pending')
+        progress['next'] = end
+        for name, increment in [('parts', 1), ('rows', pending['rows'])]:
+            progress[name] += increment
+            self.total[name] += increment
+        _snapshot(checkpoint, progress, durable=True)
+        discard(checkpoint.with_suffix('.parquet'))
+        self._report('running', current=label)
+        self._pace(pending['bytes'], label, flush=True)
+
     def _chunks(self, source, label, signature, records):
         self._check(label)
         checkpoint = self.work / (_hash(source) + '.json')
@@ -209,9 +230,19 @@ class Backfill:
             progress = previous
         self.total['rows'] += progress['rows']
         self.total['parts'] += progress['parts']
+        self._began, self._cost = time.monotonic(), 0
+        staged = checkpoint.with_suffix('.parquet')
+        if 'pending' in progress:
+            # A different worker may now parse or partition the same source
+            # differently. Resume from the old end only after its exact PUT.
+            data = load_staged(staged, progress['pending']['payload'])
+            self._put_part(checkpoint, progress, label, data)
+        else:
+            # A crash before recording intent or after committing the cursor
+            # can leave an unreferenced payload. Neither case needs a PUT.
+            discard(staged)
         if progress.get('complete'):
             return
-        self._began, self._cost = time.monotonic(), 0
         stream = iter(records(progress['next']))
         while True:
             payload = bytearray()
@@ -231,14 +262,10 @@ class Backfill:
             key = f'backfill/{self.job}/{label}/{start:020d}-{end:020d}.parquet'
             data = encode(bytes(payload), self.client.prefix.rsplit("/", 1)[-1], key)
             self._check(label)
-            self.client.put_once(key, data)
-            progress['next'] = end
-            for name, increment in [('parts', 1), ('rows', count)]:
-                progress[name] += increment
-                self.total[name] += increment
+            progress['pending'] = dict(key=key, payload=stage(staged, data), end=end,
+                                       rows=count, bytes=len(payload))
             _snapshot(checkpoint, progress, durable=True)
-            self._report('running', current=label)
-            self._pace(len(payload), label, flush=True)
+            self._put_part(checkpoint, progress, label, data)
 
     @staticmethod
     def _complete(result):
@@ -405,9 +432,30 @@ class Backfill:
             plan[name] = signature
         return plan
 
+    def _put_manifest(self, initial, retry):
+        """The completion marker also has a content-addressed physical key."""
+        pending = self.work / 'manifest.pending'
+        staged = self.work / 'manifest.payload'
+        if retry:
+            manifest = load_staged(staged, json.loads(pending.read_bytes()))
+            totals = json.loads(manifest)
+            if (totals.pop('schema') != 1 or totals.pop('inventory') != _hash(initial)
+                    or totals['job'] != self.job):
+                raise ValueError('Unexpected historical manifest')
+            self.total = totals
+        else:
+            manifest = json.dumps({'schema': 1, **self.total, 'inventory': _hash(initial)},
+                                  sort_keys=True).encode() + b'\n'
+            _snapshot(pending, stage(staged, manifest), durable=True)
+        self._check('manifest')
+        return self.client.put_once(f'backfill/{self.job}/_complete.json', manifest)
+
     def _finish_move(self, receipt):
         if receipt['destination'] != self.work.name or receipt['totals']['job'] != self.job:
             raise RuntimeError('Unexpected historical delivery receipt')
+        # Only a durable destination-specific delivery receipt permits this.
+        discard(self.work / 'manifest.pending')
+        discard(self.work / 'manifest.payload')
         self.total = receipt['totals']
         self.unknown_files = receipt.get('unknown_files', 0)
         if receipt.get('cleared'):
@@ -488,17 +536,17 @@ class Backfill:
                     self._finish_move(json.loads(receipt.read_text()))
                     return
                 initial = self._seal_inputs(self.work / 'inputs.json', cutover)
-                if 'database' in initial:
-                    self._database(initial)
-                else:
-                    self._sealed_spools(initial)
+                retry = (self.work / 'manifest.pending').exists()
+                if not retry:
+                    if 'database' in initial:
+                        self._database(initial)
+                    else:
+                        self._sealed_spools(initial)
                 if self._inventory() != initial:
                     raise RuntimeError('Legacy inputs changed')
                 self._check('manifest')
                 plan = self._cleanup_plan(initial)
-                manifest = json.dumps({'schema': 1, **self.total, 'inventory': _hash(initial)},
-                                      sort_keys=True).encode() + b'\n'
-                key = self.client.put_once(f'backfill/{self.job}/_complete.json', manifest)
+                key = self._put_manifest(initial, retry)
                 delivery = dict(destination=target, key=key, totals=self.total, files=plan,
                                 unknown_files=self.unknown_files)
                 # No source deletion before the destination-specific ACK is durable.

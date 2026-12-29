@@ -45,6 +45,7 @@ def legacy_archive(name: str) -> bool:
 
 
 MAX_SPOOLS = 32
+MAX_RECORD_BYTES = 2 * 1024 * 1024
 _MAX_INPUT = 256 * 1024
 _OPERATIONS = {"open", "set_owner", "lease", "restore_owner", "verify", "unlink"}
 _REASONS = {"not_a_transport_spool", "source_changed", "source_changed_or_opening", "source_missing",

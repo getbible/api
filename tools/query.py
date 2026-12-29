@@ -32,8 +32,37 @@ QUALIFY origin_candidate AND (request_id IS NULL OR row_number() OVER req = 1)
 
 # The first live journal read may overlap the history imported from SQLite.
 # Prefer the richer legacy payload, without deduplicating across hosts.
+# A journal batch can be replayed after fsync but before the cursor advances.
+# Accept identical parts once. Conflicting or missing parts cannot form a row.
 JOURNAL = """
-WITH entries AS (
+WITH fragments AS (
+    SELECT e AS original, source_id,
+           json_extract_string(envelope, '$.record.cursor') AS journal_cursor,
+           json_extract_string(envelope, '$.record.sha256') AS digest,
+           try_cast(json_extract_string(envelope, '$.record.part') AS INTEGER) AS part,
+           try_cast(json_extract_string(envelope, '$.record.parts') AS INTEGER) AS parts,
+           json_extract_string(envelope, '$.record.data') AS data
+    FROM events e
+    WHERE source = 'runtime' AND event = 'service_journal_fragment'
+), pieces AS (
+    SELECT source_id, journal_cursor, digest, part, parts, data,
+           first(original ORDER BY original.object_key, original.record_offset) AS fragment
+    FROM fragments
+    GROUP BY ALL
+), complete AS (
+    SELECT source_id, journal_cursor, digest, first(fragment ORDER BY part) AS head,
+           string_agg(data, '' ORDER BY part) AS encoded
+    FROM pieces
+    GROUP BY source_id, journal_cursor, digest
+    HAVING min(part) = 1 AND max(part) = count(*) AND count(DISTINCT part) = count(*)
+       AND min(parts) = count(*) AND max(parts) = count(*) AND count(parts) = count(*)
+       AND count(data) = count(*) AND bool_and(regexp_full_match(data, '[A-Za-z0-9_-]+'))
+), decoded AS (
+    SELECT head, journal_cursor, digest,
+           try(decode(from_base64(translate(encoded, '-_', '+/') ||
+               repeat('=', (4 - length(encoded) % 4) % 4)))) AS body
+    FROM complete
+), entries AS (
     SELECT *, CASE
         WHEN source = 'runtime' AND event = 'service_journal'
             THEN json_extract_string(envelope, '$.record.cursor')
@@ -42,6 +71,17 @@ WITH entries AS (
     END AS journal_cursor
     FROM events
     WHERE source = 'legacy_event' OR (source = 'runtime' AND event = 'service_journal')
+    UNION ALL
+    SELECT head.* REPLACE (
+        'service_journal' AS event,
+        json_object('schema', 1, 'source', head.source, 'endpoint', head.endpoint,
+                    'file', head.producer_file, 'offset', head.record_offset,
+                    'record', try_cast(body AS JSON))::VARCHAR AS envelope
+    ), journal_cursor
+    FROM decoded
+    WHERE sha256(body) = digest
+      AND try(json_extract_string(body, '$.cursor')) = journal_cursor
+      AND try(json_extract_string(body, '$.event')) = 'service_journal'
 )
 SELECT * FROM entries
 WHERE journal_cursor IS NOT NULL AND journal_cursor <> ''

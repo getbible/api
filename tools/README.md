@@ -46,7 +46,7 @@ inference to preserve each row's domain and source.
 
 ## Count requests
 
-`register` creates two views in a fresh DuckDB connection. `events` includes
+`register` creates three views in a fresh DuckDB connection. `events` includes
 all records, including diagnostics, service metrics, historical retention
 entries and application requests without nginx observations. Each row carries
 the complete redacted envelope in a UTF-8 column, its logical object key before
@@ -58,6 +58,16 @@ cursor. It takes `record.cursor` from live messages and strips `journal:`
 from legacy record keys. When both contain the same message the legacy
 entry takes precedence. Query `events` to inspect the original rows.
 Messages without a cursor stay in `events` only.
+
+For a journal record larger than the live line limit, the writer redacts
+the entire message before splitting it into `service_journal_fragment` rows.
+Each carries the cursor, a one-based `part`, total `parts`, the original
+redacted record's SHA-256 and an unpadded base64url slice in `data`.
+`journal_events` accepts repeated identical parts, reassembles them in
+order and checks the digest, cursor and event type. The reconstructed
+envelope uses the first part's object and offset for provenance.
+Missing, conflicting or damaged pieces stay in `events` for inspection.
+Include all delivery partitions for the message when querying its parts.
 
 `origins` counts one request per source ID, domain and request ID across the
 selected files. Its `endpoint` column contains the domain name. Use `version`

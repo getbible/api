@@ -1,6 +1,8 @@
 """Small operational snapshots and alerts. Traffic and metric records flow to the shipper."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,11 +20,36 @@ from .producer import emit_event
 from .redaction import redact
 from .service_alerts import ServiceIncidents, boot_id, recovery_message
 from .settings import numeric_setting
-from .shipper import _snapshot
+from .shipper import _snapshot, _sync_dir
+from .spools import MAX_RECORD_BYTES
 
 
 class JournalGap(ValueError):
     """A saved position is no longer present. Never silently reset it."""
+
+
+def _journal_lines(record):
+    """Redact before splitting so a credential cannot straddle two parts."""
+    def serialize(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf8", "backslashreplace")
+
+    clean = redact(record)
+    body = serialize(clean)
+    if len(body) + 1 <= MAX_RECORD_BYTES:
+        yield body + b"\n"
+        return
+
+    # Leave half the limit for framing. Only the last chunk can need padding.
+    # Unpadded base64url avoids credential syntax on a second redaction pass.
+    step = 3 * (MAX_RECORD_BYTES // 8)
+    header = dict(time=clean["time"], event="service_journal_fragment", cursor=clean["cursor"],
+                  sha256=hashlib.sha256(body).hexdigest(), parts=(len(body) + step - 1) // step)
+    for index, start in enumerate(range(0, len(body), step), 1):
+        data = base64.urlsafe_b64encode(body[start:start + step]).rstrip(b"=").decode("ascii")
+        line = serialize(dict(header, part=index, data=data)) + b"\n"
+        if len(line) > MAX_RECORD_BYTES:
+            raise ValueError("Oversize journal fragment metadata")
+        yield line
 
 
 class Monitor:
@@ -160,7 +187,13 @@ class Monitor:
                 proc.stdout.close()
         # Persist the cursor only after the buffered entries have reached disk.
         if entries:
-            with (self.app / "journal.log").open("a", encoding="utf8") as stream:
+            with (self.app / "journal.log").open("a+b") as stream:
+                # Separate any partial tail after an interrupted write from
+                # the replay. The cursor still points before the failed batch.
+                if stream.tell():
+                    stream.seek(-1, os.SEEK_END)
+                    if stream.read(1) != b"\n":
+                        stream.write(b"\n")
                 for entry in entries:
                     stamp = int(entry.get("__REALTIME_TIMESTAMP", 0)) / 1_000_000
                     message = entry.get("MESSAGE", "")
@@ -169,9 +202,10 @@ class Monitor:
                     record = {"time": stamp, "event": "service_journal", "unit": entry.get("_SYSTEMD_UNIT", ""),
                               "message": message, "priority": entry.get("PRIORITY"), "cursor": entry["__CURSOR"],
                               "boot_id": entry.get("_BOOT_ID"), "pid": entry.get("_PID")}
-                    stream.write(json.dumps(redact(record), separators=(",", ":")) + "\n")
+                    stream.writelines(_journal_lines(record))
                 stream.flush()
                 os.fsync(stream.fileno())
+            _sync_dir(self.app)
             _snapshot(self.root / "journal.json", {"cursor": entries[-1]["__CURSOR"], "stamp": stamp}, durable=True)
         return len(entries)
 
