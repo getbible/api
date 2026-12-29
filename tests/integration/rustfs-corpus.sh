@@ -18,13 +18,20 @@ cd "$work"
 # server against GitHub's published host keys before opening a private repo.
 curl --retry 3 -fsSL https://api.github.com/meta | jq -er '.ssh_keys[] | "github.com " + .' > "$HOME/.ssh/known_hosts"
 sparse() {
-    local name=$1
+    local name=$1 path
     shift
     printf 'Checking out selected paths from %s.\n' "$name" >&3
     git clone --quiet --depth=1 --no-checkout --filter=blob:none --no-tags --single-branch \
         "git@github.com:getbible/$name.git" "$name"
     printf '/%s\n' "$@" | git -C "$name" sparse-checkout set --no-cone --stdin
     git -C "$name" checkout --quiet
+    # Git succeeds even if a sparse path does not exist on this branch.
+    for path in "$@"; do
+        if [[ ! -s "$name/$path" || -L "$name/$path" ]]; then
+            printf 'Missing or invalid fixture in %s at %s.\n' "$name" "$path" >&3
+            return 1
+        fi
+    done
 }
 
 # Cycle all 18 translation/book pairs, using the same inputs on retries and
