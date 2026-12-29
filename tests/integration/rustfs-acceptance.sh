@@ -173,16 +173,19 @@ rustfs_exercise() {
     rustfs_reader live
     docker stop -t 15 "$RUSTFS_CONTAINER"
     rustfs_traffic offline
-    rustfs_wait '.live.pending_bytes > 0 and (.live.healthy == false)'
+    rustfs_wait '.live.pending_bytes > 0 and (.live.healthy == false) and any(.live.errors[]?; startswith("put_failed"))'
     # A failed import must keep *all* sources. Restart the shipper while the
     # destination is offline to exercise replay of the on-disk queue too.
     container getbible logs backfill start
-    rustfs_wait '.backfill.state == "incomplete"'
+    rustfs_wait '.backfill.state == "incomplete" and .backfill.error == "DeliveryError"'
     container systemctl stop getbible-backfill.service
     released_history after
     container systemctl restart getbible-shipper.service
     docker start "$RUSTFS_CONTAINER"
     rustfs_ready
+    # Require a real authenticated write from the restarted worker before
+    # retrying the transfer. The health endpoint alone cannot prove delivery.
+    rustfs_wait '.live.healthy and .live.uploaded_files > 0'
     container getbible logs backfill start
     rustfs_traffic recovery
     rustfs_wait '.live.healthy and .live.pending_files == 0 and .backfill.state == "complete" and .backfill.cleared_files >= 2'
