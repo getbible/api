@@ -3,6 +3,8 @@ from pathlib import Path
 import json
 import os
 import runpy
+import shutil
+import sys
 import tempfile
 import unittest
 
@@ -31,6 +33,8 @@ class ManagementReleasesTest(unittest.TestCase):
         (source / 'VERSION').write_text('4.0.0\n')
         self.package = source / 'src/apps/telemetry/getbible_telemetry'
         self.package.mkdir(parents=True)
+        self.lock = self.package.parent / 'requirements.txt'
+        self.lock.write_text('pyarrow==1.2.3\n')
         (self.package / '__init__.py').write_text('')
         self.code = self.package / 'shipper.py'
         self.code.write_text('class Shipper: pass\n')
@@ -49,6 +53,25 @@ class ManagementReleasesTest(unittest.TestCase):
     def select(self, candidate):
         with self.releases.locked():
             return self.releases.select(candidate, self.systemd)
+
+    def test_encoder_lock_is_local_to_each_release(self):
+        shutil.copyfile(ROOT / 'src/apps/telemetry/getbible_telemetry/encoder.py', self.package / 'encoder.py')
+        shutil.copyfile(ROOT / 'src/bin/getbible-shipper', self.source / 'src/bin/getbible-shipper')
+        (self.package / 'cli.py').write_text('def main(): pass\n')
+        first = self.stage()
+        self.select(first)
+        self.lock.write_text('# Moving to a new encoder\npyarrow==2.0.0 \\\n    --hash=sha256:abc\n')
+        second = self.stage()
+        self.assertNotEqual(first, second)
+        for release, version in ((first, '1.2.3'), (second, '2.0.0')):
+            settings = runpy.run_path(str(release / 'apps/telemetry/getbible_telemetry/encoder.py'))
+            target = Path('/usr/lib/getbible-logs') / ('pyarrow-' + version) / sys.implementation.cache_tag
+            self.assertEqual(settings['TARGET'], target)
+        for invalid in ('', 'pyarrow>=1.0.0', 'pyarrow==../bad', 'pyarrow==1.0.0\npyarrow==2.0.0'):
+            self.lock.write_text(invalid)
+            with self.assertRaisesRegex(ValueError, 'Expected one exact PyArrow version'):
+                self.stage()
+        self.assertEqual(first, self.releases.current())
 
     def test_incomplete_shipper_bundle_is_rejected_before_activation(self):
         previous = self.stage()

@@ -108,7 +108,7 @@ def mcp_logs(domain, request_id, tool):
 def spool_lease_check():
     """Exercise the installed helper as root, with a file owned by another UID."""
     helper = Path("/opt/getbible/management/current/apps/telemetry/getbible_telemetry/spools.py")
-    with tempfile.TemporaryDirectory() as temp:
+    with tempfile.TemporaryDirectory(dir=VAR / "shipper") as temp:
         directory = Path(temp) / "archive"
         directory.mkdir()
         spool = directory / f"access.log-rustfs-20260101T000000Z-{secrets.token_hex(16)}.spool"
@@ -118,8 +118,19 @@ def spool_lease_check():
         request = json.dumps([{"path": str(spool), "identity": f"{info.st_dev}:{info.st_ino}",
                                "size": info.st_size, "mtime_ns": info.st_mtime_ns, "remove": True}])
 
+        # Match the worker's effective sandbox, including the writable bind
+        # mount and service account changes used to acquire a producer lease.
+        sandbox = ["systemd-run", "--quiet", "--pipe", "--wait", "--collect",
+                   "-p", "ReadWritePaths=" + str(VAR / "shipper")]
+        for key in ("NoNewPrivileges", "ProtectSystem", "PrivateTmp", "PrivateDevices",
+                    "ProtectKernelTunables", "ProtectKernelModules", "ProtectControlGroups", "RestrictSUIDSGID"):
+            sandbox.extend(["-p", key + "=" + property_of(SHIPPER, key)])
+
         def attempt():
-            return json.loads(run(sys.executable, "-IB", helper, input=request))[0]
+            answer = json.loads(run(*sandbox, "/usr/bin/python3", "-IB", helper, input=request))[0]
+            if answer.get("errno") and answer.get("reason") != "writer_open":
+                raise AssertionError(f"Cross-owner spool failure at {answer['operation']}, errno {answer['errno']}")
+            return answer
 
         with spool.open("ab"):
             result = attempt()

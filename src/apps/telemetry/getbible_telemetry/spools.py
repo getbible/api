@@ -40,7 +40,10 @@ def inspect_spool(path: Path, info: os.stat_result, *, remove: bool = False, his
         return "helper_failed"
     if answer.get("removed" if remove else "closed"):
         return "ok"
-    return answer.get("reason", "helper_failed")
+    reason = answer.get("reason", "helper_failed")
+    if reason == "permission_denied":
+        return f"{reason}_{answer['operation']}"
+    return reason
 
 
 def reclaim(item: dict[str, Any]) -> dict[str, Any]:

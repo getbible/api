@@ -10,9 +10,8 @@ import sys
 import tempfile
 
 
-VERSION = "27.0.0"
-ROOT = Path("/usr/lib/getbible-logs") / ("pyarrow-" + VERSION)
-REQUIREMENTS = Path(__file__).resolve().parents[1] / "apps/telemetry/requirements.txt"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps/telemetry"))
+from getbible_telemetry.encoder import REQUIREMENTS, ROOT, TARGET, VERSION
 
 
 def check(target):
@@ -41,9 +40,8 @@ def install():
     ROOT.mkdir(parents=True, exist_ok=True)
     with (ROOT / ".install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        target = ROOT / sys.implementation.cache_tag
-        if target.exists():
-            return check(target)
+        if TARGET.exists():
+            return check(TARGET)
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             stage = Path(directory) / "packages"
             subprocess.run([
@@ -52,7 +50,7 @@ def install():
                 "--no-deps", "--no-compile", "--target", str(stage), "-r", str(REQUIREMENTS)
             ], check=True, stdout=sys.stderr, timeout=300)
             check(stage)
-            stage.rename(target)
+            stage.rename(TARGET)
 
 
 def main():
@@ -62,7 +60,7 @@ def main():
     if args.action == "install":
         install()
     else:
-        check(ROOT / sys.implementation.cache_tag)
+        check(TARGET)
 
 
 if __name__ == "__main__":

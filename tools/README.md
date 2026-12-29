@@ -99,9 +99,10 @@ people may share an address.
 ## Test the writer and reader together
 
 Queries only require DuckDB. The fixture tests also use the production
-PyArrow encoder and run entirely on local synthetic data.
+PyArrow encoder and run entirely on local synthetic data. Use a supported
+Linux wheel from the encoder lock with CPython 3.11 through 3.15.
 
 ```bash
-.venv-analysis/bin/python -m pip install 'pyarrow==27.0.0'
+.venv-analysis/bin/python -m pip install --only-binary=:all: --no-deps --require-hashes -r src/apps/telemetry/requirements.txt
 .venv-analysis/bin/python -m unittest discover -s tools
 ```
