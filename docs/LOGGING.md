@@ -44,6 +44,13 @@ and cannot recover vacuumed events. Deduplicate by source ID and journal
 cursor off-host with the `journal_events` view. The live worker never
 consults legacy SQLite.
 
+The collector writes UTF-8. If a redacted entry would exceed 2 MiB on
+disk, the worker splits it into numbered fragments before committing the
+journal cursor. The off-host view checks the count and digest, then
+reassembles complete entries. A missing fragment leaves that entry out
+of the view while neighboring events remain readable. Include all parts
+when reading a time range that crosses an object boundary.
+
 ## Configure RustFS
 
 Create a private bucket on RustFS. Grant the writer `s3:PutObject` only
@@ -105,17 +112,25 @@ succeed. A five-minute age or a journal failure triggers an independent
 alert after the configured hold period.
 An unconfigured or inaccessible bucket leaves data on disk. Check
 `journalctl -u getbible-shipper.service` and available disk space when
-the queue grows. A `batch_held` error means a source changed while a PUT
-was unresolved. The job isolates the batch, retains its manifest and files
+the queue grows. A `batch_held` error can indicate a changed source,
+a different destination or missing or damaged in-flight bytes.
+The job isolates the batch, retains its receipt and available files
 for investigation, and continues with unrelated logs. Never clean the queue
 by hand. A retry blocked by an open writer keeps the original ordered
 members and object key in a separate receipt. Unrelated closed files keep
 moving while local checks retry. A destination error still backs off the
 whole uploader. The delivery budget starts after lease verification.
-A failed removal after acknowledgement moves the receipt to
-`batch-*.cleanup`. The shipper retries one acknowledged group per pass
-without uploading its members again. Other domains can continue uploading.
-Keep log and state mounts together through upgrades and restores.
+When Nginx flushes a final buffer into the same newly rotated file, the
+worker waits for fresh metadata and a new lease check on the next pass.
+Once prepared, every delivery requires an exact source match.
+
+A failed removal after acknowledgement leaves only the remaining members
+in a `batch-*.cleanup` receipt. Private on-disk reservations keep parked
+files out of new batches. An eligible pass selects at most one parked
+upload and one cleanup group, without loading the entire set into memory.
+The cleanup group needs no PUT. Keep the log and state mounts together
+through upgrades and restores, including the `reserved`, `payloads` and
+`parts` directories under `/var/lib/getbible/shipper`.
 
 ## Move 3.x history to RustFS
 
@@ -196,8 +211,13 @@ null. Partition time reflects rotation in UTC. Use event time for reports.
 Restrict access to the data. The writer runs only in the delivery services.
 
 The writer sends `If-None-Match: *` on each PUT. Require conditional create
-support on the destination. A lost acknowledgement retries the same bytes
-and key. A duplicate response must be an S3 precondition failure for that
+support on the destination. Before each live or historical data PUT and
+the historical completion PUT, the worker saves the exact compressed part
+or manifest and a durable receipt in its private state directory. It
+removes that temporary body once the acknowledgement is durable. Allow
+disk space for unconfirmed bodies as well as the original unsent logs.
+A lost acknowledgement reuses the saved bytes and key, even across an
+encoder update. A duplicate response must be an S3 precondition failure for that
 content-addressed key. Ordinary errors retain local data. There is no
 download or metadata fetch after PUT. A fresh probe needs a successful
 write. Transport retries and matching different records for the same

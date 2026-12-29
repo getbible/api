@@ -395,6 +395,31 @@ class ShipperQueueTest(unittest.TestCase):
         self.assertEqual(len(self.sink.calls), 2)
         self.assertEqual(self.sink.ids(), ["saved"])
 
+    def test_slow_mixed_traffic_serves_both_ends_of_large_backlog(self):
+        # Each PUT consumes the full time slice. The large-vs-small turn and
+        # the oldest-vs-newest choice must advance independently.
+        def large(name):
+            return record(name)[:-1].ljust(180) + b"\n"
+
+        for i in range(12):
+            segment(self.logs, i, "20261102T120000Z", i + 1, large(f"old-{i}"))
+        self.sink.delay = 2.2
+        worker = self.shipper()
+        with patch("getbible_telemetry.shipper._LIMIT", 256), \
+                patch("getbible_telemetry.shipper.time.monotonic", side_effect=lambda: self.sink.clock):
+            for i in range(8):
+                segment(self.logs, 100 + i, "20261103T120000Z", 100 + i, large(f"fresh-{i}"))
+                segment(self.logs, 200 + i, "20261103T120000Z", 100 + i, record(f"small-{i}"))
+                status = worker.tick()
+                self.assertTrue(status["healthy"], status)
+        ids = self.sink.ids()
+        self.assertEqual(len(self.sink.calls), 8)
+        self.assertEqual(sum(name.startswith("small-") for name in ids), 4)
+        self.assertIn("old-0", ids)
+        self.assertIn("old-1", ids)
+        self.assertEqual(sum(name.startswith("fresh-") for name in ids), 2)
+        self.assertTrue(any(f"fresh-{i}" in ids for i in range(4, 8)), ids)
+
     def test_slow_successful_small_writes_cannot_starve_large_spools_or_old_hours(self):
         then = int(time.time()) - 7200
         line = record("large")

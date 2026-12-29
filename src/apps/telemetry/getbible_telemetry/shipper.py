@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter
 import ctypes
 import fcntl
+import hashlib
 import heapq
 import json
 import os
@@ -19,27 +20,20 @@ import subprocess
 import time
 import uuid
 
+from .delivery import destination, discard, load_staged, stage, sync_directory as _sync_dir
 from .redaction import event_line
 from .parquet import encode
 from .rustfs import DeliveryError, RustFS
-from .spools import LIVE, MAX_SPOOLS, inspect_spools, legacy_archive, producer_name
+from .spools import LIVE, MAX_RECORD_BYTES, MAX_SPOOLS, inspect_spools, legacy_archive, producer_name
 
 
 _MIB = 1024 * 1024
-_LIMIT = 2 * _MIB
+_LIMIT = MAX_RECORD_BYTES
 _SOURCE = {"access.log": "edge", "error.log": "diagnostic"}
 
 
 class BatchMismatch(ValueError):
     """The recorded batch can no longer be reproduced safely."""
-
-
-def _sync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _snapshot(path: Path, data: dict, *, durable: bool = False) -> None:
@@ -136,10 +130,12 @@ def _retain(heap, item, limit):
 class _Queue:
     """Count every live segment, retaining only a bounded scheduling window."""
 
-    def __init__(self, select, excluded, resumed):
+    def __init__(self, select, excluded, resumed, reserved=None):
         self.select = select
         self.excluded = excluded
         self.resumed = resumed
+        self.reserved = reserved
+        self.rotated = set()
         self.files = self.bytes = self.unknown = 0
         self.legacy_files = self.legacy_bytes = 0
         self._small = ([], [])
@@ -159,12 +155,21 @@ class _Queue:
             return
         if not info.st_size:
             # An interrupted exchange can leave an empty replacement file.
-            _retain(self._empty, (-stamp, name, info), MAX_SPOOLS)
+            item = (-stamp, name, info)
+            if ((len(self._empty) < MAX_SPOOLS or item > self._empty[0])
+                    and (not self.reserved or not self.reserved(name))):
+                _retain(self._empty, item, MAX_SPOOLS)
             return
         small = info.st_size <= _LIMIT // 2 and name not in self.resumed
         oldest, newest = self._small if small else self._large
-        _retain(oldest, (-stamp, -self.files, name, info), MAX_SPOOLS // 2)
-        _retain(newest, (stamp, self.files, name, info), MAX_SPOOLS // 2)
+        first, last = (-stamp, -self.files, name, info), (stamp, self.files, name, info)
+        limit = MAX_SPOOLS // 2
+        # Only a contender for one of the two windows needs a reservation lookup.
+        if len(oldest) == limit and first <= oldest[0] and last <= newest[0]:
+            return
+        if not self.reserved or not self.reserved(name):
+            _retain(oldest, first, limit)
+            _retain(newest, last, limit)
 
     def remove(self, path, info):
         self.files -= 1
@@ -184,9 +189,9 @@ class _Queue:
                 order[Path(name)] = info
         return list(order.items())
 
-    def candidates(self, small_old_first, large_first):
+    def candidates(self, small_old_first, large_old_first):
         small = self._alternate(self._small, small_old_first)
-        large = self._alternate(self._large, large_first)
+        large = self._alternate(self._large, large_old_first)
         # Reserve space for each size class even when the other fills its window.
         small = small[:max(MAX_SPOOLS // 2, MAX_SPOOLS - len(large))]
         large = large[:MAX_SPOOLS - len(small)]
@@ -204,6 +209,7 @@ class Shipper:
         self.client = client
         self.root, self.state = Path(log_root), Path(state_dir)
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._reservations = self.state / "reserved"
         self.nginx_pid = Path(nginx_pid)
         self.threshold = rotate_mib * _MIB
         self.interval = rotate_seconds
@@ -218,6 +224,7 @@ class Shipper:
         self._sent_at = float("-inf")
         self._oldest_first = False
         self._large_first = False
+        self._large_oldest_first = True
         self._cutover_path = self.state / "cutover.json"
         self._cutover = (json.loads(self._cutover_path.read_text(encoding="utf-8"))
                          if self._cutover_path.exists() else None)
@@ -308,6 +315,7 @@ class Shipper:
                 queue.legacy_files += 1
                 queue.legacy_bytes += closed.st_size
             else:
+                queue.rotated.add(dest)
                 queue.add(str(dest), closed)
         if remaining != pending:
             marker = dict(self._cutover, pending=remaining)
@@ -330,7 +338,7 @@ class Shipper:
             errors.add("nginx_reopen_failed")
             self._reopen_after = time.monotonic() + 5
 
-    def _checked(self, members, *, remove=False):
+    def _checked(self, members, *, remove=False, rotated=()):
         """Verify all replies before admitting a single file to delivery."""
         accepted = {}
         for (path, info), check in zip(members, inspect_spools(members, remove=remove), strict=True):
@@ -338,13 +346,20 @@ class Shipper:
                 self._blocked.pop(path, None)
                 accepted[path] = info
                 continue
+            if check.reason in ("source_changed", "source_changed_or_opening") and path in rotated:
+                # nginx may flush its final buffer on USR1 after the exchange.
+                # Only a brand-new segment can take this path. Defer to a new
+                # scan and lease check without accepting stale metadata.
+                current = path.lstat()
+                if os.path.samestat(info, current) and current.st_size > info.st_size:
+                    continue
             if (check.reason == "writer_open" and LIVE.fullmatch(path.name)[1] in _SOURCE
                     and time.monotonic() - self._sent_at >= 5):
                 self._reopen.touch()
             self._block(path, info, check.reason, check.operation, check.errno)
         return accepted
 
-    def _cleanup(self, ready, queue):
+    def _cleanup(self, ready, queue, *, segmented=False):
         """Recheck leases after ACK. Retain failed members for another pass."""
         removed = self._checked(list(ready.items()), remove=True)
         for path, info in removed.items():
@@ -352,56 +367,119 @@ class Shipper:
             self._bytes += info.st_size
             self._resume.pop(path, None)
             queue.remove(path, info)
-        return len(removed) == len(ready)
+            if segmented:
+                self._forget_parts(path)
+        return removed
 
-    def _park(self, receipt, suffix):
-        os.replace(receipt, self.state / f"batch-{uuid.uuid4().hex}.{suffix}")
+    def _marker(self, member):
+        # The full relative name disambiguates identical spool names on
+        # different domains and never becomes a path in the worker state.
+        return self._reservations / hashlib.sha256(os.fsencode(member)).hexdigest()
+
+    def _reserved(self, name):
+        try:
+            self._marker(os.sep.join(name.rsplit(os.sep, 3)[-3:])).lstat()
+            return True
+        except FileNotFoundError:
+            return False
+
+    def _park(self, receipt, suffix, saved=None):
+        if not receipt.name.startswith("batch-p"):
+            # Finish indexing all members before the active name disappears.
+            # After a crash the original receipt replays this step idempotently.
+            if saved is None:
+                saved = json.loads(receipt.read_bytes())
+            if not 0 < len(saved["files"]) <= MAX_SPOOLS:
+                raise ValueError("Invalid reservation count")
+            if not self._reservations.exists():
+                self._reservations.mkdir(mode=0o700)
+                _sync_dir(self.state)
+            for member in saved["files"]:
+                self._marker(member).touch(mode=0o600)
+            _sync_dir(self._reservations)
+        # Selecting the oldest name needs neither stat nor JSON per receipt.
+        target = self.state / f"batch-p{time.time_ns():020d}-{uuid.uuid4().hex}.{suffix}"
+        os.replace(receipt, target)
         _sync_dir(self.state)
+        return target
 
     def _cleanup_batch(self, receipt, ready, queue):
         """A completed PUT must never occupy the active upload slot on a retry."""
-        complete = False
+        removed = {}
         try:
-            complete = self._cleanup(ready, queue)
+            removed = self._cleanup(ready, queue)
         finally:
-            if complete:
+            if receipt.name == "batch.json" and len(removed) == len(ready):
                 receipt.unlink()
                 _sync_dir(self.state)
-            elif receipt.suffix != ".cleanup":
-                # The ACK and all original identities are already durable.
-                self._park(receipt, "cleanup")
             else:
-                # Move this retry behind other receipts, including after restart.
-                os.utime(receipt, follow_symlinks=False)
+                saved = json.loads(receipt.read_bytes())
+                keep = {str(path.relative_to(self.root)) for path in ready if path not in removed}
+                # Release markers only after durable unlink. If interrupted,
+                # _saved_members also skips already absent acknowledged files.
+                released = saved["files"].keys() - keep
+                if released and receipt.name != "batch.json":
+                    for name in released:
+                        self._marker(name).unlink(missing_ok=True)
+                    _sync_dir(self._reservations)
+                if not keep:
+                    receipt.unlink()
+                    _sync_dir(self.state)
+                else:
+                    if released:
+                        saved["files"] = {name: saved["files"][name] for name in keep}
+                        _snapshot(receipt, saved, durable=True)
+                    self._park(receipt, "cleanup", saved)
 
-    def _pending_batches(self, excluded, errors):
-        """Reserve every saved member, picking one retry and one cleanup per pass."""
+    def _pending_batches(self, errors):
+        """Inspect names only, reading at most one retry and cleanup receipt."""
+        self._finish_staging()
         active = self.state / "batch.json"
         if active.exists():
-            # Preserve the original membership and PUT identity. Free the new
-            # batch slot before examining any potentially blocked local file.
-            ack = json.loads(active.read_bytes())["ack"]
-            self._park(active, "cleanup" if ack is True else "retry")
+            saved = json.loads(active.read_bytes())
+            self._park(active, "cleanup" if saved["ack"] is True else "retry", saved)
         oldest = {}
+        unindexed = []
         with os.scandir(self.state) as entries:
             for entry in entries:
-                if not (entry.name.startswith("batch-") and entry.name.endswith((".held", ".cleanup", ".retry"))):
+                name = entry.name
+                if not (name.startswith("batch-") and name.endswith((".held", ".cleanup", ".retry"))):
                     continue
-                receipt = Path(entry.path)
-                saved = json.loads(receipt.read_bytes())
-                excluded.update(str(self.root / name) for name in saved["files"])
-                if receipt.suffix == ".held":
+                kind = name.rsplit(".", 1)[1]
+                if kind == "held":
                     errors.add("batch_held")
-                    continue
-                ack = saved["ack"]
-                if type(ack) is not bool or (receipt.suffix == ".cleanup" and not ack):
-                    raise ValueError("Invalid delivery receipt")
-                # A crash between persisting the ACK and cleanup can leave a
-                # .retry receipt with ack=true. Never send that PUT again.
-                order = (entry.stat(follow_symlinks=False).st_mtime_ns, entry.name)
-                if ack not in oldest or order < oldest[ack][0]:
-                    oldest[ack] = (order, receipt, saved)
-        return oldest.get(False), oldest.get(True)
+                if not name.startswith("batch-p"):
+                    if len(unindexed) == MAX_SPOOLS:
+                        errors.add("indexing_receipts")
+                    else:
+                        unindexed.append((Path(entry.path), kind))
+                elif kind != "held" and (kind not in oldest or name < oldest[kind]):
+                    oldest[kind] = name
+        # Never rename while iterating the directory. Older development
+        # receipts get indexed in bounded pages before live regrouping.
+        for receipt, kind in unindexed:
+            moved = self._park(receipt, kind)
+            if kind != "held":
+                oldest.setdefault(kind, moved.name)
+        parked = bool(oldest or "batch_held" in errors)
+        if parked and not self._reservations.is_dir():
+            raise ValueError("Missing reservations")
+        selected = {}
+        for kind, name in oldest.items():
+            receipt = self.state / name
+            saved = json.loads(receipt.read_bytes())
+            ack = saved["ack"]
+            if type(ack) is not bool or (kind == "cleanup" and not ack):
+                raise ValueError("Invalid delivery receipt")
+            if ack:
+                self._discard_payload(saved)
+                if kind == "retry":
+                    # Crash after persisting the ACK but before cleanup.
+                    receipt = self._park(receipt, "cleanup")
+                    if "cleanup" in oldest:
+                        continue
+            selected[ack] = (name, receipt, saved)
+        return selected.get(False), selected.get(True), parked
 
     def _saved_members(self, saved):
         """Replay the exact persisted batch even when it left both scan windows."""
@@ -427,60 +505,112 @@ class Shipper:
             members.append((path, info))
         return members
 
+    def _payload_path(self, saved):
+        name = Path(saved["key"]).name
+        if not name.endswith(".parquet") or uuid.UUID(name[:-8]).hex + ".parquet" != name:
+            raise BatchMismatch("Invalid staged object name")
+        return self.state / "payloads" / name
+
+    def _discard_payload(self, saved):
+        if saved.get("payload") and saved["ack"] is True:
+            discard(self._payload_path(saved))
+
+    def _finish_staging(self):
+        """Recover a crash between recording the membership and naming its payload."""
+        preparing = self.state / "payloads" / "preparing"
+        if not preparing.exists():
+            return
+        receipt = self.state / "batch.json"
+        if not receipt.exists():
+            # No PUT is allowed before the durable membership is recorded.
+            discard(preparing)
+            return
+        saved = json.loads(receipt.read_bytes())
+        # The normal retry path validates the body and isolates damage to
+        # this batch. A bad payload must not prevent other domains rotating.
+        target = self._payload_path(saved)
+        if target.exists():
+            raise BatchMismatch("Conflicting staged payloads")
+        os.replace(preparing, target)
+        _sync_dir(preparing.parent)
+
     def _send_small(self, order, queue, deadline, segmented, *, retry=None):
-        """Use the original key and ordered members for every retry."""
-        receipt, saved = retry if retry else (self.state / "batch.json", None)
-        ready, payload, seen = {}, bytearray(), set()
-        hour = None
-        for path, info in order:
-            filename, stamp, _ = LIVE.fullmatch(path.name).groups()
-            endpoint = path.parent.parent.name
-            if not saved:
-                if time.monotonic() >= deadline:
+        """Retry exact Parquet bytes even after replacing the worker or encoder."""
+        if retry:
+            receipt, saved = retry
+            if saved.get("destination") != destination(self.client):
+                raise BatchMismatch("Pending delivery destination changed or unknown")
+            try:
+                body = load_staged(self._payload_path(saved), saved["payload"])
+            except (KeyError, ValueError) as exc:
+                raise BatchMismatch("Cannot restore original PUT") from exc
+            ready = dict(order)
+        else:
+            receipt = self.state / "batch.json"
+            ready, payload, seen = {}, bytearray(), set()
+            hour = None
+            for path, info in order:
+                filename, stamp, _ = LIVE.fullmatch(path.name).groups()
+                endpoint = path.parent.parent.name
+                if time.monotonic() >= deadline or not self.running:
                     break
                 if (endpoint, filename) in seen or (hour and stamp[:11] != hour):
                     continue
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-                if _signature(os.fstat(stream.fileno())) != _signature(info):
-                    raise ValueError("Replaced batch file")
-                data = _part(stream, endpoint, filename)
-                if stream.tell() != info.st_size or _signature(os.fstat(stream.fileno())) != _signature(info):
-                    if saved:
-                        raise BatchMismatch("Changed batch bytes")
-                    if stream.tell() < info.st_size and _signature(os.fstat(stream.fileno())) == _signature(info):
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                    if _signature(os.fstat(stream.fileno())) != _signature(info):
+                        raise ValueError("Replaced batch file")
+                    data = _part(stream, endpoint, filename)
+                    if _signature(os.fstat(stream.fileno())) != _signature(info):
+                        raise ValueError("Changed batch bytes")
+                    if stream.tell() != info.st_size:
                         segmented.append((path, info))
                         self._remember_offset(path, info, 0)
-                    continue  # Expanded beyond a single part. Use the segmented path.
-            if not saved and ready and len(payload) + len(data) > _LIMIT:
-                break
-            if not ready and not saved:
-                hour = stamp[:11]  # UTC rotation YYYYMMDDTHH, independent of event time.
-                day = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
-                key = f"live/date={day}/hour={stamp[9:11]}/{uuid.uuid4().hex}.parquet"
-            ready[path] = info
-            seen.add((endpoint, filename))
-            payload.extend(data)
+                        continue
+                if ready and len(payload) + len(data) > _LIMIT:
+                    break
+                if not ready:
+                    hour = stamp[:11]
+                    day = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
+                    key = f"live/date={day}/hour={stamp[9:11]}/{uuid.uuid4().hex}.parquet"
+                ready[path] = info
+                seen.add((endpoint, filename))
+                payload.extend(data)
+            if not ready or not self.running:
+                return
+            body = encode(bytes(payload), self.client.prefix.rsplit("/", 1)[-1], key)
+            preparing = self.state / "payloads" / "preparing"
+            saved = {"key": key, "files": {str(p.relative_to(self.root)): list(_signature(i))
+                                           for p, i in ready.items()}, "ack": False,
+                     "destination": destination(self.client), "payload": stage(preparing, body)}
+            _snapshot(receipt, saved, durable=True)
+            os.replace(preparing, self._payload_path(saved))
+            _sync_dir(preparing.parent)
         if not self.running:
             return
-        if not saved:
-            if not ready:
-                return
-            saved = {"key": key, "files": {str(p.relative_to(self.root)): list(_signature(i))
-                                           for p, i in ready.items()}, "ack": False}
-            _snapshot(receipt, saved, durable=True)
-        key = saved["key"]
-        self.client.put_once(key, encode(bytes(payload), self.client.prefix.rsplit("/", 1)[-1], key))
+        self.client.put_once(saved["key"], body)
         self._last_success = time.time()
         saved["ack"] = True
         _snapshot(receipt, saved, durable=True)
         self._deadline = self._failures = 0
         self._error = None
+        self._discard_payload(saved)
         self._cleanup_batch(receipt, ready, queue)
 
+    def _parts_path(self, path):
+        identity = hashlib.sha256(os.fsencode(path.relative_to(self.root))).hexdigest()
+        return self.state / "parts" / (identity + ".json")
+
+    def _has_parts(self, path):
+        return self._parts_path(path).is_file()
+
+    def _forget_parts(self, path):
+        progress = self._parts_path(path)
+        discard(progress.with_suffix(".parquet"))
+        discard(progress)
+
     def _remember_offset(self, path, info, offset):
-        # This is only a performance hint. An eviction or restart retries the
-        # same deterministic byte ranges and keys. Retain recently used hints
-        # so a stream of newly started uploads cannot grow memory indefinitely.
+        # Hint for scheduling expanded small files. The durable cursor is the
+        # authority even if the in-memory hint has already been evicted.
         self._resume.pop(path, None)
         if len(self._resume) >= MAX_SPOOLS:
             self._resume.pop(next(iter(self._resume)))
@@ -492,28 +622,56 @@ class Shipper:
             raise ValueError("Unexpected archive")
         filename, stamp, spool = match.groups()
         endpoint = path.parent.parent.name
-        identity, offset = self._resume.get(path, (None, 0))
-        if identity != _signature(info):
-            offset = 0
         source = _SOURCE.get(filename, "runtime")
         day = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
         base = f"live/date={day}/hour={stamp[9:11]}/endpoint={endpoint}/source={source}/{spool}"
+        checkpoint = self._parts_path(path)
+        staged = checkpoint.with_suffix(".parquet")
+        expected = {"file": list(_signature(info)), "destination": destination(self.client)}
+        progress = dict(expected, next=0)
+        if checkpoint.exists():
+            progress = json.loads(checkpoint.read_bytes())
+            if not isinstance(progress, dict) or any(progress.get(k) != v for k, v in expected.items()):
+                return "part_changed"
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             if _signature(os.fstat(stream.fileno())) != _signature(info):
                 return "source_changed"
-            stream.seek(offset)
-            while stream.tell() < info.st_size:
+            if type(progress.get("next")) is not int or not 0 <= progress["next"] <= info.st_size:
+                return "part_changed"
+            if "pending" in progress and progress["next"] == info.st_size:
+                return "part_changed"
+            while progress["next"] < info.st_size:
                 if not self.running:
                     return "pending"
-                start = stream.tell()
-                data = _part(stream, endpoint, filename)
-                if stream.tell() <= start or _signature(os.fstat(stream.fileno())) != _signature(info):
-                    return "source_changed"
-                key = f"{base}-{start:020d}-{stream.tell():020d}.parquet"
-                self.client.put_once(key, encode(data, self.client.prefix.rsplit("/", 1)[-1], key))
-                self._remember_offset(path, info, stream.tell())
+                start = progress["next"]
+                if "pending" in progress:
+                    part = progress["pending"]
+                    end = part.get("end") if isinstance(part, dict) else None
+                    if (type(end) is not int or not start < end <= info.st_size
+                            or part.get("key") != f"{base}-{start:020d}-{end:020d}.parquet"):
+                        return "part_changed"
+                    body = load_staged(staged, part.get("payload"))
+                else:
+                    stream.seek(start)
+                    data = _part(stream, endpoint, filename)
+                    end = stream.tell()
+                    if end <= start or _signature(os.fstat(stream.fileno())) != _signature(info):
+                        return "source_changed"
+                    key = f"{base}-{start:020d}-{end:020d}.parquet"
+                    body = encode(data, self.client.prefix.rsplit("/", 1)[-1], key)
+                    part = dict(key=key, end=end, payload=stage(staged, body))
+                    progress["pending"] = part
+                    _snapshot(checkpoint, progress, durable=True)
+                if not self.running:
+                    return "pending"
+                self.client.put_once(part["key"], body)
                 self._last_success = time.time()
-                if time.monotonic() >= deadline and stream.tell() < info.st_size:
+                progress["next"] = part["end"]
+                del progress["pending"]
+                _snapshot(checkpoint, progress, durable=True)
+                discard(staged)
+                self._remember_offset(path, info, part["end"])
+                if time.monotonic() >= deadline and part["end"] < info.st_size:
                     return "pending"
         return "ok"
 
@@ -560,7 +718,7 @@ class Shipper:
             self._deadline = self._failures = 0
             self._error = None
         if ready:
-            self._cleanup(ready, queue)
+            self._cleanup(ready, queue, segmented=True)
 
     def _retry_batch(self, retry, queue, errors):
         """Return False when a local block leaves the upload slot available."""
@@ -583,7 +741,7 @@ class Shipper:
         except (ImportError, ValueError, OverflowError, RecursionError):
             errors.add("batch_delivery_failed")
         if receipt.exists():
-            os.utime(receipt, follow_symlinks=False)  # Give the next retry a turn.
+            self._park(receipt, "retry")  # Give the next retry a turn.
         return False
 
     def _deliver(self, queue, errors, retry):
@@ -591,8 +749,14 @@ class Shipper:
             return
         if not self.running:
             return
-        small, large, empty = queue.candidates(self._oldest_first, self._large_first)
-        verified = self._checked(small + large + empty)
+        small, large, empty = queue.candidates(self._oldest_first, self._large_oldest_first)
+        # An expanded small spool may already have acknowledged segments
+        # after a restart. Consult disk only for the bounded candidate list.
+        resumed = [item for item in small if self._has_parts(item[0])]
+        if resumed:
+            small = [item for item in small if item not in resumed]
+            large.extend(resumed)
+        verified = self._checked(small + large + empty, rotated=queue.rotated)
         # Lease checks have a separate helper timeout. A slow successful
         # preflight must leave time for at least one eligible delivery.
         if not self.running or time.monotonic() < self._deadline:
@@ -602,13 +766,15 @@ class Shipper:
         large = [item for item in large if item[0] in verified]
         empty = [item for item in empty if item[0] in verified]
         # A slow but successful PUT may exhaust the entire work interval.
-        # Reserve alternate first slots for large files. Alternate small
-        # hours independently, only when the small batch gets a turn.
+        # Alternate size classes separately from age. Otherwise a slow
+        # small PUT always consumes the newest large file's turn.
         if large:
-            if self._large_first:
+            take_large = self._large_first or not small
+            self._large_first = not take_large
+            if take_large:
+                self._large_oldest_first = not self._large_oldest_first
                 self._deliver_parts(large[:1], queue, deadline)
                 large = large[1:]
-            self._large_first = not self._large_first
         if not self.running or time.monotonic() < self._deadline:
             return
         segmented = []
@@ -635,8 +801,9 @@ class Shipper:
         excluded = {str(p) for p in self._blocked}
         select = self.client is not None and self.running and started >= self._deadline
         try:
-            retry, cleanup = self._pending_batches(excluded, errors)
-            queue = _Queue(select, excluded, {str(p) for p in self._resume})
+            retry, cleanup, parked = self._pending_batches(errors) if select else (None, None, False)
+            queue = _Queue(select and "indexing_receipts" not in errors, excluded,
+                           {str(p) for p in self._resume}, self._reserved if parked else None)
             inventory = {} if self._cutover is None else None
             active = self._scan(errors, queue, inventory)
             rotated = self._rotate(active, inventory, errors, queue)
