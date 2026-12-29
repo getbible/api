@@ -50,13 +50,24 @@ jobs:
           sudo systemctl stop nginx || true
       - name: Lint, unit, Parquet query and command line tests
         run: tests/run.sh
-      - name: Compare 4.0 API contracts to the 3.8.0 workers with healthy and failing log writes
+      - name: Compare API contracts with the base source under normal and failed log writes
         if: matrix.python == '3.12'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [[ "$(cat VERSION)" == 4.0.0 ]]; then
-            git fetch --no-tags --depth=1 origin d70ecbc90444239c17395d07ff722486773948c9
-            .venv-test/bin/python tests/compatibility/runtime_contract.py --candidate HEAD --samples 25
+          # Pull requests compare with their exact base and pushes with the
+          # previous branch tip. Dispatches and new branches lack a prior SHA.
+          if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
+            git fetch --no-tags --depth=2 origin +refs/heads/main:refs/remotes/origin/main
+            BASE_SHA="$(git rev-parse origin/main)"
+            if [[ "$BASE_SHA" == "$GITHUB_SHA" ]]; then
+              BASE_SHA="$(git rev-parse origin/main^)"
+            fi
+          else
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
           fi
+          .venv-test/bin/python tests/compatibility/runtime_contract.py --base "$BASE_SHA" --candidate HEAD --samples 25
       - name: Integration tests (real nginx, gunicorn and SSH)
         run: |
           sudo -E env "PATH=$PATH" bash tests/integration/fixture-https.sh "$PWD" tests/integration/static.sh

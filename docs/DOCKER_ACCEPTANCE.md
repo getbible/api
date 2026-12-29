@@ -4,8 +4,11 @@ The [upgrade workflow](../.github/workflows/upgrade-acceptance.yml) runs the
 RustFS test on an isolated amd64 GitHub runner in parallel with the existing
 amd64 and arm64 Docker upgrade tests. It uses the PR's package and Dockerfile,
 checks the installed revision against the checkout and starts the local image.
-The comparison image is pinned to the published 3.8.0 digest. Neither image
-is published. The RustFS job has a 35-minute limit.
+Both the PR and release tests pull `ghcr.io/getbible/api:latest`. Each job
+records the resolved version and digest and tags the downloaded image ID
+locally, so Compose uses that same build for the entire comparison. No
+previous version or digest needs to be updated after a release. The PR
+publishes neither image. The RustFS job has a 35-minute limit.
 
 ## Inputs
 
@@ -24,14 +27,13 @@ read access to the five input repositories.
 | `git-user` | `GIT_USER` |
 | `git-email` | `GIT_EMAIL` |
 
-The pinned action sets up an isolated Git home. The test fetches only selected
+The `octoleo/git-user@v2` action sets up an isolated Git home. The test fetches only selected
 paths from the default branches via shallow, blob-filtered Git over SSH.
 No personal access token or production storage credentials are needed. Missing
-credentials trigger a clearly labelled rehearsal with generated data so the
-Docker and storage tests can still run. That job fails its final check until
-it has run with all five real repositories. Once the six secrets are set,
-re-run the failed job. A failed SSH login or missing path fails immediately.
-There is no fallback to a live API.
+credentials, a failed SSH login or a missing input fail the private job.
+There is no fallback to a live API or synthetic checkout. The separate
+`tests/integration/rustfs-generated.sh` helper is for local fixture development
+only. The hosted job uses Git over SSH for all five repositories.
 
 - `getbible/v2_scripture` and `getbible/v3_scripture` supply the same selected book,
   its first chapter and book index. The fixture limits the index and translation
@@ -58,9 +60,11 @@ Shared-runner timings are diagnostic.
 
 The job keeps a separate copy of the stopped fixture state and logs while
 upgrading the disposable working volumes in place. The original filesystem
-identities allow matching 3.x ingestion offsets. The test checks that the
-3.8.0 collector committed the measured traffic, adds one unread historical
-record and verifies that a failed move preserves its inputs. It restarts the
+identities allow matching 3.x ingestion offsets. When the previous image runs the telemetry collector, the test waits for
+all measured requests to appear in SQLite. When the previous image already
+ships logs, it retains the queue for delivery and seeds a separate legacy
+database before the first boot. Both cases include an unread archive record.
+A failed transfer must preserve every historical input. It restarts the
 shipper, restores RustFS and resumes the move. DuckDB on the runner reads the
 Zstandard Parquet objects using a separate reader identity. It reconciles
 HTTP receipts, status, bytes, timestamps and MCP outcomes, checks the

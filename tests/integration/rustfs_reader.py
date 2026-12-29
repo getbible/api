@@ -22,6 +22,8 @@ class Pending(Exception):
 
 
 def expected_requests(directory, live_only):
+    prior = os.environ["GB_PRIOR_LOGS"]
+    assert prior in {"telemetry", "shipper"}
     expected = {}
     phases = ("live",) if live_only else ("baseline", "live", "offline", "recovery")
     for phase in phases:
@@ -30,9 +32,12 @@ def expected_requests(directory, live_only):
         for record in records:
             identity = record["request_id"]
             assert identity not in expected, "Duplicate response ID in HTTP traffic"
-            expected[identity] = dict(record, phase=phase)
+            expected[identity] = dict(record, phase=phase, historical=(phase == "baseline" and prior == "telemetry"))
     if not live_only:
-        expected["deadbeef" * 4] = dict(phase="archive", endpoint="static.example.test",
+        if prior == "shipper":
+            expected["feedface" * 4] = dict(phase="database", historical=True, endpoint="static.example.test",
+                                             status=200, time=1699999999)
+        expected["deadbeef" * 4] = dict(phase="archive", historical=True, endpoint="static.example.test",
                                       status=200, time=1700000000)
     return expected
 
@@ -47,7 +52,7 @@ def reconcile(db, expected):
         if identity not in expected:
             continue  # Deployment and readiness checks also exercise these fixtures.
         phase = expected[identity]["phase"]
-        historical = phase in ("baseline", "archive")
+        historical = expected[identity]["historical"]
         assert key.startswith("backfill/" if historical else "live/"), f"Wrong prefix for {phase}"
         if source == "legacy_request":
             imported.add(identity)
@@ -55,7 +60,8 @@ def reconcile(db, expected):
             edges[identity] += 1
             assert edges[identity] == 1, f"Duplicate nginx record in {phase}"
     if any(r["phase"] == "baseline" for r in expected.values()):
-        assert imported, "No measured requests imported from the 3.x database"
+        database_ids = {i for i, r in expected.items() if r["historical"] and r["phase"] != "archive"}
+        assert imported == database_ids, "Missing or unexpected measured IDs imported from the legacy database"
         assert edges["deadbeef" * 4] == 1, "Missing unread 3.x archive record"
 
     seen = set()

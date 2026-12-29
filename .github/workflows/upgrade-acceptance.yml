@@ -11,6 +11,7 @@ on:
       - '.env.example'
       - '.dockerignore'
       - 'scripts/*deb*.sh'
+      - '.github/workflows/debian-build.yml'
       - '.github/workflows/debian-package.yml'
       - 'src/**'
       - 'docker/**'
@@ -48,12 +49,17 @@ jobs:
           retention-days: 3
           compression-level: 0
 
+  manager-build:
+    name: Build native manager package
+    uses: ./.github/workflows/debian-build.yml
+
   manager-package:
+    needs: manager-build
     name: Test native manager package
     uses: ./.github/workflows/debian-package.yml
 
   docker:
-    needs: manager-package
+    needs: manager-build
     name: Candidate package / ${{ matrix.suite }} / ${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -79,6 +85,54 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # Check the private inputs first. Nothing is stored inside the build
+      # context, and the isolated identity is removed before Docker runs.
+      - name: Check the isolated GPG agent and private key format
+        if: env.PRIVATE_ORIGIN_TEST == 'true'
+        env:
+          HOME: ${{ runner.temp }}/getbible-git
+          GNUPGHOME: ${{ runner.temp }}/getbible-git/.gnupg
+          GPG_KEY: ${{ secrets.GPG_KEY }}
+        run: |
+          install -d -m 700 "$HOME" "$GNUPGHOME"
+          gpg-connect-agent /bye >/dev/null
+          if [[ "$GPG_KEY" != *"-----BEGIN PGP PRIVATE KEY BLOCK-----"* ||
+                "$GPG_KEY" != *"-----END PGP PRIVATE KEY BLOCK-----"* || "$GPG_KEY" != *$'\n'* ]]; then
+            echo "::error::GPG_KEY must contain the full multiline ASCII-armored private key export."
+            exit 1
+          fi
+          if ! gpg --batch --dry-run --import-options show-only --import <<<"$GPG_KEY" >/dev/null 2>&1; then
+            echo "::error::GnuPG cannot parse the supplied key. Check the complete ASCII-armored export."
+            exit 1
+          fi
+      - name: Set up the isolated Git identity
+        if: env.PRIVATE_ORIGIN_TEST == 'true'
+        uses: octoleo/git-user@v2
+        env:
+          HOME: ${{ runner.temp }}/getbible-git
+          GNUPGHOME: ${{ runner.temp }}/getbible-git/.gnupg
+        with:
+          gpg-key: ${{ secrets.GPG_KEY }}
+          gpg-user: ${{ secrets.GPG_USER }}
+          ssh-key: ${{ secrets.SSH_KEY }}
+          ssh-pub: ${{ secrets.SSH_PUB }}
+          git-user: ${{ secrets.GIT_USER }}
+          git-email: ${{ secrets.GIT_EMAIL }}
+      - name: Sparse private Git checkout for the disposable origin
+        if: env.PRIVATE_ORIGIN_TEST == 'true'
+        timeout-minutes: 5
+        env:
+          HOME: ${{ runner.temp }}/getbible-git
+          GB_CI_DISPOSABLE_HOST: '1'
+        run: bash tests/integration/rustfs-corpus.sh
+      - name: Remove the Git identity before running any containers
+        if: always() && matrix.suite == 'RustFS'
+        run: |
+          git_home="${RUNNER_TEMP:?}/getbible-git"
+          if [[ -d "$git_home/.gnupg" ]]; then
+            GNUPGHOME="$git_home/.gnupg" gpgconf --kill gpg-agent
+          fi
+          rm -rf -- "$git_home"
       - uses: docker/setup-buildx-action@v4
       - uses: actions/download-artifact@v8
         with:
@@ -129,81 +183,22 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Check availability of all six git-user inputs
-        id: identity
+      - name: Resolve the latest published API image for this job
+        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          baseline="$(bash tests/integration/previous-image.sh)"
+          echo "GETBIBLE_TEST_PREVIOUS_IMAGE=$baseline" >> "$GITHUB_ENV"
+      - name: Exercise the PR image with the latest published origin and isolated RustFS
         if: env.PRIVATE_ORIGIN_TEST == 'true'
         env:
-          READY: >-
-            ${{ secrets.GPG_KEY != '' && secrets.GPG_USER != '' &&
-                secrets.SSH_KEY != '' && secrets.SSH_PUB != '' &&
-                secrets.GIT_USER != '' && secrets.GIT_EMAIL != '' }}
-        run: echo "ready=$READY" >> "$GITHUB_OUTPUT"
-      - name: Set up the isolated Git identity
-        if: steps.identity.outputs.ready == 'true'
-        uses: octoleo/git-user@467d99df51e136ec37d9fcb8eb1b6ba882eca6e7 # v2
-        env:
-          HOME: ${{ runner.temp }}/getbible-git
-          GNUPGHOME: ${{ runner.temp }}/getbible-git/.gnupg
-        with:
-          gpg-key: ${{ secrets.GPG_KEY }}
-          gpg-user: ${{ secrets.GPG_USER }}
-          ssh-key: ${{ secrets.SSH_KEY }}
-          ssh-pub: ${{ secrets.SSH_PUB }}
-          git-user: ${{ secrets.GIT_USER }}
-          git-email: ${{ secrets.GIT_EMAIL }}
-      - name: Sparse private Git checkout for the disposable origin
-        if: steps.identity.outputs.ready == 'true'
-        timeout-minutes: 5
-        env:
-          HOME: ${{ runner.temp }}/getbible-git
-          GB_CI_DISPOSABLE_HOST: '1'
-        run: bash tests/integration/rustfs-corpus.sh
-      - name: Remove the Git identity before running any containers
-        if: always() && matrix.suite == 'RustFS'
-        run: |
-          git_home="${RUNNER_TEMP:?}/getbible-git"
-          if [[ -d "$git_home/.gnupg" ]]; then
-            GNUPGHOME="$git_home/.gnupg" gpgconf --kill gpg-agent
-          fi
-          rm -rf -- "$git_home"
-      # Exercise the infrastructure even during initial secrets setup.
-      # The final step still requires all five real Git checkouts to pass.
-      - name: Prepare generated data for an infrastructure-only rehearsal
-        if: steps.identity.outputs.ready == 'false'
-        env:
-          GB_CI_DISPOSABLE_HOST: '1'
-        run: |
-          echo "::warning::Private Git inputs unavailable. Testing infrastructure with generated data only."
-          bash tests/integration/rustfs-generated.sh
-      - name: Exercise the PR image with a populated 3.8.0 origin and isolated RustFS
-        if: env.PRIVATE_ORIGIN_TEST == 'true'
-        env:
-          GETBIBLE_TEST_PREVIOUS_IMAGE: ghcr.io/getbible/api:3.8.0
           GETBIBLE_TEST_RUSTFS: '1'
           GB_CI_DISPOSABLE_HOST: '1'
         run: |
-          baseline="ghcr.io/getbible/api@sha256:e2cc210c03564c14ef8d3ba4c47d379f50d7b41bc1599dc3d6815b1f80bc55a1"
-          docker pull "$baseline"
-          docker tag "$baseline" "$GETBIBLE_TEST_PREVIOUS_IMAGE"
           test "$(docker run --rm --network=none --entrypoint /bin/cat getbible-api-test:ci /usr/lib/getbible-api/DEBIAN_REVISION)" = "$GITHUB_SHA"
           tests/integration/docker.sh
       - name: Discard temporary Git inputs even if container setup failed
         if: always() && matrix.suite == 'RustFS'
         run: rm -rf -- "${RUNNER_TEMP:?}/getbible-input"
-      - name: Require successful testing with all five Git repositories
-        if: steps.identity.outputs.ready == 'false'
-        run: |
-          echo "::error::Infrastructure passed on generated data only. Configure GPG_KEY, GPG_USER, SSH_KEY, SSH_PUB, GIT_USER and GIT_EMAIL in Actions, then rerun this job."
-          exit 1
-      - name: Pull the previous source-based image for migration acceptance
-        if: matrix.suite == 'Docker upgrade' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
-        env:
-          IMAGE: ghcr.io/getbible/api:3.5.1
-        run: |
-          baseline="${IMAGE%:*}@sha256:5c5c4300150f772314ea576453711a058a6339a706230ba0be2fd9c7cafce134"
-          docker pull "$baseline"
-          docker tag "$baseline" "$IMAGE"
-          printf 'GETBIBLE_TEST_PREVIOUS_IMAGE=%s\n' "$IMAGE" >> "$GITHUB_ENV"
       - name: Exercise actual systemd, offline deployment and container recreation
         if: matrix.suite == 'Docker upgrade'
         shell: bash
