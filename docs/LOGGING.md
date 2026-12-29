@@ -108,8 +108,10 @@ An unconfigured or inaccessible bucket leaves data on disk. Check
 the queue grows. A `batch_held` error means a source changed while a PUT
 was unresolved. The job isolates the batch, retains its manifest and files
 for investigation, and continues with unrelated logs. Never clean the queue
-by hand. Keep the log and state
-mounts together through upgrades and restores.
+by hand. A failed removal after acknowledgement moves the receipt to
+`batch-*.cleanup`. The shipper retries one acknowledged group per pass
+without uploading its members again. Other domains can continue uploading.
+Keep log and state mounts together through upgrades and restores.
 
 ## Move 3.x history to RustFS
 

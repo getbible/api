@@ -151,10 +151,10 @@ class _Queue:
     def add(self, name, info):
         self.files += 1
         self.bytes += info.st_size
-        # At most one window can be removed in this pass. Include blocked and
-        # held files in age accounting, even during a long upload backoff.
+        # At most one live window and one previously acknowledged cleanup can
+        # be removed per pass. Count blocked and held files even during backoff.
         stamp = info.st_mtime_ns
-        _retain(self._ages, (-stamp, name), MAX_SPOOLS + 1 if self.select else 1)
+        _retain(self._ages, (-stamp, name), 2 * MAX_SPOOLS + 1 if self.select else 1)
         if not self.select or name in self.excluded:
             return
         if not info.st_size:
@@ -354,6 +354,50 @@ class Shipper:
             queue.remove(path, info)
         return len(removed) == len(ready)
 
+    def _park(self, receipt, suffix):
+        os.replace(receipt, self.state / f"batch-{uuid.uuid4().hex}.{suffix}")
+        _sync_dir(self.state)
+
+    def _cleanup_batch(self, receipt, ready, queue):
+        """A completed PUT must never occupy the active upload slot on a retry."""
+        complete = False
+        try:
+            complete = self._cleanup(ready, queue)
+        finally:
+            if complete:
+                receipt.unlink()
+                _sync_dir(self.state)
+            elif receipt.name == "batch.json":
+                # The ACK and all original identities are already durable.
+                self._park(receipt, "cleanup")
+            else:
+                # Move this retry behind other receipts, including after restart.
+                os.utime(receipt, follow_symlinks=False)
+
+    def _pending_cleanup(self, excluded, errors):
+        """Exclude every parked member. Retry at most one ACK group per tick."""
+        active = self.state / "batch.json"
+        if active.exists() and json.loads(active.read_bytes())["ack"] is True:
+            # A crash after persisting the ACK, or an older worker's receipt.
+            self._park(active, "cleanup")
+        oldest = None
+        with os.scandir(self.state) as entries:
+            for entry in entries:
+                if not (entry.name.startswith("batch-") and entry.name.endswith((".held", ".cleanup"))):
+                    continue
+                receipt = Path(entry.path)
+                saved = json.loads(receipt.read_bytes())
+                excluded.update(str(self.root / name) for name in saved["files"])
+                if entry.name.endswith(".held"):
+                    errors.add("batch_held")
+                    continue
+                if saved.get("ack") is not True:
+                    raise ValueError("Unacknowledged cleanup receipt")
+                order = (entry.stat(follow_symlinks=False).st_mtime_ns, entry.name)
+                if oldest is None or order < oldest[0]:
+                    oldest = (order, receipt, saved)
+        return oldest
+
     def _saved_members(self, saved):
         """Replay the exact persisted batch even when it left both scan windows."""
         if not 0 < len(saved["files"]) <= MAX_SPOOLS:
@@ -386,15 +430,14 @@ class Shipper:
         hour = None
         members = self._saved_members(saved) if saved else order
         if saved:
+            if saved["ack"] is not False:
+                raise BatchMismatch("Unexpected delivery state")
             if any(path in self._blocked for path, _ in members):
                 return
-            if not saved["ack"] and len(self._checked(members)) != len(members):
+            if len(self._checked(members)) != len(members):
                 # Never retry only part of a lost acknowledgement.
                 return
         for path, info in members:
-            if saved and saved["ack"]:
-                ready[path] = info
-                continue
             filename, stamp, _ = LIVE.fullmatch(path.name).groups()
             endpoint = path.parent.parent.name
             if not saved:
@@ -428,18 +471,14 @@ class Shipper:
             saved = {"key": key, "files": {str(p.relative_to(self.root)): list(_signature(i))
                                            for p, i in ready.items()}, "ack": False}
             _snapshot(receipt, saved, durable=True)
-        if not saved["ack"]:
-            key = saved["key"]
-            self.client.put_once(key, encode(bytes(payload), self.client.prefix.rsplit("/", 1)[-1], key))
-            self._last_success = time.time()
-            saved["ack"] = True
-            _snapshot(receipt, saved, durable=True)
-        if not self._cleanup(ready, queue):
-            return
-        receipt.unlink()
-        _sync_dir(self.state)
+        key = saved["key"]
+        self.client.put_once(key, encode(bytes(payload), self.client.prefix.rsplit("/", 1)[-1], key))
+        self._last_success = time.time()
+        saved["ack"] = True
+        _snapshot(receipt, saved, durable=True)
         self._deadline = self._failures = 0
         self._error = None
+        self._cleanup_batch(receipt, ready, queue)
 
     def _remember_offset(self, path, info, offset):
         # This is only a performance hint. An eviction or restart retries the
@@ -557,10 +596,11 @@ class Shipper:
                 return
             except BatchMismatch:
                 errors.add("batch_held")
-                os.replace(receipt, self.state / f"batch-{uuid.uuid4().hex}.held")
-                _sync_dir(self.state)
+                self._park(receipt, "held")
                 return
-            except (ImportError, OSError, ValueError, OverflowError, RecursionError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError):
+                errors.add("spool_check_failed")
+            except (ImportError, ValueError, OverflowError, RecursionError):
                 errors.add("source_changed" if receipt.exists() else "batch_delivery_failed")
         if not replay:
             self._deliver_parts(segmented + large + empty, queue, deadline)
@@ -573,16 +613,14 @@ class Shipper:
                          if block[0] > started and p.exists()}
         self._resume = {p: cursor for p, cursor in self._resume.items() if p.exists()}
         excluded = {str(p) for p in self._blocked}
-        for manifest in self.state.glob("batch-*.held"):
-            errors.add("batch_held")
-            excluded.update(str(self.root / name) for name in json.loads(manifest.read_bytes())["files"])
         select = self.client is not None and self.running and started >= self._deadline
-        queue = _Queue(select, excluded, {str(p) for p in self._resume})
         try:
+            cleanup = self._pending_cleanup(excluded, errors)
+            queue = _Queue(select, excluded, {str(p) for p in self._resume})
             inventory = {} if self._cutover is None else None
             active = self._scan(errors, queue, inventory)
             rotated = self._rotate(active, inventory, errors, queue)
-        except OSError:
+        except (OSError, ValueError, KeyError, TypeError):
             errors.add("spool_scan_failed")
             active, rotated = [], 0
             queue = _Queue(False, set(), set())
@@ -595,6 +633,15 @@ class Shipper:
                 self._deliver(queue, errors)
             except (OSError, ValueError, subprocess.SubprocessError):
                 errors.add("spool_check_failed")
+            if cleanup and self.running:
+                _, receipt, saved = cleanup
+                try:
+                    self._cleanup_batch(receipt, dict(self._saved_members(saved)), queue)
+                except BatchMismatch:
+                    errors.add("batch_held")
+                    self._park(receipt, "held")
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    errors.add("spool_check_failed")
         if self._error:
             errors.add(self._error)
         now = time.time()

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src/apps/telemetry"))
 from getbible_telemetry.rustfs import DeliveryError
 from getbible_telemetry.shipper import Shipper
-from getbible_telemetry.spools import inspect_spools
+from getbible_telemetry.spools import SpoolCheck, inspect_spools
 
 
 class Destination:
@@ -211,7 +211,8 @@ class ShipperQueueTest(unittest.TestCase):
             self.assertEqual(status["pending_files"], 1)
             self.assertTrue(held.exists())
             self.assertFalse(released.exists())
-            self.assertTrue(json.loads((self.state / "batch.json").read_text())["ack"])
+            receipt, = self.state.glob("batch-*.cleanup")
+            self.assertTrue(json.loads(receipt.read_text())["ack"])
             self.assertEqual(status["spool_failures"][0]["operation"], "lease")
         finally:
             for writer in writers:
@@ -220,6 +221,59 @@ class ShipperQueueTest(unittest.TestCase):
         self.assertFalse(held.exists())
         self.assertEqual(len(self.sink.calls), 1)
         self.assertCountEqual(self.sink.ids(), ["held", "closed"])
+
+    def test_read_only_archive_does_not_stall_a_second_domain_across_restart(self):
+        first = segment(self.logs, 0, "20261102T120000Z", 100, record("original"))
+        first.parent.chmod(0o555)
+        self.addCleanup(first.parent.chmod, 0o755)
+        if os.access(first.parent, os.W_OK):
+            self.skipTest("Requires an unprivileged user to exercise real directory permissions")
+        worker = self.shipper()
+        self.assertEqual(worker.tick()["errors"], ["permission_denied_unlink"])
+        self.assertFalse((self.state / "batch.json").exists())
+        for index in range(5):
+            if index == 2:
+                # Simulate restarting just after the ACK was made durable
+                # and before it was moved to the separate cleanup queue.
+                receipt, = self.state.glob("batch-*.cleanup")
+                receipt.rename(self.state / "batch.json")
+                worker = self.shipper()
+            second = segment(self.logs, 1, f"20261102T12000{index}Z", 200 + index, record(str(index)))
+            status = worker.tick()
+            self.assertEqual(status["pending_files"], 1)
+            self.assertEqual(status["errors"], ["permission_denied_unlink"])
+            self.assertEqual(status["spool_failures"], [
+                dict(producer="edge", operation="unlink", errno=errno.EACCES, count=1)])
+            self.assertTrue(first.exists())
+            self.assertFalse(second.exists())
+            self.assertEqual(len(self.sink.calls), index + 2)
+        first.parent.chmod(0o755)
+        status = worker.tick()
+        self.assertTrue(status["healthy"], status)
+        self.assertEqual(status["pending_files"], 0)
+        self.assertFalse(first.exists())
+        self.assertFalse(list(self.state.glob("batch*")))
+        self.assertEqual(len(self.sink.calls), 6)
+        self.assertCountEqual(self.sink.ids(), ["original", *map(str, range(5))])
+
+    def test_only_one_parked_group_retries_per_tick_and_never_reuploads(self):
+        def unavailable(members, *, remove=False):
+            if remove:
+                return [SpoolCheck("permission_denied_unlink", "unlink", errno.EACCES)] * len(members)
+            return inspect_spools(members)
+
+        worker = self.shipper()
+        with patch("getbible_telemetry.shipper.inspect_spools", side_effect=unavailable):
+            for index in range(4):
+                segment(self.logs, index, "20261102T120000Z", 100 + index, record(str(index)))
+                self.assertEqual(worker.tick()["pending_files"], index + 1)
+        self.assertEqual(len(list(self.state.glob("batch-*.cleanup"))), 4)
+        worker = self.shipper()
+        for count in (3, 2, 1, 0):
+            self.assertEqual(worker.tick()["pending_files"], count)
+            self.assertEqual(len(list(self.state.glob("batch-*.cleanup"))), count)
+        self.assertEqual(len(self.sink.calls), 4)
+        self.assertCountEqual(self.sink.ids(), map(str, range(4)))
 
     def test_helper_limits_and_untrusted_result_never_admit_a_prefix(self):
         path = segment(self.logs, 0, "20261102T120000Z", 100, record("held"))

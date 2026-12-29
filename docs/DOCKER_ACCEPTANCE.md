@@ -8,7 +8,9 @@ Both the PR and release tests pull `ghcr.io/getbible/api:latest`. Each job
 records the resolved version and digest and tags the downloaded image ID
 locally, so Compose uses that same build for the entire comparison. No
 previous version or digest needs to be updated after a release. The PR
-publishes neither image. The RustFS job has a 35-minute limit.
+publishes neither image. The RustFS job has a 50-minute limit to accommodate
+the optional [sustained HTTP profile](load-profile.md). Ordinary runs keep
+the short functional checks.
 
 ## Inputs
 

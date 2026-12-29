@@ -1,0 +1,85 @@
+# Sustained HTTP comparison
+
+In **Actions → Upgrade acceptance → Run workflow**, select the candidate branch
+and enable **Compare sustained HTTP load through RustFS outage and recovery**.
+A same-repository PR can also opt in by including `[sustained-http]` in the
+head commit subject. Ordinary PRs keep the short checks. The workflow uses
+the [existing disposable origin, private inputs and cleanup](DOCKER_ACCEPTANCE.md).
+It publishes no images and sends no traffic to a production hostname.
+
+For a repeatable local run with the generated fixture, use a disposable
+Linux amd64 host with cgroup v2, rootful Docker Compose, HAProxy, Python
+with venv, jq, curl, unzip, OpenSSL and registry read access. Start from
+the repository root with the locally built candidate tagged
+`getbible-api-test:ci`. The generated sample exercises the harness. The
+hosted comparison uses the selected private book on both images.
+
+```bash
+(
+    set -Eeuo pipefail
+    export RUNNER_TEMP GB_CI_DISPOSABLE_HOST=1 GETBIBLE_TEST_RUSTFS=1 GETBIBLE_TEST_LOAD=1
+    RUNNER_TEMP="$(mktemp -d)"
+    trap 'rm -rf -- "${RUNNER_TEMP:?}"' EXIT
+    export GETBIBLE_TEST_PREVIOUS_IMAGE
+    GETBIBLE_TEST_PREVIOUS_IMAGE="$(bash tests/integration/previous-image.sh)"
+    bash tests/integration/rustfs-generated.sh
+    bash tests/integration/docker.sh
+)
+```
+
+## Workload
+
+The [driver](../tests/integration/rustfs_load.py) runs for two minutes per
+phase after separate contract checks and cache warm-up. Each phase spans
+multiple 15-second adaptive samples and, on the configured candidate,
+three-second log rotation intervals.
+
+| Phase | What the runner measures |
+| --- | --- |
+| Baseline | Published image with the same API configuration and corpus |
+| Live | Candidate with the independent RustFS container accepting uploads |
+| Offline | Candidate while RustFS is stopped and unacknowledged files accumulate |
+| Recovery | Traffic starts first, then RustFS restarts, the queue drains and the CLI starts historical import during the load |
+
+The fixed seed schedules 2,496 requests per phase at 20.8 requests/s on
+average. Sixteen workers issue independent HTTP requests through loopback.
+Normal traffic is 16 requests/s with one second at 64 requests/s every
+15 seconds. Half the ordinary requests target one synthetic client address,
+30% come from ten more and the rest use a longer tail. Two additional
+one-second bursts of 96 static reads come from a separate address 75 seconds
+apart. The test CLI sets static access to 10 requests/s with a burst of 72
+to exercise HTTP 429 and `Retry-After: 60`. Search and MCP use the normal
+metered policy. Query stays token-only, with valid and unauthorized calls.
+
+Both versions serve static chapters, private reference queries, warm search
+GETs, cold search GETs with unique pagination keys, uncached POST searches
+and MCP `search_verses` calls. Cold refers to nginx cache misses. The
+driver leaves the runtime corpus cache and filesystem page cache intact.
+The short route checks and their warm-up stay outside load timings.
+
+## Reading the results
+
+Compare each phase with the published baseline in the Actions output.
+The driver reports completed and successful requests/s, HTTP status counts,
+unexpected errors and per-version, per-operation p95 and p99 milliseconds.
+It also reports mean CPU cores, sampled peak memory including file cache,
+block I/O byte deltas and peak pending bytes and oldest pending age. A single
+process samples the origin cgroup and shipper status every two seconds.
+A null value means the corresponding controller or shipper is unavailable.
+
+The optional test requires at least 11.6 successful HTTP 200 responses/s,
+expected rejections and zero unexpected failures. Shared-runner latencies
+are informational. The independent DuckDB reader reconciles all measured
+smoke and load IDs, status codes and response byte counts exactly once
+after drain. A failed import must preserve its sources. No scripture,
+request bodies, credentials or receipts are uploaded as job artifacts.
+
+## What counts as origin traffic
+
+The managed nginx access log covers requests reaching the serving vhost
+with access logging enabled. The separate native HTTP-to-HTTPS redirect
+server has no managed per-domain access log. The hidden-path rejection
+location explicitly disables access logging. CDN cache hits served before
+the origin never reach nginx. These exclusions are unchanged. Deployment
+probes and internal MCP calls can produce additional observations outside
+the measured client receipts.
