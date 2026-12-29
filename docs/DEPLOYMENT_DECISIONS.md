@@ -164,8 +164,10 @@ active files, independent recovery backups, CLI state and API serving
 data. See [log delivery](LOGGING.md) for the cutover procedure.
 
 Keep object storage out of the public request path. Producers write local
-buffers. An independent systemd shipper closes batches and sends them to
-RustFS using conditional PUTs. Keep unacknowledged batches on disk, alert on
+buffers. An independent systemd shipper closes batches and sends
+Zstandard-compressed Parquet to RustFS using conditional PUTs. Use the
+same encoder for historical traffic. Keep PyArrow in a dedicated directory
+for the two workers and run analysis off-host. Keep unacknowledged batches on disk, alert on
 pressure and monitor free space. RustFS owns long-term retention and recovery.
 Use a write-only service identity with credentials in mounted files. This
 change leaves runtime caches and storage accounting independent of log delivery.

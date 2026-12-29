@@ -384,17 +384,31 @@ class Backfill:
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                     or [*_legacy_signature(info), info.st_ctime_ns] != plan[name]):
                 raise RuntimeError('Refusing to clear changed historical file')
-            pending.append((path, info))
-        if 'database' in plan:
-            for name in ('wal', 'shm'):
-                if name not in plan and self._source(name).exists():
-                    raise RuntimeError('Unexpected SQLite sidecar during cleanup')
+            pending.append((name, path, info))
+
+        remaining = {name for name, _, _ in pending if name in ('wal', 'shm', 'database')}
+
+        def check_sidecars():
+            if 'database' not in plan:
+                return
+            for member in ('wal', 'shm', 'database'):
+                candidate = self._source(member)
+                if member not in remaining and (candidate.exists() or candidate.is_symlink()):
+                    raise RuntimeError('Unexpected SQLite file during cleanup')
             if Path(str(self.db) + '-journal').exists():
                 raise RuntimeError('Unexpected SQLite rollback journal')
-        for path, info in pending:
+
+        check_sidecars()
+        for name, path, info in pending:
             self._check('cleanup')
+            if name in remaining:
+                # Archive reclamation can take minutes. Check again immediately
+                # before each SQLite unlink, including after an interrupted run.
+                check_sidecars()
             if inspect_spool(path, info, historical=True, remove=True) != 'ok':
                 raise RuntimeError('Historical cleanup blocked by changed or open file')
+            remaining.discard(name)
+        check_sidecars()
         self.total.update(cleared_files=len(plan), cleared_bytes=sum(sig[0] for sig in plan.values()))
         _snapshot(self.work / 'delivery.json', dict(receipt, cleared=True), durable=True)
         self._report('complete')

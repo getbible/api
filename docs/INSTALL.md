@@ -205,8 +205,16 @@ nginx and systemd still follow host maintenance policy.
 
 ### Configure the RustFS destination
 
-The manager uses the operating system's `python3-boto3` package for log
-delivery. The managed query, search and MCP interpreters stay separate.
+The two log workers use `/usr/bin/python3` and the operating system's
+`python3-boto3` package. On native hosts, `install-deps` or first management
+setup installs the pinned PyArrow wheel from PyPI. Allow the download and
+about 200 MiB of installed space under `/usr/lib/getbible-logs` per Python
+ABI. The installer checks the wheel's SHA-256 and tests Zstandard-compressed
+Parquet output before activation. After a distribution Python upgrade, run
+`sudo getbible-api install-deps` before resuming shipping. The managed query,
+search and MCP environments stay separate. Run the [DuckDB reader](../tools/README.md)
+on an analysis host with its own read access.
+
 Before serving traffic, prepare a private bucket without expiry and grant
 the shipper conditional writes to its object prefix. Store the access and
 secret keys in separate root-only files (mode `0600`). Use your own

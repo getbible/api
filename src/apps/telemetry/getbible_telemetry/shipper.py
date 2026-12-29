@@ -28,6 +28,10 @@ _LIMIT = 2 * _MIB
 _SOURCE = {"access.log": "edge", "error.log": "diagnostic"}
 
 
+class BatchMismatch(ValueError):
+    """The recorded batch can no longer be reproduced safely."""
+
+
 def _sync_dir(path: Path) -> None:
     fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
@@ -139,6 +143,7 @@ class Shipper:
         self._last_success = self._error = None
         self._reopen = self.state / "reopen.requested"
         self._sent_at = float("-inf")
+        self._oldest_first = False
         self._cutover_path = self.state / "cutover.json"
         self._cutover = (json.loads(self._cutover_path.read_text(encoding="utf-8"))
                          if self._cutover_path.exists() else None)
@@ -256,11 +261,11 @@ class Shipper:
         for path in paths:
             info = outstanding.get(path)
             if saved and not info:
-                if saved["ack"]:
+                if saved["ack"] and path.parent.is_dir() and not path.is_symlink() and not path.exists():
                     continue
-                raise ValueError("Missing unacknowledged batch member")
+                raise BatchMismatch("Missing batch member")
             if saved and list(_signature(info)) != saved["files"][str(path.relative_to(self.root))]:
-                raise ValueError("Changed batch member")
+                raise BatchMismatch("Changed batch member")
             if saved and saved["ack"]:
                 ready[path] = info
                 continue
@@ -273,7 +278,7 @@ class Shipper:
             reason = self._closed(path, info)
             if reason != "ok":
                 if saved:
-                    raise ValueError("Batch source no longer closed")
+                    raise BatchMismatch("Batch source no longer closed")
                 self._blocked[path] = (time.monotonic() + (2 if reason == "writer_open" else 30), reason)
                 continue
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
@@ -282,7 +287,7 @@ class Shipper:
                 data = _part(stream, endpoint, filename)
                 if stream.tell() != info.st_size or _signature(os.fstat(stream.fileno())) != _signature(info):
                     if saved:
-                        raise ValueError("Changed batch bytes")
+                        raise BatchMismatch("Changed batch bytes")
                     if stream.tell() < info.st_size and _signature(os.fstat(stream.fileno())) == _signature(info):
                         segmented.add(path)
                     continue  # Expanded beyond a single part. Use the segmented path.
@@ -373,19 +378,35 @@ class Shipper:
         if self.client is None:
             errors.add("unconfigured")
         outstanding = dict(queue)
+        # Never retry an altered source under a new key. Hold only its batch
+        # for investigation so independent domains can keep draining.
+        held = set()
+        for manifest in self.state.glob("batch-*.held"):
+            errors.add("batch_held")
+            held.update(self.root / name for name in json.loads(manifest.read_bytes())["files"])
         # Alternate recent and old files so an outage backlog cannot block fresh requests.
         # Skip cooling-down files before limiting the work, even if both ends are blocked.
         started = time.monotonic()
-        queue = sorted((entry for entry in queue if self._blocked.get(entry[0], (0,))[0] <= started),
+        queue = sorted((entry for entry in queue if entry[0] not in held
+                        and self._blocked.get(entry[0], (0,))[0] <= started),
                        key=lambda entry: entry[1].st_mtime_ns)
         deadline = started + 2
         order = [queue[step // 2 if step % 2 else -1 - step // 2] for step in range(min(32, len(queue)))]
+        if self._oldest_first and len(order) >= 2:
+            order[0], order[1] = order[1], order[0]
+        if order:
+            self._oldest_first = not self._oldest_first
         segmented = set()
-        if self.client and self.running and started >= self._deadline:
+        if self.client and self.running and started >= self._deadline and "spool_scan_failed" not in errors:
             try:
                 self._send_small(order, outstanding, deadline, segmented)
             except DeliveryError as exc:
                 self._backoff(exc)
+            except BatchMismatch:
+                errors.add("batch_held")
+                os.replace(self.state / "batch.json", self.state / f"batch-{uuid.uuid4().hex}.held")
+                _sync_dir(self.state)
+                order = []
             except (ImportError, OSError, ValueError, OverflowError, RecursionError, subprocess.SubprocessError):
                 errors.add("source_changed" if (self.state / "batch.json").exists() else "batch_delivery_failed")
         for path, info in order:

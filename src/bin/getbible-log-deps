@@ -50,7 +50,7 @@ def install():
                 sys.executable, "-IB", "-m", "pip", "--isolated", "--disable-pip-version-check",
                 "--no-input", "--no-cache-dir", "install", "--only-binary=:all:", "--require-hashes",
                 "--no-deps", "--no-compile", "--target", str(stage), "-r", str(REQUIREMENTS)
-            ], check=True, timeout=300)
+            ], check=True, stdout=sys.stderr, timeout=300)
             check(stage)
             stage.rename(target)
 

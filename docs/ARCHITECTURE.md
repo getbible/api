@@ -105,8 +105,11 @@ rest (`getbible-render`, `getbible-tokens`, `getbible-capacity`,
 ## Logging boundary
 
 nginx and the application logger append locally. The live shipper rotates
-and compresses records, sends conditional S3 PUTs and manages retries.
-The public path has no remote logging client. Analysis runs on another system.
+closed segments, encodes records as Zstandard-compressed Parquet and retries
+conditional S3 PUTs. It shares the historical importer's encoder and schema.
+Only these workers load PyArrow from an isolated directory. The public
+request path has no remote logging client. [Analysis](../tools/README.md)
+runs on another system.
 
 Upgrade preserves the historical inputs. A separate service moves 3.x history
 under its own CPU and I/O budget. **Its first operator-authorized start
