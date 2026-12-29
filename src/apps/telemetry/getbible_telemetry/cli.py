@@ -53,7 +53,10 @@ def main():
         when = live.get('heartbeat')
         if when is not None and not 0 <= time.time() - when <= 90:
             live.update(healthy=False, state='stale')
-        data = {'live': live, 'backfill': report(args.state.parent / 'shipper-backfill/status.json')}
+        job = report(args.state.parent / 'shipper-backfill/status.json')
+        if job.get('state') == 'running' and not 0 <= time.time() - job.get('heartbeat', 0) <= 120:
+            job['state'] = 'stale'
+        data = {'live': live, 'backfill': job}
         print(json.dumps(data, indent=None if args.json else 2))
         return 0
     from .rustfs import RustFS, DeliveryError

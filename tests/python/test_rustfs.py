@@ -7,6 +7,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import find_spec
 import json
+from io import StringIO
 import multiprocessing
 import os
 from pathlib import Path
@@ -46,7 +47,7 @@ class Bucket(BaseHTTPRequestHandler):
         if self.headers.get("If-None-Match") != "*":
             return self.reply(403)
         if self.path in self.server.objects:
-            return self.reply(412)
+            return self.reply(412, b"<Error><Code>PreconditionFailed</Code></Error>")
         self.server.objects[self.path] = data
         return self.reply(200)
 
@@ -120,13 +121,39 @@ class RustFSTest(unittest.TestCase):
         self.assertEqual(12, json.loads(event)["offset"])
         self.assertEqual(pack(event), pack(event))
 
+    def test_diagnostics_nested_tokens_and_encoded_assignments(self):
+        event = {"request_id": "id", "auth_state": "valid", "token": "known-id",
+                 "credentials": [{"token": "badone", "api%5Fkey": "badtwo"}],
+                 "error": "GET /test?%74oken=badthree%20bad%26bad&path=John+3 HTTP/1.1",
+                 "exception": "https://origin.test/?api%5Fkey=badfour",
+                 "message": "Authorization=Basic badfive",
+                 "referrer": "https://origin.test/?return=%2574oken%253Dbadsix",
+                 "nested": {"request_id": "id", "remote_addr": "x", "token": "badseven"},
+                 "query": "name=one%20two&secret=badsecret&term=John+3"}
+        safe = redact(event)
+        self.assertNotIn("bad", json.dumps(safe))
+        self.assertEqual("known-id", safe["token"])
+        self.assertIn("&path=John+3 HTTP/1.1", safe["error"])
+        self.assertEqual("name=one%20two&secret=[REDACTED]&term=John+3", safe["query"])
+        self.assertEqual("[REDACTED]", redact({"token":"secret"})["token"])
+        self.assertEqual("known-id", redact({"runtime_json":event})["runtime_json"]["token"])
+        line = event_line("api", "diagnostic", "error.log", 0, b"warning GET /?%74oken=bad HTTP/1.1")
+        self.assertNotIn(b"bad", line)
+
+    def test_nonfinite_numbers_preserve_fields_as_valid_json(self):
+        raw = b'{"request_id":"id","x":NaN,"y":1e10000,"z":[-Infinity],"duration":1.25}'
+        safe = json.loads(event_line("api", "runtime", "v2.log", 0, raw))["record"]
+        self.assertEqual({"request_id":"id", "x":"NaN", "y":"1e10000", "z":["-Infinity"],
+                          "duration":1.25}, safe)
+        json.dumps(redact({"legacy":[float("inf"), float("nan")]}), allow_nan=False)
+
     def test_ambiguous_response_and_conflict_require_retries_at_identical_key(self):
         s3 = Mock()
         client = RustFS(s3, "archive", "api/logs/test")
         conflict = RuntimeError("private error")
         conflict.response = {"ResponseMetadata": {"HTTPStatusCode": 409}}
         duplicate = RuntimeError("private error")
-        duplicate.response = {"ResponseMetadata": {"HTTPStatusCode": 412}}
+        duplicate.response = {"ResponseMetadata": {"HTTPStatusCode": 412}, "Error": {"Code": "PreconditionFailed"}}
         s3.put_object.side_effect = [TimeoutError("private error"), conflict, {}, duplicate]
         data = pack(b'{"event":"retry"}\n')
         for error in ("put_failed", "put_failed_409", "put_unacknowledged"):
@@ -137,6 +164,19 @@ class RustFSTest(unittest.TestCase):
         forbidden = (s3.get_object, s3.list_objects, s3.list_objects_v2, s3.head_bucket, s3.head_object)
         for method in forbidden:
             method.assert_not_called()
+
+    def test_generic_412_never_acknowledges_and_a_probe_requires_success(self):
+        s3 = Mock()
+        client = RustFS(s3, "archive", "api/logs/test")
+        error = RuntimeError("private details")
+        error.response = {"ResponseMetadata": {"HTTPStatusCode": 412}}
+        s3.put_object.side_effect = error
+        with self.assertRaisesRegex(DeliveryError, "^put_failed_412$"):
+            client.put_once("live/test.ndjson.gz", b"body")
+        error.response["Error"] = {"Code": "PreconditionFailed"}
+        with self.assertRaisesRegex(DeliveryError, "^put_failed_412$"):
+            client.probe()
+        self.assertEqual(2, s3.put_object.call_count)
 
 
 def record(index):
@@ -283,6 +323,40 @@ class ShippingTest(unittest.TestCase):
             release.set()
             child.join(10)
         self.assertEqual(0, child.exitcode)
+
+    def test_append_errors_cannot_escape_api_hooks_or_echo_request_details(self):
+        for call in ("open", "write", "close"):
+            # A real late-close error releases the descriptor before raising.
+            close = os.close
+            def fail(*args):
+                if call == "close":
+                    close(*args)
+                raise OSError("sensitive filesystem detail")
+
+            with self.subTest(call=call), patch("sys.stderr", new_callable=StringIO) as stderr:
+                logger = configure_logging("test.io-" + call, "INFO", str(self.app))
+                with patch("os." + call, side_effect=fail):
+                    logger.warning("secret-message", extra={"query":"secret-value"})
+                    logger.info("secret-message")
+                self.assertEqual(1, stderr.getvalue().count("log append failed"))
+                self.assertNotIn("secret", stderr.getvalue())
+                self.assertNotIn("sensitive", stderr.getvalue())
+                logger.info("resumed")
+                self.assertEqual("resumed", json.loads(self.app.read_text().splitlines()[-1])["message"])
+
+    def test_short_writes_are_finished_and_rotation_never_pins_descriptor(self):
+        logger = configure_logging("test.short", "INFO", str(self.app))
+        write = os.write
+        def short(fd, data):
+            return write(fd, data[:12])
+
+        with patch("os.write", side_effect=short):
+            logger.info("complete", extra={"request_id":"one"})
+        self.assertEqual("one", json.loads(self.app.read_text())["request_id"])
+        os.utime(self.app, (time.time()-10, time.time()-10))
+        self.assertEqual(1, self.make().tick()["uploaded_files"])
+        logger.info("complete", extra={"request_id":"two"})
+        self.assertEqual("two", json.loads(self.app.read_text())["request_id"])
 
     def test_size_rotation_multiple_acknowledged_parts_and_no_prefix_loss(self):
         text = (json.dumps({"record":"a"*5000})+"\n").encode()*530

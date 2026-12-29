@@ -6,7 +6,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 TEST_ROOT="$(mktemp -d)"
 export GB_PREFIX="$TEST_ROOT/root" GB_REPO_DIR="$ROOT"
 unset GETBIBLE_EXECUTION_MODE GB_EXECUTION_MODE
-for lib in core config deployment; do
+for lib in core config deployment logs; do
     # shellcheck source=/dev/null
     source "$ROOT/src/lib/$lib.sh"
 done
@@ -94,7 +94,7 @@ reject cfg_set "$GB_GLOBAL_CONF" TLS_MODE managed
 check test "$(cfg_get_raw "$GB_GLOBAL_CONF" TLS_MODE)" = managed
 # shellcheck disable=SC2016 # Expansion happens in the independent child shell.
 child_result="$(env -i PATH="$PATH" GB_PREFIX="$GB_PREFIX" GB_REPO_DIR="$ROOT" GETBIBLE_EXECUTION_MODE=docker bash -c '
-    for lib in core config deployment; do source "$GB_REPO_DIR/src/lib/$lib.sh"; done
+    for lib in core config deployment logs; do source "$GB_REPO_DIR/src/lib/$lib.sh"; done
     printf "%s/%s/%s/%s\n" "$(gb_global TLS_MODE)" "$(gb_global CLOUDFLARE_ENABLED)" \
         "$(gb_global RUSTFS_ROTATE_SECONDS)" "$(gb_global RUSTFS_ROTATE_MIB)"
 ')"
@@ -135,6 +135,19 @@ reject gb_setting_validate RUSTFS_SECRET_KEY_FILE relative
 check gb_setting_validate RUSTFS_ROTATE_MIB 256
 reject gb_setting_validate RUSTFS_ROTATE_MIB 257
 reject gb_setting_validate RUSTFS_BACKFILL_MIB_PER_SECOND 0
+reject gb_setting_validate RUSTFS_PREFIX /
+# Wrong upload settings must not make the public origin unbootable or
+# silently redirect its private traffic logs to a previously saved bucket.
+(
+    export GETBIBLE_RUSTFS_ENDPOINT=https://me:private@storage.example.test
+    export GETBIBLE_RUSTFS_BUCKET=old-bucket GETBIBLE_RUSTFS_ROTATE_SECONDS=0
+    gb_environment_capture
+    logs_environment
+    ! grep -Fq 'private' "$GB_ENVIRONMENT_CONF" || exit 1
+    ! grep -Fq 'GETBIBLE_RUSTFS_' "$GB_RUN/shipper.env" || exit 1
+    grep -Fq 'GETBIBLE_ALERT_' "$GB_RUN/shipper.env"
+) > "$TEST_ROOT/bad-destination.out" 2>&1
+reject grep -Fq private "$TEST_ROOT/bad-destination.out"
 
 # Recreation replaces the snapshot; removing an explicit environment setting
 # restores the saved value instead of carrying a stale override indefinitely.

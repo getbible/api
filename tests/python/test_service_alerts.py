@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src/apps/telemetry"))
 
 from getbible_telemetry.monitor import Monitor
-from getbible_telemetry.health import HealthInspector
+from getbible_telemetry.health import HealthInspector, timestamp
 from getbible_telemetry.service_alerts import ServiceIncidents, main, parse_units, successful
 
 
@@ -39,6 +39,24 @@ class ServiceAlertsTest(unittest.TestCase):
 
     def observe(self, values=None, now=100, unit=UNIT, **kwargs):
         return self.incidents.observe(unit, values, now=now, monotonic=now, boot="boot-one", **kwargs)
+
+    def test_sync_timestamps_and_invalid_numeric_fallback(self):
+        self.assertEqual(timestamp('1766592210'), 1766592210)
+        self.assertEqual(timestamp("1970-01-01T00:00:05Z"), 5)
+        self.assertEqual(timestamp("inf", 3), 3)
+
+    def test_journal_commit_is_bounded_and_retains_next_cursor(self):
+        monitor = Monitor(self.root, self.root / "logs")
+        monitor.app.mkdir(parents=True)
+        executable = self.root / "journalctl"
+        lines = [json.dumps({"__CURSOR": str(n), "MESSAGE": [65] * length})
+                 for n, length in enumerate([10, 1000, 1000])]
+        executable.write_text("#!/bin/sh\ncat <<'END'\n" + "\n".join(lines) + "\nEND\n")
+        executable.chmod(0o700)
+        monitor.journal_budget = len(lines[0])
+        self.assertEqual(monitor.journal(str(executable)), 1)
+        self.assertEqual(monitor._load("journal")["cursor"], "0")
+        self.assertEqual(json.loads((monitor.app / "journal.log").read_text())["message"], "A" * 10)
 
     def image_fixture(self):
         root = self.root / "var"

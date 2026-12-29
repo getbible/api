@@ -27,7 +27,8 @@ class Monitor:
         self.app = Path(logs) / "management/app"
         self.notify = notify
         self._alert_processes = []
-        self.batch_size, self.max_line_bytes = 250, 2**20
+        self.batch_size, self.max_line_bytes = 250, 2**23
+        self.journal_budget = 4 * 2**20
         self._service_incidents = ServiceIncidents(self.root / "service-alerts")
         self.inspector = HealthInspector(incident_directory=self._service_incidents.directory,
                                          storage_directory=self.root.parent / "storage")
@@ -77,18 +78,20 @@ class Monitor:
         if not os.access(executable, os.X_OK):
             return 0
         previous = self._load("journal")
-        args = [executable, "--no-pager", "--output=json", "--all", "--unit=getbible-*"]
+        args = [executable, "--no-pager", "--output=json", "--all", "--unit=getbible-*",
+                "--output-fields=MESSAGE,_SYSTEMD_UNIT,PRIORITY,_BOOT_ID,_PID"]
         if previous.get("cursor"):
             args += ["--after-cursor", previous["cursor"]]
         elif previous.get("stamp"):
             args += ["--since", "@" + str(int(previous["stamp"]))]
         proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         entries = []
+        size = 0
         pending = bytearray()
         deadline = time.monotonic() + 2
         try:
             assert proc.stdout is not None
-            while len(entries) < self.batch_size and time.monotonic() < deadline:
+            while len(entries) < self.batch_size and size < self.journal_budget and time.monotonic() < deadline:
                 ready, _, _ = select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))
                 if not ready:
                     break
@@ -97,10 +100,13 @@ class Monitor:
                     break
                 pending.extend(data)
                 if len(pending) > self.max_line_bytes:
+                    if entries:
+                        break  # Commit earlier entries before reporting the blocked cursor.
                     raise ValueError("Oversize service journal entry")
-                while b"\n" in pending and len(entries) < self.batch_size:
+                while b"\n" in pending and len(entries) < self.batch_size and size < self.journal_budget:
                     line, _, rest = pending.partition(b"\n")
                     pending = bytearray(rest)
+                    size += len(line)
                     try:
                         entry = json.loads(line)
                         if isinstance(entry, dict) and "__CURSOR" in entry:
