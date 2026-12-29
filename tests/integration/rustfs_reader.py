@@ -1,8 +1,9 @@
 """Read the disposable RustFS archive independently of the API container."""
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -39,7 +40,29 @@ def expected_requests(directory, live_only):
                                              status=200, time=1699999999)
         expected["deadbeef" * 4] = dict(phase="archive", historical=True, endpoint="static.example.test",
                                       status=200, time=1700000000)
+    if not live_only and (directory / "load-reference.json").exists():
+        for name in ("baseline", "candidate"):
+            attach_timings(expected, (directory / f"{name}.timings").read_text().splitlines())
     return expected
+
+
+def attach_timings(expected, lines):
+    """Join by response ID, then intersect only pauses in the serving process."""
+    collections = defaultdict(list)
+    requests = {}
+    for line in lines:
+        pid, label, start, end = line.split()
+        if label in ("gc0", "gc1", "gc2"):
+            collections[pid].append((int(start), int(end)))
+        elif label in expected and "started_at" in expected[label]:
+            requests[label] = (pid, (int(end) - int(start)) / 1e6)
+    for identity, (pid, log_ms) in requests.items():
+        row = expected[identity]
+        start = round(row["started_at"] * 1e9)
+        end = start + round(row["elapsed_ms"] * 1e6)
+        row["logger_ms"] = log_ms
+        row["gc_ms"] = sum(max(0, min(end, b) - max(start, a))
+                           for a, b in collections[pid]) / 1e6
 
 
 def reconcile(db, expected):
@@ -95,6 +118,92 @@ def reconcile(db, expected):
     return len(imported)
 
 
+def latency_layers(db, expected):
+    """Match origin timings to the same requests ranked by client latency."""
+    groups = defaultdict(list)
+    timings = {}
+    for identity, row in expected.items():
+        route = row.get("route", "")
+        phase = row.get("probe", row["phase"])
+        if (phase in {"baseline", "live", "offline", "recovery", "paused", "active"}
+                and re.fullmatch(r"v[23]/(?:cold|query|post)", route)
+                and row.get("elapsed_ms") is not None):
+            sample = {key: row.get(key + "_ms") for key in ("elapsed", "dispatch", "ttfb", "logger", "gc")}
+            timings[identity] = sample
+            groups[phase, route].append(sample)
+    if not groups:
+        return {}
+
+    # Runtime and nginx writes may rotate independently. Historical requests
+    # can instead carry both producer payloads in one SQLite row. Collapse
+    # before matching and keep absent or multi-upstream timings unknown.
+    for identity, endpoint, edge, upstream, before_log, stamp in db.execute("""
+            SELECT request_id, endpoint,
+                max(CASE WHEN source = 'edge' THEN duration_ms
+                         WHEN source = 'legacy_request' THEN 1000 *
+                         try_cast(json_extract_string(envelope, '$.record.edge_json.request_time') AS DOUBLE) END),
+                max(1000 * try_cast(json_extract_string(envelope,
+                    CASE WHEN source = 'edge' THEN '$.record.upstream_time'
+                         ELSE '$.record.edge_json.upstream_time' END) AS DOUBLE)),
+                max(CASE WHEN source = 'runtime' THEN duration_ms
+                         WHEN source = 'legacy_request' THEN
+                         try_cast(json_extract_string(envelope, '$.record.runtime_json.duration_ms') AS DOUBLE) END),
+                max(CASE WHEN source = 'runtime' THEN epoch(event_time)
+                         WHEN source = 'legacy_request' THEN epoch(
+                            try_cast(json_extract_string(envelope, '$.record.runtime_json.time') AS TIMESTAMPTZ)) END)
+            FROM events
+            WHERE request_id IS NOT NULL AND
+                  (source IN ('edge','legacy_request') OR (source = 'runtime' AND event = 'request'))
+            GROUP BY request_id, endpoint""").fetchall():
+        if identity in timings and endpoint == expected[identity]["endpoint"]:
+            sample = timings[identity]
+            sample.update(nginx=edge, upstream=upstream, before_log=before_log)
+            # Same-host UTC, truncated to milliseconds in JsonFormatter.
+            # This interval includes serialization, append and response delivery.
+            start = expected[identity].get("started_at")
+            if stamp is not None and start is not None:
+                sample["after_stamp"] = sample["elapsed"] - (stamp - start) * 1000
+
+    result = {}
+    fields = ("elapsed", "dispatch", "ttfb", "nginx", "upstream", "before_log", "after_stamp", "logger", "gc")
+    for key, rows in groups.items():
+        rows.sort(key=lambda r: r["elapsed"])
+        samples = [[round(row[k], 3) if row.get(k) is not None and math.isfinite(row[k])
+                    and (k == "after_stamp" or row[k] >= 0) else None for k in fields] for row in rows]
+        slow = [s for s in samples if s[0] is not None and s[0] > 20]
+        result[key] = {
+            "n": len(samples), "ms": fields,
+            "coverage": [sum(v is not None for v in col) for col in zip(*samples)],
+            "over20_in_slow_requests": [sum(s[i] is not None and s[i] > 20 for s in slow)
+                                       for i in range(len(fields))],
+            **{name: samples[math.ceil(len(samples) * p / 100) - 1]
+               for name, p in (("p50", 50), ("p95", 95), ("p99", 99), ("worst", 100))},
+        }
+    return result
+
+
+def check_latency(reports):
+    """A repeated large regression fails even when all HTTP responses are correct."""
+    failures = []
+    for phase, route in sorted(reports):
+        if phase != "baseline":
+            continue
+        def p99(name):
+            return reports[name, route]["p99"][0]
+
+        def severe(candidate, reference):
+            return candidate > max(reference * 2, reference + 20)
+
+        slow = [name for name in ("live", "offline", "recovery") if severe(p99(name), p99("baseline"))]
+        if slow:
+            print("Elevated p99", route, *slow)
+        if len(slow) >= 2 or severe(p99("active"), p99("paused")):
+            failures.append(route)
+    if failures:
+        print("HTTP latency regression", *failures)
+        raise AssertionError("Repeated or worker-associated HTTP latency regression")
+
+
 def inspect(db, s3, bucket, prefix, keys, expected, live_only):
     def control(key):
         with s3.get_object(Bucket=bucket, Key=prefix + key)["Body"] as body:
@@ -129,8 +238,14 @@ def inspect(db, s3, bucket, prefix, keys, expected, live_only):
         rows = db.execute("SELECT count(*) FROM events WHERE starts_with(object_key, 'backfill/')").fetchone()[0]
         assert manifest["rows"] == rows, "Backfill manifest row count differs"
     imported = reconcile(db, expected)
+    if not live_only:
+        reports = latency_layers(db, expected)
+        for (phase, route), report in sorted(reports.items()):
+            print("HTTP latency layers", phase, route, json.dumps(report, separators=(",", ":")))
     print(f"DuckDB verified {len(expected)} unique origins ({imported} from SQLite), "
           f"{len(files)} Zstd Parquet objects, {len(manifests)} completion manifests.")
+    if not live_only:
+        check_latency(reports)
 
 
 def main():

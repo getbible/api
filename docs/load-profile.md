@@ -72,7 +72,12 @@ the scheduled arrival until a worker starts that request. Rising dispatch
 delay indicates the load generator fell behind its intended schedule.
 It also reports mean CPU cores, sampled peak memory including file cache,
 block I/O byte deltas and peak pending bytes and oldest pending age. A single
-process samples the origin cgroup and shipper status every two seconds.
+process samples origin memory every two seconds, reads the latest shipper
+snapshot twice a second, and reports CPU throttling and pressure deltas.
+Rotation windows count dynamic starts and responses over 20 ms within the
+half second preceding a rotation heartbeat and outside that window. The
+heartbeat marks completion of a tick. It cannot identify an exact rename
+or establish a cause.
 A null value means the corresponding controller or shipper is unavailable.
 
 Recovery starts from the failed offline import. The sampler must observe
@@ -81,11 +86,44 @@ request is submitted. A fresh failure during recovery fails the test.
 The final check still requires the import and local cleanup to finish.
 
 The optional test requires at least 11.6 successful HTTP 200 responses/s,
-expected rejections and zero unexpected failures. Shared-runner latencies
-are informational. The independent DuckDB reader reconciles all measured
+expected rejections and zero unexpected failures. The independent DuckDB
+reader reconciles all measured
 smoke and load IDs, status codes and response byte counts exactly once
 after drain. A failed import must preserve its sources. No scripture,
 request bodies, credentials or receipts are uploaded as job artifacts.
+
+## Diagnosing dynamic request latency
+
+Only the sustained job attaches a timing observer to the disposable
+query and search units on both images before warm-up. It times the Python
+logging handler and records garbage collections of at least 1 ms in the
+serving process. The observer and trace files live under `/run` in the
+test containers. The reader uses temporary response IDs to correlate
+measurements. Only aggregate results reach Actions.
+
+After recovery, four 12-second blocks compare the same warm API processes
+with shipping active, paused, paused and active. Each block sends 576
+dynamic requests with the same schedule and distinct cold cache keys.
+The worker drains the paused backlog before the last block. These 2,304
+requests bring the total to 12,864 measured requests plus the archive
+fixture when upgrading a 3.x baseline. The ordinary smoke job is unchanged.
+
+For each version and route, the reader orders observations by client time
+and prints the same request at each layer for p50, p95, p99 and the maximum.
+The columns are elapsed time, dispatch delay, time through response headers,
+Nginx time, upstream time, app time before logging, time from the log stamp
+to the last byte, handler duration and overlapping GC time. Measurements
+overlap and must not be added. The log timestamp has millisecond precision.
+Missing values are null. A slow upstream with fast app and handler times
+can include queuing and scheduling before the application starts.
+
+The sustained job flags a p99 that exceeds both twice the reference and
+the reference plus 20 ms. It fails for the same dynamic route in at least
+two of live, offline and recovery against baseline, or an active versus
+paused regression in the controlled comparison. This catches the previously
+observed v2 and v3 cold search spikes without treating one noisy sample
+as proof of a production slowdown. It is a regression check, not a
+production service level.
 
 ## What counts as origin traffic
 

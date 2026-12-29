@@ -83,9 +83,46 @@ except BaseException as exc:
 PY
 }
 
+# Install the same timing observer on the two disposable images. The regular
+# acceptance job does not load this file or modify the selected units.
+rustfs_observe_workers() {
+    [[ "$GB_CI_DISPOSABLE_HOST" == 1 && "$GETBIBLE_TEST_LOAD" == 1 ]]
+    container install -d -m 0755 /run/gb-observer
+    container sh -c 'cat > /run/gb-observer/sitecustomize.py && chmod 644 /run/gb-observer/sitecustomize.py' \
+        < "$ROOT/tests/integration/worker_timing.py"
+    container bash -euo pipefail -s <<'SH'
+units=()
+for kind in query search; do
+    for version in v2 v3; do
+        generation="$(readlink -e "/opt/getbible/$kind/$version/active")"
+        unit="getbible-$kind-$version-$(basename "$generation").service"
+        systemctl is-active --quiet "$unit"
+        mkdir -p "/run/systemd/system/$unit.d"
+        cat > "/run/systemd/system/$unit.d/observer.conf" <<EOF
+[Service]
+RuntimeDirectory=gb-trace-$kind-$version
+RuntimeDirectoryMode=0700
+Environment=GB_CI_DISPOSABLE_HOST=1 PYTHONPATH=/run/gb-observer
+EOF
+        units+=("$unit")
+    done
+done
+systemctl daemon-reload
+systemctl restart "${units[@]}"
+SH
+}
+
+rustfs_capture_workers() {
+    container sh -ec 'for trace in /run/gb-trace-*/timings; do test -s "$trace"; cat "$trace"; done' \
+        > "$TEST_ROOT/$1.timings"
+}
+
 rustfs_traffic() {
     printf 'Exercising public HTTP contracts and generating %s traffic.\n' "$1" >&3
     local script recovery_pid=""
+    if [[ "${GETBIBLE_TEST_LOAD:-}" == 1 && ( "$1" == baseline || "$1" == live ) ]]; then
+        rustfs_observe_workers
+    fi
     for script in routes traffic; do
         GB_TEST_TOKEN="${released_token:?}" rustfs_python python3 "$ROOT/tests/integration/rustfs_$script.py" \
             "$GETBIBLE_HTTP_PORT" "$1" "$TEST_ROOT" >&3
@@ -99,6 +136,7 @@ rustfs_traffic() {
         GB_TEST_TOKEN="${released_token:?}" rustfs_python python3 "$ROOT/tests/integration/rustfs_load.py" \
             "$GETBIBLE_HTTP_PORT" "$1" "$TEST_ROOT" "$CONTAINER" >&3
         if [[ -n "$recovery_pid" ]]; then wait "$recovery_pid"; fi
+        if [[ "$1" == baseline ]]; then rustfs_capture_workers baseline; fi
     fi
 }
 
@@ -216,6 +254,28 @@ rustfs_resume() {
     container getbible logs backfill start
 }
 
+# Only the disposable candidate, after the outage drill and successful import.
+# Alternate shipping on/off/off/on without restarting the API processes.
+rustfs_compare_worker() {
+    local block resumed
+    for block in 0 1 2 3; do
+        if (( block == 1 )); then
+            container systemctl stop getbible-shipper.service
+        elif (( block == 3 )); then
+            resumed="$(date +%s)"
+            container systemctl start getbible-shipper.service
+            rustfs_wait ".live.healthy and .live.last_success >= $resumed and .live.pending_files == 0"
+        fi
+        if (( block == 1 || block == 2 )); then
+            [[ "$(container systemctl show getbible-shipper.service -p ActiveState --value)" == inactive ]]
+        else
+            container systemctl is-active --quiet getbible-shipper.service
+        fi
+        GB_TEST_TOKEN="${released_token:?}" rustfs_python python3 "$ROOT/tests/integration/rustfs_load.py" \
+            "$GETBIBLE_HTTP_PORT" "probe$block" "$TEST_ROOT" "$CONTAINER" >&3
+    done
+}
+
 rustfs_exercise() {
     container sh -c 'cat > /run/getbible/infrastructure-ci.py' < "$ROOT/tests/integration/infrastructure.py"
     container env GB_CI_DISPOSABLE_HOST=1 /usr/bin/python3 -IB /run/getbible/infrastructure-ci.py --leases-only >&3
@@ -236,6 +296,11 @@ rustfs_exercise() {
     if [[ "${GETBIBLE_TEST_LOAD:-}" != 1 ]]; then rustfs_resume; fi
     rustfs_traffic recovery
     rustfs_wait '.live.healthy and .live.pending_files == 0 and .backfill.state == "complete" and .backfill.cleared_files >= 2'
+    if [[ "${GETBIBLE_TEST_LOAD:-}" == 1 ]]; then
+        rustfs_compare_worker
+        rustfs_capture_workers candidate
+        rustfs_wait '.live.healthy and .live.pending_files == 0'
+    fi
     rustfs_reader final
     container sh -e <<'SH'
         for suffix in "" -wal -shm; do test ! -e "/var/lib/getbible/telemetry/traffic.sqlite3$suffix"; done
