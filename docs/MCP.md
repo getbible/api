@@ -155,14 +155,13 @@ memory during updates.
 
 ## Traffic reporting
 
-The dashboard's **MCP traffic** view keeps MCP service traffic distinct from
-query and search API traffic. Filter by domain and time to inspect requests,
+The [log archive](LOGGING.md) preserves MCP service classification and request IDs.
+A separate analysis can filter by domain and time to inspect requests,
 status, latency and errors, with protocol method, tool, client name/version,
 user-agent and upstream service/API-version/operation details when available.
 Client names and versions come from metadata supplied by the client.
 
-The collector joins protocol metadata to the nginx request by request ID,
-counting that origin request once. Requests rejected before they reach the
+Join protocol metadata to nginx by origin, domain and request ID. Count the nginx record once. Requests rejected before they reach the
 MCP process, malformed requests and robot traffic still belong to the MCP
 domain's reporting. Protocol and tool failures remain visible even when their
 HTTP response status is 200.

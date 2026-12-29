@@ -1,10 +1,9 @@
-"""Append-only JSON transport spools consumed into canonical local telemetry."""
+"""Append-only JSON transport spools for asynchronous RustFS delivery."""
 
 from __future__ import annotations
 
 import json
 import logging
-import logging.handlers
 import os
 from datetime import datetime, timezone
 from typing import Any
@@ -39,12 +38,25 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+class AppendHandler(logging.FileHandler):
+    """Keep idle workers from pinning a rotated segment indefinitely."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record)
+        except OSError:
+            self.handleError(record)
+        finally:
+            if self.stream is not None:
+                stream, self.stream = self.stream, None
+                stream.close()
+
+
 def configure_logging(name: str, level: str, path: str = "") -> logging.Logger:
     """Append JSON for asynchronous collection; reopen after spool rotation.
 
     Warnings also reach journald as an emergency diagnostic channel when the
-    telemetry disk or collector is unavailable. Request history lives in the
-    telemetry store; this spool is not a second retained analytics archive.
+    log filesystem is unavailable. Remote uploads never run in a worker.
     """
     logger = logging.getLogger(name)
     for handler in tuple(logger.handlers):
@@ -54,7 +66,7 @@ def configure_logging(name: str, level: str, path: str = "") -> logging.Logger:
     if path:
         directory = os.path.dirname(path)
         if directory and os.path.isdir(directory) and os.access(directory, os.W_OK):
-            handler: logging.Handler = logging.handlers.WatchedFileHandler(path, encoding="utf-8")
+            handler: logging.Handler = AppendHandler(path, encoding="utf-8", delay=True)
             handler.setFormatter(formatter)
             logger.addHandler(handler)
             stderr = logging.StreamHandler()

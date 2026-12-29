@@ -2,82 +2,44 @@
 # Sourced by docker.sh. Run both releases with the operator's original Compose
 # files and the same mounts, then leave the fresh-install acceptance isolated.
 
-# Submit a harmless job as the dashboard's actual Unix user and keep its durable
-# result for the comparison. There is no public dashboard route in this fixture.
-released_dashboard_job() {
-    container systemctl start getbible-admin.service
-    container runuser -u getbible-dashboard -- /usr/bin/python3 - "$@" <<'PY'
-import json
-import socket
-import sys
-import time
-
-
-def call(method, params):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(10)
-        connection.connect("/run/getbible-admin/broker.sock")
-        request = {"id": "upgrade", "method": method, "params": params}
-        connection.sendall(json.dumps(request).encode() + b"\n")
-        with connection.makefile("rb") as stream:
-            return json.loads(stream.readline(1048576))["result"]
-
-
-deadline = time.monotonic() + 45
-while True:
-    try:
-        call("state", {})
-        break
-    except (FileNotFoundError, ConnectionRefusedError):
-        if time.monotonic() >= deadline:
-            raise
-        time.sleep(.2)
-job = sys.argv[1] if len(sys.argv) > 1 else call("submit", {
-    "operation": "domain.status", "arguments": {"domain": "query.example.test"}})["job_id"]
-while True:
-    result = call("job", {"job_id": job})
-    if result["status"] not in {"queued", "waiting", "running"}:
-        assert result["operation"] == "domain.status" and result["status"] == "succeeded"
-        assert result["exit_code"] == 0 and result["finished"] and result["output"]
-        print(job)
-        break
-    if time.monotonic() >= deadline:
-        raise RuntimeError("Status job did not complete")
-    time.sleep(.2)
-PY
-}
-
+# Record the actual stopped 3.x database and any committed WAL bytes. A 4.x
+# startup may read these only during an explicit, independently selected import.
 released_history() {
-    container /usr/bin/python3 - "$@" <<'PY'
+    container /usr/bin/python3 - "$1" <<'PY'
+import hashlib
 import json
 from pathlib import Path
-import sqlite3
+import subprocess
 import sys
-import time
 
-snapshot = Path("/var/lib/getbible/state/upgrade-traffic.json")
-deadline = time.monotonic() + 45
-with sqlite3.connect("file:/var/lib/getbible/telemetry/traffic.sqlite3?mode=ro", uri=True) as db:
-    if sys.argv[1] == "before":
-        while True:
-            rows = db.execute("SELECT id, endpoint, request_id, edge_json FROM requests "
-                              "WHERE endpoint IN ('static.example.test', 'query.example.test', 'search.example.test') "
-                              "AND edge_json IS NOT NULL").fetchall()
-            offsets = dict(db.execute("SELECT identity, offset FROM sources WHERE closed=0 AND offset>0"))
-            if len({row[1] for row in rows}) == 3 and offsets:
-                snapshot.write_text(json.dumps([rows, offsets]))
-                break
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Fixture requests did not reach the collector")
-            time.sleep(.25)
-    else:
-        rows, offsets = json.loads(snapshot.read_text())
-        for row in rows:
-            saved = db.execute("SELECT id, endpoint, request_id, edge_json FROM requests WHERE id=?", (row[0],)).fetchone()
-            assert saved == tuple(row), row[0]
-        for identity, offset in offsets.items():
-            saved = db.execute("SELECT offset FROM sources WHERE identity=?", (identity,)).fetchone()
-            assert saved and saved[0] >= offset
+root = Path("/var/lib/getbible")
+snapshot = root / "state/upgrade-traffic.json"
+archive = Path("/var/log/getbible/static.example.test/archive/access.log-old.spool")
+if sys.argv[1] == "before":
+    subprocess.run(["systemctl", "stop", "getbible-logrotate.timer", "getbible-logrotate.service",
+                    "getbible-telemetry.service"], check=True)
+    archive.parent.mkdir(exist_ok=True)
+    archive.write_bytes(b"unread legacy fixture\n")
+    # Persist a dashboard vhost just as an enabled legacy installation would.
+    nginx = Path("/etc/nginx")
+    route = nginx / "sites-available/getbible-dashboard.conf"
+    route.write_text("# retired fixture\n")
+    (nginx / "sites-enabled" / route.name).symlink_to(route)
+else:
+    assert not (Path("/etc/nginx/sites-enabled/getbible-dashboard.conf")).is_symlink()
+    assert not subprocess.run(["systemctl", "is-active", "--quiet", "getbible-shipper.service"]).returncode
+    for unit in ("getbible-dashboard.service", "getbible-admin.service", "getbible-telemetry.service",
+                 "getbible-logrotate.timer", "getbible-backfill.service"):
+        assert subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode, unit
+
+db = root / "telemetry/traffic.sqlite3"
+assert db.stat().st_size > 0
+files = (db, Path(str(db) + "-wal"), archive)
+hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_file()}
+if sys.argv[1] == "before":
+    snapshot.write_text(json.dumps(hashes))
+else:
+    assert json.loads(snapshot.read_text()) == hashes, "legacy history changed"
 PY
 }
 
@@ -85,7 +47,7 @@ released_domain_state() {
     local label sync_account
     # Compare the identities, credentials and corpus selected by the old image.
     sync_account="$(container sed -n 's/^SYNC_USER=//p' /etc/getbible/endpoints/static.example.test/endpoint.conf)"
-    container /usr/bin/python3 - "$sync_account" getbible-query getbible-search getbible-mcp getbible-dashboard \
+    container /usr/bin/python3 - "$sync_account" getbible-query getbible-search getbible-mcp \
         < "$ROOT/tests/integration/image_identities.py"
     # shellcheck disable=SC2016
     container bash -Eeuo pipefail -c '
@@ -119,7 +81,7 @@ released_domain_state() {
 
 upgrade_released_image() {
     local prior=$1 candidate_repo=$GETBIBLE_IMAGE_REPOSITORY candidate_tag=$GETBIBLE_IMAGE_TAG
-    local prior_version candidate_version old_manager command diagnostic kind released_token job
+    local prior_version candidate_version old_manager command diagnostic kind released_token
     local -x GETBIBLE_DATA_ROOT="$TEST_ROOT/upgrade-data" GETBIBLE_IMAGE_REPOSITORY GETBIBLE_IMAGE_TAG
     # The extracted production .env warms KJV. This deployment serves the test corpus.
     local -x GETBIBLE_QUERY_WARM_TRANSLATIONS=test GETBIBLE_SEARCH_WARM_TRANSLATIONS=test
@@ -153,7 +115,6 @@ upgrade_released_image() {
     released_token="$(manager token query.example.test add upgrade-fixture |
         python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
     manager access query.example.test token
-    job="$(released_dashboard_job)"
     released_domain_state > "$TEST_ROOT/released-state"
     released_history before
     old_manager="$(container sed -n 's/^ExecStart=\([^ ]*\) infrastructure-prepare .*/\1/p' /etc/systemd/system/getbible-prepare.service)"
@@ -178,7 +139,6 @@ upgrade_released_image() {
         fi
         [[ "$diagnostic" == *'docker compose pull'* ]]
     done
-    [[ "$(released_dashboard_job "$job")" == "$job" ]]
     released_history after
     released_domain_state > "$TEST_ROOT/candidate-state"
     cmp "$TEST_ROOT/released-state" "$TEST_ROOT/candidate-state"

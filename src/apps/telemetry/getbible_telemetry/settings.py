@@ -1,4 +1,4 @@
-"""Strict numeric settings shared by collector startup and live reload."""
+"""Strict numeric settings shared by the CLI and delivery services."""
 
 from __future__ import annotations
 
@@ -7,13 +7,10 @@ import re
 
 # Match the manager's public configuration contract, including decimal spelling.
 _RULES = {
-    "TELEMETRY_MAX_GIB": (r"[1-9][0-9]{0,5}", 1, 999999),
-    "TELEMETRY_RETENTION_DAYS": (r"[0-9]{1,6}", 0, 999999),
-    "TELEMETRY_SPOOL_MAX_GIB": (r"[1-9][0-9]{0,5}", 1, 999999),
-    "TELEMETRY_SPOOL_ROTATE_MIB": (r"[1-9][0-9]{0,5}", 1, 999999),
-    "TELEMETRY_BATCH_SIZE": (r"[1-9][0-9]{0,5}", 1, 100000),
-    "TELEMETRY_FLUSH_SECONDS": (r"[1-9][0-9]{0,7}", 1, 99999999),
-    "TELEMETRY_METRICS_SECONDS": (r"[1-9][0-9]{0,7}", 1, 99999999),
+    "RUSTFS_SPOOL_ALERT_GIB": (r"[1-9][0-9]{0,5}", 1, 999999),
+    "RUSTFS_ROTATE_MIB": (r"[1-9][0-9]{0,2}", 1, 256),
+    "RUSTFS_ROTATE_SECONDS": (r"[1-9][0-9]{0,3}", 1, 3600),
+    "RUSTFS_BACKFILL_MIB_PER_SECOND": (r"[1-9][0-9]{0,2}", 1, 256),
     "ALERT_COOLDOWN_SECONDS": (r"[1-9][0-9]{0,5}", 1, 999999),
     "ALERT_REMINDER_SECONDS": (r"[1-9][0-9]{0,5}", 1, 999999),
     "ALERT_HOLD_SECONDS": (r"[1-9][0-9]{0,5}", 1, 999999),

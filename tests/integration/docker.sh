@@ -53,7 +53,7 @@ wait_image_update() {
 }
 
 snapshot_service_owners() {
-    container /usr/bin/python3 - getbible-query getbible-search getbible-mcp www-data getbible-dashboard \
+    container /usr/bin/python3 - getbible-query getbible-search getbible-mcp www-data \
         < "$ROOT/tests/integration/image_identities.py"
     container stat -Lc "%u:%g" /srv/getbible/static.example.test/v2/test/1/1.json /var/log/getbible/mcp.example.test/app/mcp.log
 }
@@ -109,43 +109,9 @@ mcp_service_checks() {
     ' -- "$MCP_ROOT" "$MCP_DOMAIN"
 }
 
-mcp_telemetry_check() {
-    local request_id="$1" tool="$2"
-    container /usr/bin/python3 - "$MCP_DOMAIN" "$request_id" "$tool" <<'PY'
-import json
-from pathlib import Path
-import sqlite3
-import sys
-import time
-
-domain, request_id, tool = sys.argv[1:]
-deadline = time.monotonic() + 20
-while time.monotonic() < deadline:
-    with sqlite3.connect("file:/var/lib/getbible/telemetry/traffic.sqlite3?mode=ro", uri=True) as db:
-        db.row_factory = sqlite3.Row
-        row = db.execute("SELECT * FROM requests WHERE endpoint=? AND request_id=?",
-                         (domain, request_id)).fetchone()
-    if row and row["edge_json"] and row["runtime_json"]:
-        edge, runtime = json.loads(row["edge_json"]), json.loads(row["runtime_json"])
-        assert row["endpoint_kind"] == "mcp" and row["operation"] == tool, dict(row)
-        assert row["version"] == "", dict(row)
-        assert edge["request_id"] == runtime["request_id"] == request_id
-        assert runtime["mcp_tool"] == tool and runtime["mcp_outcome"] == "success", runtime
-        assert runtime["mcp_method"] == "tools/call", runtime
-        if tool == "query_verses":
-            assert runtime["upstream_service"] == "query" and runtime["upstream_api_version"] == "v2", runtime
-        token_file = Path("/var/lib/getbible/mcp-ci-token.json")
-        if token_file.exists():
-            token = json.loads(token_file.read_text())
-            assert row["token_id"] == runtime["token"] == token["id"]
-            assert row["auth"] == runtime["auth_state"] == "valid"
-            assert token["token"] not in row["edge_json"] + row["runtime_json"]
-        print("MCP nginx and service telemetry joined:", tool, request_id)
-        break
-    time.sleep(0.25)
-else:
-    raise SystemExit("MCP request did not acquire both nginx and service telemetry")
-PY
+mcp_log_check() {
+    container env GB_CI_DISPOSABLE_HOST=1 /usr/bin/python3 -IB - --mcp "$MCP_DOMAIN" "$1" "$2" \
+        < "$ROOT/tests/integration/infrastructure.py"
 }
 
 prepare_fixture_repository() {
@@ -291,7 +257,7 @@ manager deploy mcp --domain "$MCP_DOMAIN" --access open --origin http://127.0.0.
     --env-file /etc/getbible/mcp-fixture.env --staged
 mcp_protocol query > "$TEST_ROOT/mcp-query.json"
 mcp_service_checks
-mcp_telemetry_check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["request_id"])' "$TEST_ROOT/mcp-query.json")" query_verses
+mcp_log_check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["request_id"])' "$TEST_ROOT/mcp-query.json")" query_verses
 
 # Select another interpreter from this image to exercise a real immutable
 # release change, then restore the previous release through the normal CLI.
@@ -446,7 +412,7 @@ done
 # The query fixture is now private; discovery verifies MCP's own token without
 # granting it credentials for a separate upstream service.
 mcp_protocol > "$TEST_ROOT/mcp-token-call.json"
-mcp_telemetry_check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["request_id"])' "$TEST_ROOT/mcp-token-call.json")" discover_apis
+mcp_log_check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["request_id"])' "$TEST_ROOT/mcp-token-call.json")" discover_apis
 mcp_service_checks
 container /usr/local/lib/getbible/getbible-identities show > "$TEST_ROOT/identities-before.json"
 snapshot_service_owners > "$TEST_ROOT/owners-before"
@@ -462,8 +428,7 @@ compose down --timeout 120
 export GETBIBLE_MEMORY_LIMIT=3g GETBIBLE_CPU_LIMIT=1.5
 export GETBIBLE_MEMORY_CACHE_TTL=604800 GETBIBLE_CACHE_MEMORY_PERCENT=35
 export GETBIBLE_QUERY_CPU_QUOTA=75% GETBIBLE_SEARCH_CPU_QUOTA=125%
-export GETBIBLE_TELEMETRY_RETENTION_DAYS=0 GETBIBLE_TELEMETRY_BATCH_SIZE=37
-export GETBIBLE_TELEMETRY_FLUSH_SECONDS=2 GETBIBLE_TELEMETRY_METRICS_SECONDS=1 GETBIBLE_TELEMETRY_MAX_GIB=2
+export GETBIBLE_RUSTFS_ROTATE_SECONDS=30
 compose up -d --wait --wait-timeout 240
 CONTAINER="$(compose ps -q getbible)"
 wait_image_update "$BASE_VERSION"
@@ -483,7 +448,7 @@ cmp "$TEST_ROOT/mcp-before" "$TEST_ROOT/mcp-after"
 mcp_protocol > /dev/null
 mcp_service_checks
 container test -f /var/log/getbible/recreation-sentinel
-container systemctl is-active --quiet getbible-logrotate.timer
+container systemctl is-active --quiet getbible-shipper.service
 container systemctl is-active --quiet getbible-sync-static_example_test-v2.timer
 request query.example.test /v2/test/Ge1:1 --fail -H "Authorization: Bearer $TOKEN" >/dev/null
 [[ "$(request query.example.test /v2/test/Ge1:1 -o /dev/null -w '%{http_code}')" == 401 ]]
@@ -491,7 +456,7 @@ request search.example.test /v2/test/beginning --fail >/dev/null
 request static.example.test /v2/test/1/1.json --fail >/dev/null
 container sh -c 'cat > /run/getbible/infrastructure-ci.py' < "$ROOT/tests/integration/infrastructure.py"
 container env GB_CI_DISPOSABLE_HOST=1 "GB_TEST_QUERY_TOKEN=$TOKEN" /usr/bin/python3 /run/getbible/infrastructure-ci.py \
-    --mode docker --collector-only --recreated-resources
+    --mode docker --shipper-only --recreated-resources
 container /usr/share/getbible/api/docker/healthcheck.sh
 
 # Repeat with identical effective settings. This is a true no-op, including
@@ -568,28 +533,20 @@ mcp_protocol > /dev/null
 mcp_service_checks
 container /usr/share/getbible/api/docker/healthcheck.sh
 
-# The PR acceptance image uses a published manager. Apply the branch's repair
-# in this disposable failed fixture only, leaving the package upgrade checks
-# above and the next replacement image untouched.
+# Verify failed image incidents through the CLI's isolated service monitor.
 container /usr/bin/python3 - <<'PY'
 import json
 from pathlib import Path
 import time
 
-incident = Path("/var/lib/getbible/telemetry/service-alerts/getbible-image-update.service.json")
+incident = Path("/var/lib/getbible/shipper/service-alerts/getbible-image-update.service.json")
 deadline = time.monotonic() + 30
 while not incident.exists() or not json.loads(incident.read_text())["active"]:
     if time.monotonic() >= deadline:
         raise RuntimeError("Failed image did not open a service incident")
     time.sleep(.2)
 PY
-# Install the planner with its CLI and the complete telemetry package.
-# A collector from one release cannot use another release's capacity helpers.
-for repair_file in src/lib/upgrades.sh src/bin/getbible-upgrades; do
-    docker cp "$ROOT/$repair_file" "$CONTAINER:/usr/lib/getbible-api/$repair_file"
-done
-telemetry_package=src/apps/telemetry/getbible_telemetry
-docker cp "$ROOT/$telemetry_package/." "$CONTAINER:/usr/lib/getbible-api/$telemetry_package/"
+# Remove only the injected failures and exercise the installed repair path.
 container sed -i '/^ExecStartPre=\/bin\/false$/d' \
     /usr/lib/getbible-api/src/types/runtime/templates/service.tmpl \
     /usr/lib/getbible-api/src/systemd/getbible-mcp.service.tmpl
@@ -609,7 +566,7 @@ unit = "getbible-image-update.service"
 stamp = subprocess.check_output(["systemctl", "show", "-p", "ExecMainExitTimestampMonotonic",
                                  "--value", unit], text=True).strip()
 assert int(stamp) > 0 and data["MANUAL_REPAIR"].endswith(":" + stamp)
-incident = state.parent.parent / "telemetry/service-alerts" / (unit + ".json")
+incident = state.parent.parent / "shipper/service-alerts" / (unit + ".json")
 deadline = time.monotonic() + 150
 while True:
     result = json.loads(incident.read_text())
@@ -624,22 +581,9 @@ request query.example.test /v3/test/Ge1:1 --fail -H "Authorization: Bearer $TOKE
 request search.example.test /v3/test/beginning --fail >/dev/null
 mcp_protocol >/dev/null
 
-# Exercise a versioned history migration with an earlier schema's actual
-# table shape. Existing records and collector positions must remain usable.
-container systemctl stop getbible-telemetry.service getbible-logrotate.timer getbible-logrotate.service
-container /usr/bin/python3 - <<'PY'
-import sqlite3
-with sqlite3.connect("/var/lib/getbible/telemetry/traffic.sqlite3") as db:
-    assert db.execute("SELECT count(*) FROM requests").fetchone()[0] > 0
-    db.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('acceptance_snapshot','preserved')")
-    # Schema 1 had all of the other columns and cursor tables unchanged.
-    for column in ("endpoint_kind", "referrer", "book_names"):
-        db.execute(f"ALTER TABLE requests DROP COLUMN {column}")
-    db.execute("PRAGMA user_version=1")
-with sqlite3.connect("/var/lib/getbible/telemetry/traffic.sqlite3") as db:
-    with sqlite3.connect("/var/lib/getbible/state/acceptance-history.sqlite3") as expected:
-        db.backup(expected)
-PY
+# A version change must leave operator-owned unshipped history intact.
+container install -d -m 0750 /var/log/getbible/query.example.test/archive
+container sh -ec 'echo legacy-raw > /var/log/getbible/query.example.test/archive/access.log-old.spool'
 compose down --timeout 120
 export GETBIBLE_IMAGE_TAG="acceptance-$PROJECT-upgraded"
 compose up -d --wait --wait-timeout 240
@@ -667,52 +611,8 @@ process=$(systemctl show -p MainPID --value "$unit.service")
 tr "\0" "\n" < "/proc/$process/environ" | grep -Fx "GETBIBLE_CI_IMAGE_RELEASE=$1"' -- "$UPGRADE_VERSION"
 mcp_protocol > "$TEST_ROOT/mcp-upgraded-call.json"
 mcp_service_checks
-mcp_telemetry_check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["request_id"])' "$TEST_ROOT/mcp-upgraded-call.json")" discover_apis
-container /usr/bin/python3 - <<'PY'
-from pathlib import Path
-import json
-import sqlite3
-snapshots = list(Path("/var/backups/getbible/telemetry").glob("traffic-schema-1-*.sqlite3"))
-assert len(snapshots) == 1, snapshots
-with sqlite3.connect("file:/var/lib/getbible/state/acceptance-history.sqlite3?mode=ro", uri=True) as expected:
-    expected.row_factory = sqlite3.Row
-    for path, schema in ((snapshots[0], 1), (Path("/var/lib/getbible/telemetry/traffic.sqlite3"), 3)):
-        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
-            db.row_factory = sqlite3.Row
-            assert db.execute("PRAGMA user_version").fetchone()[0] == schema
-            for table, key in (("requests", "id"), ("events", "id"), ("metrics", "id"),
-                               ("retention", "id"), ("metadata", "key"), ("sources", "identity")):
-                for row in expected.execute(f"SELECT * FROM {table}"):
-                    if schema == 3 and table == "metadata" and row["key"] not in {
-                        "acceptance_snapshot", "collection_started", "effective_settings", "retention_policy", "journal_cursor"
-                    }:
-                        # Collector status, pruning timestamps and alert state
-                        # are refreshed normally once collection resumes.
-                        continue
-                    if schema == 3 and table == "sources" and row["closed"]:
-                        # Consumed rotated spools may be retired normally.
-                        continue
-                    actual = db.execute(f"SELECT * FROM {table} WHERE {key}=?", (row[key],)).fetchone()
-                    assert actual is not None, (path, table, row[key])
-                    if schema == 3 and table == "sources":
-                        # Normal collection can advance a restored position.
-                        assert actual["offset"] >= row["offset"], (path, table, row[key])
-                    elif schema == 3 and table == "metadata" and row["key"] == "journal_cursor":
-                        previous, current = json.loads(row["value"]), json.loads(actual["value"])
-                        assert current.get("stamp", 0) >= previous.get("stamp", 0)
-                    elif schema == 3 and table == "requests" and (row["edge_json"] is None or row["runtime_json"] is None):
-                        # An unmatched record may acquire its other producer
-                        # after restart. Its existing raw record is retained.
-                        for name in ("endpoint", "request_id", "edge_json", "runtime_json"):
-                            if row[name] is not None:
-                                assert actual[name] == row[name], (path, table, row[key], name)
-                    else:
-                        assert {name: actual[name] for name in row.keys()} == dict(row), (path, table, row[key])
-            # An upgrade must not introduce a new history cutoff.
-            cutoff = "SELECT value FROM metadata WHERE key='collection_started'"
-            before, after = expected.execute(cutoff).fetchone(), db.execute(cutoff).fetchone()
-            assert (tuple(before) if before else None) == (tuple(after) if after else None)
-PY
+mcp_log_check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["request_id"])' "$TEST_ROOT/mcp-upgraded-call.json")" discover_apis
+container grep -qx legacy-raw /var/log/getbible/query.example.test/archive/access.log-old.spool
 for label in v2 v3; do
     request query.example.test "/$label/test/Ge1:1" --fail -H "Authorization: Bearer $TOKEN" \
         | python3 -c 'import json,sys; assert "test_1_1" in json.load(sys.stdin)'
@@ -743,4 +643,4 @@ done' -- "$MCP_ROOT" "$MCP_DOMAIN" < "$TEST_ROOT/mcp-units"
 request query.example.test /v3/test/Ge1:1 --fail -H "Authorization: Bearer $TOKEN" > /dev/null
 request search.example.test /v3/test/beginning --fail > /dev/null
 container /usr/share/getbible/api/docker/healthcheck.sh
-printf 'Docker acceptance passed: offline v2/v3 and MCP deployment, MCP SDK query/discovery and telemetry, service ownership, token access, rollback/removal, HAProxy routing, recreation, automatic image update, reporting history migration and failed-candidate recovery.\n'
+printf 'Docker acceptance passed: offline v2/v3 and MCP deployment, MCP SDK query/discovery and request logs, service ownership, token access, rollback/removal, HAProxy routing, recreation, automatic image update, legacy log preservation and failed-candidate recovery.\n'

@@ -60,6 +60,16 @@ install -d -m 0755 -o root -g adm /var/log/nginx
 # Restore saved services now and enable the image-update job. Systemd runs that
 # job after nginx starts; its durable release marker skips unchanged images.
 /usr/local/bin/getbible container-init
+# A 3.x volume can contain enabled services pointing directly at retained
+# management generations. Never start systemd with a legacy collector enabled.
+for retired in getbible-telemetry.service getbible-logrotate.{service,timer} getbible-admin.service getbible-dashboard.service; do
+    for link in /etc/systemd/system/*.{wants,requires}/"$retired"; do
+        if [[ -L "$link" || -e "$link" ]]; then
+            printf 'Refusing to start a retired unit from persistent state: %s\n' "$link" >&2
+            exit 1
+        fi
+    done
+done
 nginx -t
 # This marker is ephemeral. Failed initialization never reports healthy.
 touch /run/getbible/container-initialized

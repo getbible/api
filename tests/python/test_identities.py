@@ -35,8 +35,8 @@ def registry():
 class ImageSnapshotTest(unittest.TestCase):
     def test_only_enumeration_order_is_ignored(self):
         snapshot = runpy.run_path(str(ROOT / "tests/integration/image_identities.py"))["account"]
-        name = "getbible-dashboard"
-        names = {33: "www-data", 995: "getbible-notify", 994: "getbible-dashboard"}
+        name = "getbible-query"
+        names = {33: "www-data", 995: "getbible-notify", 994: "getbible-query"}
 
         def observe(members, uid=990, primary=33):
             with patch("pwd.getpwnam", return_value=user(name, uid, primary)), \

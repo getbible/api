@@ -28,19 +28,6 @@ updates:
         applies-to: version-updates
         patterns: ["*"]
 
-  - package-ecosystem: npm
-    directory: /src/apps/dashboard/ui
-    schedule:
-      interval: daily
-    open-pull-requests-limit: 10
-    groups:
-      dashboard-security:
-        applies-to: security-updates
-        patterns: ["*"]
-      dashboard-versions:
-        applies-to: version-updates
-        patterns: ["*"]
-
   - package-ecosystem: github-actions
     directory: /
     schedule:

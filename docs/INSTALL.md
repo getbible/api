@@ -19,7 +19,7 @@ docker exec -it --user root <container-name> /bin/bash
 ```
 
 Inside that root shell, use `getbible` directly without `sudo`, for example
-`getbible dashboard update` or `getbible status`. Close the menu and use the
+`getbible logs status` or `getbible status`. Close the menu and use the
 `/bin/bash` command above for a shell. Run `exit` to return to the Docker host for
 image updates with `docker compose pull` and `docker compose up -d`.
 The replacement image automatically updates saved management services and enabled
@@ -169,15 +169,15 @@ sudo getbible-api
 ```
 
 The first run creates `/etc/getbible` with the global configuration, the
-`getbible-readers` and `getbible-notify` groups, the log rotation timer and the
+`getbible-readers` and `getbible-notify` groups, the live log shipper and the
 helper programs under `/usr/local/lib/getbible`.
 For locally managed TLS, check `systemctl status certbot.timer`. If the
 recommended Certbot packages were omitted, `sudo getbible-api install-deps`
 installs the deployment prerequisites and enables the renewal timer.
 
 Saved configuration, credentials and endpoint settings live in `/etc/getbible`,
-outside the manager checkout. Persistent management state, identities, dashboard
-sessions and telemetry live in `/var/lib/getbible`. Source updates preserve these
+outside the manager checkout. Persistent management state, identities and
+shipping checkpoints live in `/var/lib/getbible`. Source updates preserve these
 directories and their saved values. `/run/getbible` contains only generated
 service snapshots, recreated from saved configuration at boot. Local `.env`
 files and `getbible-data/` are ignored by Git if used alongside a checkout;
@@ -203,11 +203,34 @@ services. Size runtime hosts for the old and candidate workers to coexist
 during an update, plus release/interpreter storage. OS libraries, the kernel,
 nginx and systemd still follow host maintenance policy.
 
+### Configure the RustFS destination
+
+The manager uses the operating system's `python3-boto3` package for log
+delivery. The managed query, search and MCP interpreters stay separate.
+Before serving traffic, prepare a private bucket without expiry and grant
+the shipper conditional writes to its object prefix. Store the access and
+secret keys in separate root-only files (mode `0600`). Use your own
+endpoint, bucket and stable, unique source ID in these examples.
+
+```sh
+sudo getbible-api settings set RUSTFS_ACCESS_KEY_FILE /etc/getbible/secrets/rustfs-key
+sudo getbible-api settings set RUSTFS_SECRET_KEY_FILE /etc/getbible/secrets/rustfs-secret
+sudo getbible-api settings set RUSTFS_BUCKET api-logs
+sudo getbible-api settings set RUSTFS_SOURCE_ID origin-01
+sudo getbible-api settings set RUSTFS_ENDPOINT https://rustfs.example.org
+sudo getbible-api logs check
+sudo getbible-api logs status --json
+```
+
+The check writes a probe object. Until delivery succeeds, allow local storage
+for pending files. A 3.x upgrade also needs an explicit historical import.
+See [LOGGING.md](LOGGING.md) for the write-only policy, private CA,
+queue sizing and backfill procedures.
+
 ## 3. Telegram (recommended first)
 
-Settings > Telegram notifications: bot token and chat id. From then on every
-action that changes files on the server sends a message: syncs, releases,
-certificate renewals, log rotations, token changes.
+Use Settings > Telegram notifications to configure the bot token and chat ID
+for operational alerts, releases and token changes.
 
 ## 4. Deploy domains
 
@@ -277,7 +300,7 @@ Let's Encrypt certificate is issued.
 | `/usr/lib/getbible-api/` | manager files supplied by the APT package |
 | `/opt/getbible/api/` | root-owned manager Git checkout, updated with `self-update` |
 | `/root/.ssh/id_ed25519`, `/root/.ssh/config` | root's deploy key for this repository and the SSH configuration that selects it |
-| `/etc/getbible/getbible.conf` | global defaults (access mode, limits, caching, schedule, log retention, deploy mode, certificate method and contact email, HSTS, the public addresses used for DNS records, whether the favicon and logo are the repository's or yours) |
+| `/etc/getbible/getbible.conf` | global defaults (access mode, limits, caching, schedule, log delivery, deploy mode, certificate method and contact email, HSTS, the public addresses used for DNS records, whether the favicon and logo are the repository's or yours) |
 | `/etc/getbible/favicon.ico`, `logo.EXT` | a favicon or logo of yours that replaces the repository's for every domain |
 | `/etc/getbible/telegram.conf`, `cloudflare.conf` | notification and Cloudflare credentials (root only) |
 | `/etc/getbible/certbot-cloudflare.ini` | the Cloudflare token as certbot's DNS-01 plugin reads it (root only, written from `cloudflare.conf`) |
@@ -292,7 +315,8 @@ Let's Encrypt certificate is issued.
 | `/opt/getbible/<kind>/<label>/active`, `previous`, `deployments/` | active and previous generations, each with its own environment, service configuration and release reference |
 | `/opt/getbible/python/` | managed CPython distributions with verified provenance; never upgraded in place |
 | `/var/log/getbible/<domain>/` | `access.log`, `error.log`, `app/<label>.log` (runtime), `archive/` |
-| `/var/lib/getbible/` | state, the ledger of installed files, sync users' homes |
+| `/var/lib/getbible/` | state, the ledger of installed files, sync users' homes and any prior `telemetry/` history |
+| `/var/lib/getbible/shipper/`, `/var/lib/getbible/shipper-backfill/` | live queue status, operational snapshots and historical import checkpoints |
 | `/var/lib/getbible/sync/<user>/.ssh/` | separate deploy keys for each static endpoint and repository URL, plus the domain sync user's pinned repository host keys |
 | `/var/backups/getbible/` | backup sets taken before every configuration change |
 

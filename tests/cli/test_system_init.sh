@@ -61,17 +61,20 @@ for scenario in config group helper; do
     )
 done
 
-# Unit installation must stop before activating a timer when an earlier unit
-# failed to install, even though the caller inspects the return value.
-# shellcheck disable=SC2317,SC2329 # These service hooks are invoked indirectly by logs_render_rotation.
+# The new installation must fail before applying an endpoint if service
+# rendering or staged release activation fails.
+# shellcheck disable=SC2317,SC2329
 (
-    calls="$TEST_ROOT/rotation.calls"
-    : > "$calls"
-    gb_install_file() { :; }
-    sd_install_unit() { printf 'unit\n' >> "$calls"; return 1; }
-    sd_daemon_reload() { printf 'reload\n' >> "$calls"; }
-    sd_enable() { printf 'enable\n' >> "$calls"; }
-    if logs_render_rotation; then echo 'Rotation installation failure was hidden' >&2; exit 1; fi
-    [[ "$(cat "$calls")" == unit ]]
+    gb_require_root() { :; }
+    gb_management_lock() { :; }
+    gb_environment_validate() { :; }
+    gb_global_init() { :; }
+    gb_ensure_base_groups() { :; }
+    gb_ensure_base_dirs() { :; }
+    gb_environment_telegram() { :; }
+    tg_install_helper() { :; }
+    sync_install_tools() { :; }
+    infrastructure_ensure() { return 1; }
+    if gb_system_init; then echo 'Infrastructure installation failure was hidden' >&2; exit 1; fi
 )
-printf 'ok: conditional initialization propagates config, identity, helper and unit failures\n'
+printf 'ok: conditional initialization propagates config, identity, helper and service failures\n'

@@ -61,10 +61,11 @@ if [[ -z "$previous" && "$arch" == amd64 ]]; then
     exit 1
 fi
 
-verify_spool_check() {
-    local installed=/usr/lib/getbible-api/scripts/check-spools.sh
-    [[ -x "$installed" ]]
-    cmp -- scripts/check-spools.sh "$installed"
+verify_shipper() {
+    local app=/usr/lib/getbible-api
+    [[ -x "$app/src/bin/getbible-shipper" && ! -e "$app/src/apps/dashboard/getbible_dashboard/server.py" ]]
+    cmp -- src/bin/getbible-shipper "$app/src/bin/getbible-shipper"
+    /usr/bin/python3 -IB -c 'import boto3, botocore'
 }
 
 if "$candidate"; then
@@ -76,7 +77,7 @@ if "$candidate"; then
         prior=${prior_files[0]}
     fi
     sudo env GB_CI_DISPOSABLE_HOST=1 tests/packaging/deb.sh "$prior" "$deb"
-    verify_spool_check
+    verify_shipper
     exit 0
 fi
 
@@ -100,5 +101,5 @@ fi
 [[ "$(dpkg-query -W -f='${Architecture}' "$name")" == all ]]
 [[ "$(/usr/bin/getbible-api --version)" == "$version" ]]
 [[ "$(< /usr/lib/getbible-api/DEBIAN_REVISION)" == "$GITHUB_SHA" ]]
-verify_spool_check
+verify_shipper
 sudo /usr/bin/getbible-api list

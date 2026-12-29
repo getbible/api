@@ -53,7 +53,8 @@ jobs:
     uses: ./.github/workflows/debian-package.yml
 
   docker:
-    name: Published package / Docker upgrade / ${{ matrix.arch }}
+    needs: manager-package
+    name: Candidate package / Docker upgrade / ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
@@ -72,10 +73,30 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@v4
-      - name: Test image assembly against the latest published VDM package
+      - uses: actions/download-artifact@v8
+        with:
+          name: manager-debs
+          path: dist
+      # A 4.x entrypoint cannot be tested with the published 3.x manager. Keep
+      # the production Dockerfile signed-feed-only and substitute the exact
+      # tested package in this unpublishable PR build.
+      - name: Prepare candidate-only APT input
+        run: |
+          mv dist/getbible-api_*_all.deb dist/candidate.deb
+          test "$(dpkg-deb -f dist/candidate.deb Version)" = "$(cat VERSION)"
+          sed -e '/^RUN <<.SH.$/i COPY --from=manager /candidate.deb /tmp/candidate.deb' \
+              -e 's/"getbible-api${GETBIBLE_VERSION:+=\$GETBIBLE_VERSION}"/\/tmp\/candidate.deb/' \
+              Dockerfile > Dockerfile.acceptance
+          grep -q '^    /tmp/candidate.deb ' Dockerfile.acceptance
+      - name: Test image assembly with the candidate manager
         uses: docker/build-push-action@v7
         with:
           context: .
+          file: Dockerfile.acceptance
+          build-contexts: |
+            manager=./dist
+          build-args: |
+            GETBIBLE_REVISION=${{ github.sha }}
           pull: true
           load: true
           tags: getbible-api-test:ci

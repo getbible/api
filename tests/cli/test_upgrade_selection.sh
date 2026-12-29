@@ -53,7 +53,7 @@ upgrade_cli --targets '' --json > "$TEST_ROOT/empty.json"
 [[ ! -e "$GB_STATE/upgrades.json" && ! -e "$(update_image_state)" && ! -s "$calls" ]]
 if upgrade_cli --target invalid.example.test --json > /dev/null 2>&1; then exit 1; fi
 [[ ! -s "$calls" && ! -e "$GB_STATE/upgrades.json" ]]
-# A selected endpoint does not apply the dashboard, its sibling, MCP or static.
+# A selected endpoint does not apply management, its sibling, MCP or static.
 upgrade_cli --target runtime/query.example.test/v2 --json > "$TEST_ROOT/selected.json"
 [[ "$(cat "$calls")" == 'runtime/query.example.test/v2 force=false' ]]
 [[ "$(cfg_get "$(update_image_state)" STATUS)" == partial ]]
@@ -80,7 +80,7 @@ plan_id="$("$GB_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))[
 DESIRED=b
 if upgrade_cli --target management --expected-plan "$plan_id" --json > /dev/null 2>&1; then exit 1; fi
 [[ "$(wc -l < "$calls")" == 6 ]]
-# A reporting target failure does not block independent public API targets.
+# A management target failure does not block independent public API targets.
 FAIL=management
 if upgrade_cli --all --json > "$TEST_ROOT/failed.json"; then exit 1; fi
 [[ "$(wc -l < "$calls")" == 11 ]]

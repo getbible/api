@@ -11,7 +11,7 @@ each per server:
 | `search` | `search.getbible.net` | GET or POST `/{version}/{translation}/{search string}` | `search()` (and `select()` when the string is a reference) |
 
 Both kinds support `v2` and `v3`. Select the version when deploying a domain or
-adding an endpoint through the CLI, terminal menu or dashboard. The selected
+adding an endpoint through the CLI or terminal menu. The selected
 version controls both the public route and the local scripture folder; it is
 independent of the manager's release number.
 
@@ -30,7 +30,7 @@ Sync the matching static endpoint before creating a runtime endpoint. Choose
 | `v2` | `/srv/getbible/api.getbible.net/v2/` |
 | `v3` | `/srv/getbible/api.getbible.net/v3/` |
 
-The terminal menu and dashboard list available, enabled static endpoints for
+The terminal menu lists available, enabled static endpoints for
 the selected version and show the actual folder each choice reads. You can also
 enter an existing absolute local root containing the selected version folder.
 Creating a domain, adding a version or changing its repository is refused

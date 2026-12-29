@@ -70,7 +70,7 @@ gb_setting_validate() {
         DEFAULT_CLOUDFLARE_MODE) [[ "$value" == off || "$value" == dns || "$value" == proxied ]] ;;
         DEFAULT_CLOUDFLARE_CACHE) [[ "$value" == bypass || "$value" == respect ]] ;;
         DEFAULT_CLOUDFLARE_FEATURES) [[ "$value" == free || "$value" == paid ]] ;;
-        HSTS_INCLUDE_SUBDOMAINS|CLOUDFLARE_ENABLED|TELEGRAM_ENABLED|ADAPTIVE_RESOURCES|ADAPTIVE_ALLOW_IDLE_SHRINK|DASHBOARD_ENABLED) [[ "$value" == true || "$value" == false ]] ;;
+        HSTS_INCLUDE_SUBDOMAINS|CLOUDFLARE_ENABLED|TELEGRAM_ENABLED|ADAPTIVE_RESOURCES|ADAPTIVE_ALLOW_IDLE_SHRINK|RUSTFS_ALLOW_HTTP) [[ "$value" == true || "$value" == false ]] ;;
         DEFAULT_SYNC_SCHEDULE) [[ "$value" == daily || "$value" == weekly || "$value" == monthly ]] ;;
         DEFAULT_EXTENSIONS) [[ "$value" =~ ^[a-z0-9]+(,[a-z0-9]+)*$ ]] ;;
         DEFAULT_QUERY_WORKERS|DEFAULT_SEARCH_WORKERS)
@@ -91,24 +91,23 @@ gb_setting_validate() {
             [[ "$value" =~ ^[0-9]{1,2}$ ]] && (( 10#$value >= 5 && 10#$value <= 80 )) ;;
         ADAPTIVE_HIGH_PERCENT|ADAPTIVE_LOW_PERCENT|ALERT_CPU_PERCENT|ALERT_MEMORY_PERCENT|ALERT_DISK_PERCENT|ALERT_MEMORY_PRESSURE_PERCENT)
             [[ "$value" =~ ^[0-9]{1,2}$ ]] && (( 10#$value >= 1 && 10#$value <= 95 )) ;;
-        TELEMETRY_BATCH_SIZE)
-            [[ "$value" =~ ^[1-9][0-9]{0,5}$ ]] && (( 10#$value <= 100000 )) ;;
-        TELEMETRY_BACKUP_SECONDS|TELEMETRY_MIGRATION_SECONDS)
-            [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$value <= 86400 )) ;;
-        ADAPTIVE_INTERVAL|ADAPTIVE_COOLDOWN|ADAPTIVE_SUSTAINED_SAMPLES|TELEMETRY_FLUSH_SECONDS|TELEMETRY_METRICS_SECONDS)
+        RUSTFS_ROTATE_SECONDS) [[ "$value" =~ ^[1-9][0-9]{0,3}$ ]] && (( 10#$value <= 3600 )) ;;
+        RUSTFS_ROTATE_MIB|RUSTFS_BACKFILL_MIB_PER_SECOND)
+            [[ "$value" =~ ^[1-9][0-9]{0,2}$ ]] && (( 10#$value <= 256 )) ;;
+        RUSTFS_SOURCE_ID) [[ -z "$value" || ( "$value" =~ ^[a-zA-Z0-9_.=-]{1,128}$ && "$value" != . && "$value" != .. ) ]] ;;
+        RUSTFS_BUCKET) [[ -z "$value" || ( "$value" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ && "$value" != *..* ) ]] ;;
+        RUSTFS_ENDPOINT) [[ -z "$value" || "$value" =~ ^https?://[][a-zA-Z0-9.:-]+/?$ ]] ;;
+        RUSTFS_REGION) [[ "$value" =~ ^[a-z0-9-]{1,64}$ ]] ;;
+        RUSTFS_PREFIX) [[ "$value" =~ ^[a-zA-Z0-9_.=/-]{1,256}$ && "/$value/" != */../* && "/$value/" != */./* && "$value" != *//* ]] ;;
+        RUSTFS_ACCESS_KEY_FILE|RUSTFS_SECRET_KEY_FILE|RUSTFS_CA_FILE) [[ -z "$value" || "$value" == /* ]] ;;
+        ADAPTIVE_INTERVAL|ADAPTIVE_COOLDOWN|ADAPTIVE_SUSTAINED_SAMPLES)
             [[ "$value" =~ ^[1-9][0-9]{0,7}$ ]] ;;
-        TELEMETRY_RETENTION_DAYS) [[ "$value" =~ ^[0-9]{1,6}$ ]] ;;
-        DASHBOARD_IDLE_SECONDS) [[ "$value" =~ ^[0-9]{1,4}$ ]] && (( 10#$value >= 10 && 10#$value <= 3600 )) ;;
-        TELEMETRY_MAX_GIB|TELEMETRY_SPOOL_MAX_GIB|TELEMETRY_SPOOL_ROTATE_MIB|ALERT_COOLDOWN_SECONDS|ALERT_REMINDER_SECONDS|ALERT_HOLD_SECONDS|ALERT_SYNC_GRACE_SECONDS) [[ "$value" =~ ^[1-9][0-9]{0,5}$ ]] ;;
+        RUSTFS_SPOOL_ALERT_GIB|ALERT_COOLDOWN_SECONDS|ALERT_REMINDER_SECONDS|ALERT_HOLD_SECONDS|ALERT_SYNC_GRACE_SECONDS) [[ "$value" =~ ^[1-9][0-9]{0,5}$ ]] ;;
         STORAGE_MAX_GIB) [[ "$value" =~ ^[0-9]{1,6}$ ]] ;;
         STORAGE_SCAN_MAX_SECONDS)
             [[ "$value" =~ ^[0-9]{3,5}$ ]] && (( 10#$value >= 120 && 10#$value <= 86400 )) ;;
-        DASHBOARD_SESSION_DAYS) [[ "$value" =~ ^[0-9]{1,2}$ ]] && (( 10#$value >= 1 && 10#$value <= 30 )) ;;
-        DASHBOARD_TOKEN_SECONDS) [[ "$value" =~ ^[0-9]{1,2}$ ]] && (( 10#$value >= 10 && 10#$value <= 60 )) ;;
-        DASHBOARD_DOMAIN) [[ -z "$value" ]] || gb_valid_domain "$value" ;;
-        DEFAULT_RATE_PER_SECOND|DEFAULT_RATE_BURST|DEFAULT_QUOTA_HOUR|DEFAULT_QUOTA_DAY|DEFAULT_CONN_LIMIT|DEFAULT_CACHE_TTL|DEFAULT_SHA_CACHE_TTL|LOG_ROTATE_KEEP)
+        DEFAULT_RATE_PER_SECOND|DEFAULT_RATE_BURST|DEFAULT_QUOTA_HOUR|DEFAULT_QUOTA_DAY|DEFAULT_CONN_LIMIT|DEFAULT_CACHE_TTL|DEFAULT_SHA_CACHE_TTL)
             [[ "$value" =~ ^[0-9]{1,9}$ ]] ;;
-        LOG_ROTATE_SIZE) [[ "$value" =~ ^[1-9][0-9]*[kMG]?$ ]] ;;
         SERVER_PUBLIC_IPV4|SERVER_PUBLIC_IPV6|TRUSTED_PROXY_CIDRS)
             "$GB_PYTHON" - "$key" "$value" <<'PY'
 import ipaddress

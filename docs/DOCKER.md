@@ -5,7 +5,7 @@ installed directly from the signed VDM APT repository.
 The image adds its boot environment, OS dependencies and offline runtime
 bundle. The Docker host only needs the image and deployment files. A single
 container runs systemd, nginx, the existing menu, static synchronization,
-query/search runtimes and their maintenance services. OPNsense HAProxy remains
+query/search and MCP runtimes, maintenance services and a RustFS log shipper. OPNsense HAProxy remains
 external and terminates HTTPS. See [deployment decisions](DEPLOYMENT_DECISIONS.md)
 for the design objectives and [OPNSENSE_HAPROXY.md](OPNSENSE_HAPROXY.md) for
 the complete OPNsense setup order, backend-pool field values, automatic
@@ -69,7 +69,7 @@ variables or endpoint SSH deploy keys.
 Set the actual LAN/proxy and WAN addresses in `.env` before startup:
 
 ```dotenv
-GETBIBLE_IMAGE_TAG=2.0.0
+GETBIBLE_IMAGE_TAG=4.0.0
 GETBIBLE_DATA_ROOT=/srv/getbible-data
 GETBIBLE_BIND_ADDRESS=10.0.0.20
 GETBIBLE_HTTP_PORT=8080
@@ -105,6 +105,36 @@ setting, with permissions described in [CLOUDFLARE.md](CLOUDFLARE.md). Starting
 an empty container does not create domains or take over DNS. Staged domains
 can be prepared before the explicit public go-live.
 
+### RustFS log delivery
+
+Use the 4.0 `compose.yaml` with the existing project name and data root.
+Compose passes only the variables declared in that file. Merge the new keys
+into your protected `.env` and remove obsolete dashboard, telemetry retention
+and logrotate overrides. The following example assumes an existing private
+bucket and an HTTPS endpoint with a trusted certificate.
+
+```dotenv
+GETBIBLE_RUSTFS_ENDPOINT=https://rustfs.example.org
+GETBIBLE_RUSTFS_BUCKET=api-logs
+GETBIBLE_RUSTFS_SOURCE_ID=origin-01
+GETBIBLE_RUSTFS_REGION=us-east-1
+GETBIBLE_RUSTFS_PREFIX=getbible
+GETBIBLE_RUSTFS_ACCESS_KEY_FILE=/etc/getbible/secrets/rustfs-key
+GETBIBLE_RUSTFS_SECRET_KEY_FILE=/etc/getbible/secrets/rustfs-secret
+```
+
+Assign each installation a stable, unique source ID. Place each credential
+in its own root-only file (mode `0600`) under `config/secrets` in the host
+data root. The variables above contain the **container paths**. For a private
+CA, set `GETBIBLE_RUSTFS_CA_FILE` to its mounted PEM path. Leave
+`GETBIBLE_RUSTFS_ALLOW_HTTP=false`. Grant the shipper `s3:PutObject` on
+its destination keys and disable bucket expiry. Plan separate storage-side
+backups and integrity checks.
+
+Until RustFS accepts writes, new records accumulate on the local filesystem.
+Reserve space for outages. See [log delivery](LOGGING.md) for the rotation,
+alert and historic import settings.
+
 ### Environment precedence
 
 Nonempty supported `GETBIBLE_*` application settings override saved global
@@ -131,7 +161,7 @@ The full settings inventory follows.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `GETBIBLE_IMAGE_REPOSITORY` | `ghcr.io/getbible/api` | Registry/repository without a tag |
-| `GETBIBLE_IMAGE_TAG` | `2.0.0` | Numbered stable release; `latest` is optional |
+| `GETBIBLE_IMAGE_TAG` | `4.0.0` | Numbered stable release; `latest` is optional |
 | `GETBIBLE_DATA_ROOT` | `/srv/getbible-data` | Absolute host parent for persistent subdirectory mounts |
 | `GETBIBLE_HOSTNAME` | `getbible` | Container hostname |
 | `TZ` | `UTC` | Installed IANA time zone |
@@ -177,8 +207,10 @@ existing domain-specific choices stay in their registry.
 | `GETBIBLE_DEFAULT_SEARCH_THREADS` | `4` | Desired search threads per worker |
 | `GETBIBLE_DEFAULT_SYNC_SCHEDULE` | `weekly` | `daily`, `weekly`, `monthly` |
 | `GETBIBLE_DEFAULT_EXTENSIONS` | `json,sha,txt` | Allowed static file extensions, comma-separated |
-| `GETBIBLE_LOG_ROTATE_SIZE` | `1G` | Per-log rotation threshold |
-| `GETBIBLE_LOG_ROTATE_KEEP` | `30` | Retained archives |
+| `GETBIBLE_RUSTFS_ROTATE_MIB` | `8` | Live file rotation size |
+| `GETBIBLE_RUSTFS_ROTATE_SECONDS` | `15` | Live rotation interval |
+| `GETBIBLE_RUSTFS_SPOOL_ALERT_GIB` | `1` | Local queue alert threshold |
+| `GETBIBLE_RUSTFS_BACKFILL_MIB_PER_SECOND` | `4` | Historical import rate setting |
 | `GETBIBLE_HSTS_INCLUDE_SUBDOMAINS` | `false` | `true` only when all affected subdomains use HTTPS |
 | `GETBIBLE_MEMORY_BUDGET` | `auto` | Automatic Docker cgroup budget or positive bytes/size such as `3G` for a lower application budget |
 
@@ -247,8 +279,8 @@ docker exec -it --user root <container-name> /bin/bash
 ```
 
 Replace `<container-name>` with the name shown by `docker ps`. Inside this root
-shell, run commands directly, such as `getbible dashboard update`,
-`getbible dashboard status`, or `getbible update`; do not add `sudo`.
+shell, run commands directly, such as `getbible logs status --json`,
+`getbible capacity`, or `getbible update`; do not add `sudo`.
 The menu is not a command shell: close it and use the `/bin/bash` command above
 to enter shell commands.
 Run `exit` to return to the Docker host before using `docker compose pull`,
@@ -341,7 +373,7 @@ docker compose exec --user root getbible getbible resources realign --apply
 ```
 
 `resources realign` adds a read-only hardware review, selected-versus-proposed
-settings and current storage/telemetry diagnostics. Its explicit `--apply`
+settings and current storage and log delivery diagnostics. Its explicit `--apply`
 rechecks and applies changed runtime allocations. Environment-owned settings
 and outer container limits remain controlled by Compose; the report identifies
 these instead of silently replacing them. See [hardware alignment](RUNTIME_RESOURCES.md#review-and-realign-hardware-allocation).
@@ -375,8 +407,8 @@ All managed persistent data uses one host parent, normally
 | Host subdirectory | Container path | Contents |
 | --- | --- | --- |
 | `config` | `/etc/getbible` | Global/domain settings, bearer tokens, notification/Cloudflare credentials |
-| `state` | `/var/lib/getbible` | Ledger, sync homes and endpoint SSH keys, identities, machine ID |
-| `backups` | `/var/backups/getbible` | Manager configuration backups |
+| `state` | `/var/lib/getbible` | Ledger, sync homes and endpoint SSH keys, identities, machine ID, shipping checkpoints and preserved legacy history |
+| `backups` | `/var/backups/getbible` | Manager configuration backups and any legacy history backups |
 | `data` | `/srv/getbible` | Published static trees and all release targets |
 | `runtime` | `/opt/getbible` | Managed Python, application releases, active/previous generations |
 | `pages` | `/var/www/getbible` | Generated and operator-maintained pages/icons/OpenAPI |
@@ -386,7 +418,7 @@ All managed persistent data uses one host parent, normally
 | `nginx-cache` | `/var/cache/nginx/getbible` | nginx's shared runtime proxy cache |
 | `systemd` | `/etc/systemd/system` | Managed units, drop-ins and enable links |
 | `certificates` | `/etc/letsencrypt` | Local managed-TLS certificates when that mode is used |
-| `logs` | `/var/log/getbible` | Access/application/error logs and rotated archives |
+| `logs` | `/var/log/getbible` | Temporary access/application/error buffers and any legacy archives |
 | `journal` | `/var/log/journal` | Persistent systemd journal |
 
 `/run` and temporary sockets/PIDs are ephemeral. The image's management code
@@ -410,13 +442,12 @@ sync timers retain their existing schedules.
 
 ## 7. Updates, backup and recovery
 
-If the collector reports spool pressure or the image update failed, use the
-[read-only Compose check](../scripts/check-spools.sh) from the original project
-directory before pulling and again after the upgraded services settle. See
-[collection diagnostics](LOGGING.md) for installation and exit codes. Check
-free space on every relevant filesystem before creating backups. Preserve
-unread files and any open writers. Confirm that ingestion continues, occupied
-space declines and the original alert resolves before declaring recovery.
+For the first move from 3.x, follow the [cutover checklist](UPDATING.md#moving-from-3x-to-40)
+before recreating the container. Confirm the selected 4.x image is published.
+Retain the original state, logs and backups. Include SQLite companions such
+as `traffic.sqlite3-wal` in the backup. Verify available space before copying.
+Do not boot a 3.x image on these volumes again. Its original collector may
+resume pruning. Have a separate matching backup for legacy recovery.
 
 Keep the numbered `GETBIBLE_IMAGE_TAG` from the release template until you
 choose an upgrade. Back up the deployment as described below. Select the new
@@ -435,7 +466,7 @@ docker compose exec --user root getbible getbible status
 
 `latest` follows accepted pull-request merges into `main` and changes locally
 when pulled and recreated. Numbered tags remain fixed. Image replacement
-restarts the system, then automatically refreshes the dashboard, telemetry and
+restarts the system, then automatically refreshes the CLI management services, log shipper and
 enabled endpoints. Runtime updates use the newest bundled patch of the selected
 Python family, with readiness, graceful nginx reload, drain and retained
 generations for rollback. No additional update command is required after a
@@ -450,14 +481,21 @@ runtime generations and reports the cause. Resolve it and run `getbible update`
 inside the root container shell to retry. `getbible doctor` is diagnostic.
 See [UPDATING.md](UPDATING.md).
 
-Traffic history is retained. Before starting the collector, updates inspect the
-stored schema version and automatically migrate supported older schemas, including
-schema 1 to 2, after a protective backup under `/var/backups/getbible/telemetry`.
-Reporting records and ingestion cursors are preserved. The current
-schema needs no migration. Unknown or newer schemas remain untouched and report a
-failure. Updating never resets reporting history or rewrites Bible source files.
+After 4.0 starts, check the live shipper separately from API readiness.
 
-For a consistent simple backup, stop the container cleanly and archive the
+```sh
+docker compose exec -T --user root getbible getbible logs status --json
+docker compose exec -T --user root getbible getbible logs check
+docker compose exec -T --user root getbible getbible capacity --json
+```
+
+`logs check` creates a unique probe object with a conditional PUT and checks
+the acknowledgement. It performs no object reads. Verify actual delivery and
+local queue progress in `logs status`. Historical import is a separate,
+explicit operation. Follow [LOGGING.md](LOGGING.md) before starting it.
+The importer leaves legacy sources in place.
+
+For a consistent simple backup during a planned maintenance window, stop the container cleanly and archive the
 whole persistent parent with numeric ownership, ACLs, extended attributes,
 hard links and symlinks preserved. For the default path, choose a new backup
 filename and run as an authorized host operator:
@@ -495,8 +533,8 @@ bundles. Debian supplies the operating-system dependencies. Container startup
 and replacement use the installed files offline.
 
 Before merge, pull requests test the candidate source, native package and
-dashboard. Disposable Docker checks exercise the proposed image assembly with
-an already published VDM package. After publication, release acceptance boots
+CLI services. Disposable Docker checks use that same candidate package so
+the 4.x entrypoint runs with the matching log shipper. After publication, release acceptance boots
 both images with the newly published manager and exercises offline runtimes,
 services, proxying and persistence. The workflow also verifies the attested
 package through each supported native APT suite and architecture before
@@ -595,11 +633,11 @@ installation. For a full refresh of the base and OS packages, use:
 docker build --pull --no-cache -t getbible-api-test:ci .
 ```
 
-To pin a published package, pass its exact version. For example, this installs
-`getbible-api=3.6.0` through APT.
+Use a published 4.x package with this entrypoint. Once 4.0.0 is published,
+pin its exact version through APT with the following build.
 
 ```sh
-docker build --pull --build-arg GETBIBLE_VERSION=3.6.0 -t getbible-api-test:ci .
+docker build --pull --build-arg GETBIBLE_VERSION=4.0.0 -t getbible-api-test:ci .
 ```
 
 For a native test installation from the checkout, run these commands on a
@@ -655,9 +693,8 @@ targets, leaving unchanged workers alone. `APPLIED_VERSION` advances only when
 all required targets are current; `partial` means required changes were skipped,
 and failed/interrupted targets remain retryable. See [UPDATING.md](UPDATING.md).
 
-The container health check verifies selected query/search generations, MCP and an
-enabled dashboard, as well as nginx. Missing selected releases fail readiness;
-rejected/unselected candidates do not. An old healthy serving generation can keep
-the container available during a failed upgrade without making the upgrade
-complete. Whole-container replacement still involves the configured graceful
-shutdown and startup, not a zero-downtime rolling cluster.
+The container health check verifies nginx, selected query/search generations
+and MCP. Missing selected releases fail readiness. A retained serving generation
+can keep the container available during a failed upgrade. Monitor RustFS delivery
+independently with `getbible logs status`. Whole-container replacement still
+involves graceful shutdown and startup, with a service interruption.

@@ -178,10 +178,10 @@ endpoint_remove() {
     nginx_remove_endpoint "$domain"
     certs_placeholder_remove "$domain"
     if [[ "$purge" == true ]]; then
-        rm -rf -- "$(ep_www_dir "$domain")" "$(ep_log_dir "$domain")"
+        rm -rf -- "$(ep_www_dir "$domain")"
     fi
     ep_remove_config "$domain"
-    tg_notify warn "Domain removed" "$domain was removed from this server$([[ "$purge" == true ]] && printf ' with its data and logs' || printf '; data and logs kept')."
+    tg_notify warn "Domain removed" "$domain was removed from this server$([[ "$purge" == true ]] && printf ' with its data. Pending logs preserved' || printf '; data and logs kept')."
     if declare -F resources_reconcile >/dev/null && ! resources_reconcile ""; then
         gb_warn "$domain was removed; resource redistribution for remaining domains is incomplete. Their existing services remain available."
         return 1

@@ -10,7 +10,7 @@ getBible should be consumed heavily. Fast access and high availability are
 product objectives. Origin rate limits protect finite server capacity; they
 are not a contractual count of every public request. An anonymous caller on
 an open or metered domain may receive many responses from Cloudflare without
-reaching an origin limit or appearing in origin analytics. This is intended:
+reaching an origin limit or appearing in origin logs. This is intended:
 the CDN should absorb repeated public reads.
 
 Bearer-token holders retain unlimited access under the existing access model.
@@ -35,7 +35,7 @@ is not Docker detection.
 
 The Docker deployment is one Linux system container with systemd as PID 1.
 It contains nginx, all configured domains, static synchronization, query and
-search services, timers, journals, log rotation and the existing manager.
+search services, timers, journals, RustFS shipping and the CLI manager.
 Systemd continues to provide service users, sandboxes, resource controls,
 socket activation, readiness, scheduling and generation retirement.
 
@@ -152,13 +152,18 @@ services can read mounted files. Validate name/number conflicts first; do not
 resolve them by indiscriminately changing ownership of the entire dataset.
 Backups preserve numeric ownership, ACLs, symlinks and hard links.
 
-Reporting history must survive updates. Before the collector starts, inspect the
-stored schema version and apply supported versioned migrations, including schema
-1 to 2, preserving records and ingestion cursors. Save a protective pre-migration
-backup under `/var/backups/getbible/telemetry`. Verify migrations using actual
-prior-format records. The current schema requires no migration; unknown or newer
-schemas preserve the database and report failure. Updates must not reset reporting
-history. Bible source repositories remain authoritative and unchanged.
+In 4.0 the CLI and menu own management. Remove the former dashboard route,
+broker, collector and log rotation timer before restoring persisted services.
+Keep existing history, ingestion cursors and archived files intact. A separate
+operator-started import reads legacy sources without pruning them. Preserve
+independent backups. See [log delivery](LOGGING.md) for import details.
+
+Keep object storage out of the public request path. Producers write local
+buffers. An independent systemd shipper closes batches and sends them to
+RustFS using conditional PUTs. Keep unacknowledged batches on disk, alert on
+pressure and monitor free space. RustFS owns long-term retention and recovery.
+Use a write-only service identity with credentials in mounted files. This
+change leaves runtime caches and storage accounting independent of log delivery.
 
 ## 7. Resource budgets and performance
 

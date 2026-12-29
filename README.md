@@ -1,7 +1,6 @@
 # getBible API
 
 [![CI and CLI tests](https://github.com/getbible/api/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/getbible/api/actions/workflows/ci.yml)
-[![Dashboard tests](https://github.com/getbible/api/actions/workflows/dashboard.yml/badge.svg?branch=main)](https://github.com/getbible/api/actions/workflows/dashboard.yml)
 [![Docker image](https://github.com/getbible/api/actions/workflows/docker.yml/badge.svg?branch=main)](https://github.com/getbible/api/actions/workflows/docker.yml)
 [![Query API v2 and v3](https://img.shields.io/badge/query_API-v2_%7C_v3-298550)](docs/RUNTIME_ENDPOINTS.md)
 [![Search API v2 and v3](https://img.shields.io/badge/search_API-v2_%7C_v3-298550)](docs/RUNTIME_ENDPOINTS.md)
@@ -33,8 +32,7 @@ describes the official MCP service at [https://mcp.getbible.net/](https://mcp.ge
 - **MCP domains**: deploy the installable `getbible-mcp` Python library as
   its own service on a configurable domain, such as `https://mcp.example.org/`.
   One root protocol endpoint covers every supported upstream API version;
-  select those versions in tool arguments. Its **MCP traffic** dashboard view
-  reports protocol/tool activity and client details separately from query and search. See
+  select those versions in tool arguments. Its log events retain protocol, tool and client metadata. See
   [MCP setup, updates and rollback](docs/MCP.md) for native/Docker configuration.
 - **Static and query/search pages and OpenAPI**: each versioned endpoint has a documentation page at `/vN/`
   and an OpenAPI address at `/vN/openapi.json`, the domain page at `/` lists
@@ -47,8 +45,8 @@ describes the official MCP service at [https://mcp.getbible.net/](https://mcp.ge
 - **Access modes** per domain: open, metered (public budget per address,
   token holders unlimited) or token only, with bearer tokens issued from
   the menu.
-- **Operations**: JSON logs of everything, size-based rotation with
-  retention, analytics with total calls and unique callers, Telegram
+- **Operations**: [asynchronous RustFS log delivery](docs/LOGGING.md), independent
+  read-only import of 3.x traffic history, Telegram
   notifications for every change, Cloudflare integration, manager updates
   from the menu or one command, application updates and generation rollback.
 - **Hardware alignment**: `getbible resources realign` reviews effective
@@ -69,7 +67,7 @@ describes the official MCP service at [https://mcp.getbible.net/](https://mcp.ge
 ## Query and search API versions
 
 Manager release **3.0.0** supports **v2 and v3** for both runtime kinds.
-Select the version in the CLI, terminal menu or dashboard, and point it at the
+Select the version in the CLI or terminal menu, and point it at the
 local data root containing that version's folder. A v3 endpoint reads `v3/`;
 an existing v2 endpoint continues reading `v2/`. Both can run on the same domain.
 
@@ -151,9 +149,17 @@ The last command opens the same management menu. Append `status` to check the
 image release, applied release and update state. The default Compose file pins
 a numbered release. To upgrade, choose the new image tag and repeat the first
 two commands during a maintenance window. Startup restores saved services,
-then refreshes the dashboard, telemetry and enabled endpoints using bundled
+then refreshes the log shipper and enabled endpoints using bundled
 dependencies. See [updates, backup and recovery](docs/DOCKER.md#7-updates-backup-and-recovery)
 for the rollout and rollback procedure.
+
+### Log shipping in 4.0
+
+Management lives in the CLI and terminal menu. Configure the RustFS S3 endpoint,
+bucket, stable source ID and mounted key files **before upgrading**. The separate
+shipper keeps pending segments on disk until acknowledged. A missing endpoint
+or a prolonged outage can fill the filesystem. Read the [cutover guide](docs/LOGGING.md)
+before replacing a 3.x image. Import the old history explicitly after live delivery works.
 
 ### Install from Git
 
@@ -224,10 +230,9 @@ Documentation:
 | [docs/RUNTIME_ENDPOINTS.md](docs/RUNTIME_ENDPOINTS.md) | runtime domains: the query and search services, one service per version |
 | [docs/MCP.md](docs/MCP.md) | a dedicated MCP domain: root protocol endpoint, local upstreams, package updates and rollback |
 | [docs/RUNTIME_RESOURCES.md](docs/RUNTIME_RESOURCES.md) | automatic resource allocation, memory retention and translation warm-up |
-| [docs/DASHBOARD.md](docs/DASHBOARD.md) | private dashboard, Telegram sign-in, live reports and administrative operations |
 | [docs/PAGES.md](docs/PAGES.md) | documentation pages, OpenAPI documents, icons (favicon, logo), versions.json |
 | [docs/ACCESS_MODES.md](docs/ACCESS_MODES.md) | open, metered, token; budgets; tokens |
-| [docs/LOGGING.md](docs/LOGGING.md) | logs, rotation, analytics |
+| [docs/LOGGING.md](docs/LOGGING.md) | RustFS configuration, delivery, import and event format |
 | [docs/TELEGRAM.md](docs/TELEGRAM.md) | notifications |
 | [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) | proxy modes, rules, real IP, origin pulls |
 | [docs/UPDATING.md](docs/UPDATING.md) | updating and rolling back |

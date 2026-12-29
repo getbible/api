@@ -1,20 +1,21 @@
 """Check populated native upgrades on the disposable APT acceptance runner."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
-from infrastructure import VAR, check, pid, run, sql_rows, upgrade_deployments, wait_for
+from infrastructure import VAR, check, pid, run, upgrade_deployments, wait_for
 
 
 MANAGER = "/usr/bin/getbible-api"
 QUERY = "runtime/query.package.example.test/v2"
 SEARCH = "runtime/search.package.example.test/v2"
-HISTORY = """SELECT id, endpoint, request_id FROM requests WHERE edge_json IS NOT NULL
-             AND endpoint IN ('package.example.test','query.package.example.test','search.package.example.test')
-             ORDER BY id"""
+DB = VAR / "telemetry/traffic.sqlite3"
+ARCHIVE = Path("/var/log/getbible/package.example.test/archive/access.log-old.spool")
 
 
 def plan():
@@ -37,10 +38,15 @@ def probe():
 
 
 def history():
-    rows = sql_rows(HISTORY)
-    offsets = dict(sql_rows("SELECT identity, offset FROM sources WHERE closed=0 AND offset>0"))
-    if len({row[1] for row in rows}) == 3 and offsets:
-        return rows, offsets
+    paths = (DB, Path(str(DB) + "-wal"), ARCHIVE)
+    return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths if path.is_file()}
+
+
+def producer_sizes():
+    return {name: sum(path.stat().st_size for path in list(directory.glob("access.log"))
+                      + list(directory.glob("archive/access.log-*.spool")) if path.is_file())
+            for name in ("query", "search")
+            for directory in [Path("/var/log/getbible") / (name + ".package.example.test")]}
 
 
 def before(fixture):
@@ -53,11 +59,16 @@ def before(fixture):
     run(MANAGER, "deploy", "mcp", "--domain", "mcp.package.example.test", "--access", "open",
         "--staged", timeout=900)
     probe()
-    rows, offsets = wait_for(history, "collector stored static, query and search traffic")
+    if DB.exists():
+        run("systemctl", "stop", "getbible-logrotate.timer", "getbible-logrotate.service",
+            "getbible-telemetry.service")
+        check(DB.stat().st_size > 0, "legacy installation has a populated traffic store")
+    ARCHIVE.parent.mkdir(parents=True, exist_ok=True)
+    ARCHIVE.write_bytes(b"unread archive fixture\n")
     deployments = upgrade_deployments()
     check(len(deployments) == 3 and all(worker > 0 for _, worker in deployments.values()),
           "all three packaged services are running")
-    (fixture / "baseline.json").write_text(json.dumps([deployments, pid("nginx.service"), rows, offsets]))
+    (fixture / "baseline.json").write_text(json.dumps([deployments, pid("nginx.service"), history()]))
 
     # Stop at the precise journal boundary before activation. The initiating
     # process really exits before APT runs. No service is killed or replaced.
@@ -69,7 +80,7 @@ def before(fixture):
 
 
 def after(fixture):
-    saved, master, rows, offsets = json.loads((fixture / "baseline.json").read_text())
+    saved, master, retained = json.loads((fixture / "baseline.json").read_text())
     original = {key: tuple(value) for key, value in saved.items()}
     check(upgrade_deployments() == original, "APT preserved serving generations and processes")
     initial = plan()
@@ -90,14 +101,15 @@ def after(fixture):
     run(MANAGER, "update", "--all", "--yes", timeout=900)
     check(all(row["status"] == "current" for row in plan().values()), "all packaged targets verified")
     check(pid("nginx.service") == master, "upgrades kept the original nginx master")
-    prior_id = sql_rows("SELECT max(id) FROM requests")[0][0]
+    check(history() == retained, "management upgrade left historical data and raw archives intact")
+    check(not subprocess.run(["systemctl", "is-active", "--quiet", "getbible-shipper.service"]).returncode,
+          "the live shipper runs after the upgrade")
+    check(subprocess.run(["systemctl", "is-active", "--quiet", "getbible-telemetry.service"]).returncode != 0,
+          "the previous collector cannot resume retention")
+    previous = producer_sizes()
     probe()
-    wait_for(lambda: len({row[1] for row in sql_rows(HISTORY) if row[0] > prior_id}) >= 2,
-             "collection continues after the management upgrade")
-    retained, cursors = history()
-    check(set(map(tuple, rows)).issubset(retained), "earlier request identities survived the update")
-    check(all(cursors.get(key, -1) >= value for key, value in offsets.items()),
-          "active ingestion offsets survived the update")
+    wait_for(lambda: all(n > previous[name] for name, n in producer_sizes().items()),
+             "producers keep logging even with the remote store unconfigured")
 
 
 if __name__ == "__main__":

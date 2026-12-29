@@ -7,20 +7,20 @@ from datetime import datetime, timezone
 from threading import Lock
 from typing import Any
 
-from .store import redact
+from .redaction import redact
 
 _lock = Lock()
 
 
 def emit_event(event: str, payload: dict[str, Any], *,
-               path: str = "/var/log/getbible/dashboard/app/dashboard.log") -> None:
-    """Append one event to the collector's spool; never swallow write failures.
+               path: str = "/var/log/getbible/management/app/manager.log") -> None:
+    """Append one event to the shipping queue; never swallow write failures.
 
     The installer creates the parent directory with its service identity.
     Persistent session audit references use ``session_ref``; credential-bearing
     session IDs, passwords, OTPs and cookie fields are removed defensively.
     These infrequent administrative events close their append stream before
-    returning, so an idle dashboard cannot pin a committed rotated spool.
+    returning, so an idle producer cannot pin a rotated spool.
     """
     entry = {"time": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
              "event": event, "level": payload.get("level", "INFO"), **redact(payload)}

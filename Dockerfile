@@ -35,6 +35,8 @@ apt-get -o APT::Update::Error-Mode=any update
 apt-get install -y --no-install-recommends \
     "getbible-api${GETBIBLE_VERSION:+=$GETBIBLE_VERSION}" \
     systemd-sysv dbus tzdata certbot python3-certbot-dns-cloudflare
+test -x /usr/lib/getbible-api/src/bin/getbible-shipper
+/usr/bin/python3 -IB -c 'import boto3, botocore'
 test "$(dpkg-query -W -f='${Version} ${Architecture}' getbible-api)" = "$(cat /usr/lib/getbible-api/VERSION) all"
 if [ -n "${GETBIBLE_REVISION:-}" ]; then
     test "$(cat /usr/lib/getbible-api/DEBIAN_REVISION)" = "$GETBIBLE_REVISION"
