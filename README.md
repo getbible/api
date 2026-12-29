@@ -157,11 +157,12 @@ for the rollout and rollback procedure.
 
 Management lives in the CLI and terminal menu. Configure the RustFS S3 endpoint,
 bucket, stable source ID and mounted key files **before upgrading**. The separate
-shipper keeps pending segments on disk until acknowledged. A missing endpoint
+shipper delivers Zstandard-compressed Parquet directly and keeps pending
+segments on disk until acknowledged. A missing endpoint
 or a prolonged outage can fill the filesystem. Read the [cutover guide](docs/LOGGING.md)
 before replacing a 3.x image. Upgrading alone leaves the old history in place.
 
-**Starting `getbible logs backfill start` authorizes automatic removal of the
+**The first `getbible logs backfill start` authorizes automatic removal of the
 local historical files after delivery.** First confirm live delivery and keep
 an independent recovery backup. After RustFS acknowledges every part and the
 completion manifest, the importer saves a durable receipt and removes only

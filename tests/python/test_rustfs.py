@@ -350,6 +350,43 @@ class ShippingTest(unittest.TestCase):
             put.assert_not_called()
         self.assertEqual(2, len(self.records()))
 
+    def test_failed_scan_does_not_forget_an_acknowledged_batch(self):
+        self.create()
+        with patch("getbible_telemetry.shipper.inspect_spool", side_effect=["ok", OSError("interrupted")]):
+            self.assertEqual(1, self.make().tick()["pending_files"])
+        ship = self.make()
+        with patch.object(ship, "_scan", side_effect=OSError("read failed")):
+            self.assertIn("spool_scan_failed", ship.tick()["errors"])
+        self.assertTrue((self.state / "batch.json").exists())
+        with patch.object(self.sink, "put_once") as put:
+            self.assertEqual(0, self.make().tick()["pending_files"])
+            put.assert_not_called()
+
+    def test_altered_batch_is_held_without_blocking_other_files(self):
+        self.create()
+        self.sink.failure = True
+        self.make().tick()
+        original = next(self.archive.iterdir())
+        original.write_bytes(record(9))
+        self.sink.failure = False
+        self.create(data=record(2))
+        ship = self.make()
+        self.assertIn("batch_held", ship.tick()["errors"])
+        status = ship.tick()
+        self.assertEqual(1, status["pending_files"])
+        self.assertEqual(1, status["uploaded_files"])
+        self.assertEqual(record(9), original.read_bytes())
+        self.assertEqual(["1", "2"], [r["record"]["request_id"] for r in self.records()])
+
+    def test_busy_source_still_delivers_oldest_segment(self):
+        ship = self.make()
+        self.create(data=record(0))
+        Shipper(None, self.logs, self.state, rotate_seconds=5).tick()
+        for n in (1, 2, 3):
+            self.create(data=record(n))
+            ship.tick()
+        self.assertIn("0", {r["record"]["request_id"] for r in self.records()})
+
     def test_no_configuration_never_discards_or_requires_database(self):
         self.create()
         ship = Shipper(None,self.logs,self.state,rotate_seconds=5)

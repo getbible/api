@@ -107,6 +107,11 @@ can be prepared before the explicit public go-live.
 
 ### RustFS log delivery
 
+The image build installs and verifies the PyArrow encoder in a separate
+directory for the two log workers. Both write Zstandard-compressed Parquet.
+Container startup and the public API workers never download log dependencies.
+Use the [DuckDB reader](../tools/README.md) on a separate analysis host.
+
 Use the 4.0 `compose.yaml` with the existing project name and data root.
 Compose passes only the variables declared in that file. Merge the new keys
 into your protected `.env` and remove obsolete dashboard, telemetry retention

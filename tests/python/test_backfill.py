@@ -288,6 +288,26 @@ class BackfillTests(unittest.TestCase):
         self.assertEqual(calls, self.archived.calls)
         self.assertTrue(self.lock.exists())
 
+    def test_new_wal_during_archive_cleanup_blocks_database_removal(self):
+        from getbible_telemetry.spools import inspect_spool
+        self.history(3).close()
+        log = self.archive / "access.log-old.spool"
+        log.write_text('{"time":1}\n')
+        wal = Path(str(self.db) + "-wal")
+
+        def new_writer(path, info, **kwargs):
+            result = inspect_spool(path, info, **kwargs)
+            if path == log and kwargs.get("remove"):
+                wal.write_bytes(b"new data")
+            return result
+
+        with patch('getbible_telemetry.backfill.inspect_spool', side_effect=new_writer):
+            with self.assertRaises(RuntimeError):
+                self.run_job()
+        self.assertTrue(self.db.exists())
+        self.assertEqual(wal.read_bytes(), b"new data")
+        self.assertNotEqual("complete", json.loads(self.status.read_text())["state"])
+
     def test_in_place_change_with_restored_mtime_blocks_move(self):
         path = self.archive / "access.log-old.spool"
         path.write_text('{"time":1}\n')

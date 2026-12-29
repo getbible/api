@@ -28,6 +28,7 @@ upgrade_source_arguments() {
     local -a parts=(src/lib/core.sh src/lib/config.sh src/lib/deployment.sh src/lib/systemd.sh)
     if [[ "$kind" == management ]]; then
         parts+=(src/lib/infrastructure.sh src/lib/management-release.sh src/bin/getbible-management-release
+            src/bin/getbible-log-deps src/apps/telemetry/requirements.txt
             src/lib/upgrades.sh src/bin/getbible-upgrades getbible.sh src/systemd/getbible-image-update.service.tmpl
             src/bin/getbible-notify src/lib/logs.sh src/lib/telegram.sh)
     else

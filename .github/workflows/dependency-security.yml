@@ -44,13 +44,23 @@ jobs:
           python -m venv "$dependency_env"
           # Match deployment: install the hashed build tools first, then the
           # runtime set, which also supplies wheel's packaging dependency.
-          "$dependency_env/bin/python" -m pip --disable-pip-version-check install \
-            --only-binary=:all: --no-deps --require-hashes \
-            --requirement src/python/build-requirements.txt
+          # The log encoder ships as a wheel outside the API build environments.
+          if [[ "$RUNTIME" != telemetry ]]; then
+            "$dependency_env/bin/python" -m pip --disable-pip-version-check install \
+              --only-binary=:all: --no-deps --require-hashes \
+              --requirement src/python/build-requirements.txt
+          fi
           "$dependency_env/bin/python" -m pip --disable-pip-version-check install \
             --only-binary=:all: --requirement "src/apps/$RUNTIME/requirements.txt"
           "$dependency_env/bin/python" -m pip check
-          "$dependency_env/bin/python" -m pip freeze --all > "$RUNNER_TEMP/dependencies.txt"
+          if [[ "$RUNTIME" == telemetry ]]; then
+            # The dedicated target contains only the installed wheel. The
+            # test venv's bootstrap pip never ships in that directory.
+            "$dependency_env/bin/python" -m pip freeze > "$RUNNER_TEMP/dependencies.txt"
+            grep -q '^pyarrow==' "$RUNNER_TEMP/dependencies.txt"
+          else
+            "$dependency_env/bin/python" -m pip freeze --all > "$RUNNER_TEMP/dependencies.txt"
+          fi
       - name: Install the auditor separately from the audited environment
         run: |
           python -m venv "$RUNNER_TEMP/auditor"
