@@ -325,6 +325,76 @@ class ShipperQueueTest(unittest.TestCase):
         self.assertEqual(status["pending_files"], 80)
         self.assertEqual(status["oldest_pending"], 60)
 
+    def test_slow_preflight_has_its_own_budget_and_honors_stop(self):
+        worker = self.shipper()
+        stop = False
+
+        def delayed(members, *, remove=False):
+            result = inspect_spools(members, remove=remove)
+            if not remove:
+                self.sink.clock += 2.2
+                if stop:
+                    worker.running = False
+            return result
+
+        with patch("getbible_telemetry.shipper.inspect_spools", side_effect=delayed), \
+                patch("getbible_telemetry.shipper.time.monotonic", side_effect=lambda: self.sink.clock):
+            for i in range(32):
+                segment(self.logs, i, "20261102T120000Z", 100 + i, record(str(i)))
+            self.assertEqual(worker.tick()["pending_files"], 0)
+            self.assertEqual(len(self.sink.calls), 1)
+            data = record("large")[:-1].ljust(1085435) + b"\n"
+            segment(self.logs, 0, "20261102T120000Z", 100, data)
+            self.assertEqual(worker.tick()["pending_files"], 0)
+            self.assertCountEqual(self.sink.ids(), ["large", *map(str, range(32))])
+            stop = True
+            segment(self.logs, 1, "20261102T120000Z", 100, record("after-stop"))
+            self.assertEqual(worker.tick()["pending_files"], 1)
+            self.assertEqual(len(self.sink.calls), 2)
+
+    def test_blocked_lost_reply_allows_independent_files_and_exact_replay(self):
+        first = segment(self.logs, 0, "20261102T120000Z", 100, record("held"))
+        other = segment(self.logs, 1, "20261102T120000Z", 101, record("same-batch"))
+        with patch("getbible_telemetry.shipper.time.monotonic", side_effect=lambda: self.sink.clock):
+            self.sink.lost_reply = True
+            worker = self.shipper()
+            self.assertIn("put_failed", worker.tick()["errors"])
+            key = self.sink.calls[0]
+            original = self.sink.objects[key]
+            large = record("large")[:-1].ljust(1085435) + b"\n"
+            segment(self.logs, 2, "20261102T120000Z", 102, large)
+            worker.tick()
+            self.assertEqual(self.sink.calls, [key])  # Destination backoff covers new work.
+            self.sink.lost_reply = False
+            with first.open("ab"):
+                for i in range(4):
+                    if i in (0, 2):
+                        worker = self.shipper()
+                    segment(self.logs, 3, "20261102T120000Z", 103 + i, record(str(i)))
+                    self.sink.clock += 3
+                    self.assertEqual(worker.tick()["pending_files"], 2)
+                    self.assertTrue(first.exists() and other.exists())
+                    self.assertEqual(self.sink.calls.count(key), 1)
+                self.assertCountEqual(self.sink.ids(), ["held", "same-batch", "large", *map(str, range(4))])
+            self.sink.clock += 3
+            self.assertEqual(worker.tick()["pending_files"], 0)
+            self.assertEqual(self.sink.calls[-1], key)
+            self.assertEqual(self.sink.objects[key], original)
+            self.assertEqual(len(self.sink.calls), 7)
+            self.assertFalse(list(self.state.glob("batch*")))
+
+    def test_acknowledged_retry_is_only_cleaned_after_interruption(self):
+        segment(self.logs, 0, "20261102T120000Z", 100, record("saved"))
+        self.sink.lost_reply = True
+        self.shipper().tick()
+        self.sink.lost_reply = False
+        worker = self.shipper()
+        with patch.object(worker, "_cleanup_batch", side_effect=InterruptedError):
+            self.assertEqual(worker.tick()["pending_files"], 1)
+        self.assertEqual(self.shipper().tick()["pending_files"], 0)
+        self.assertEqual(len(self.sink.calls), 2)
+        self.assertEqual(self.sink.ids(), ["saved"])
+
     def test_slow_successful_small_writes_cannot_starve_large_spools_or_old_hours(self):
         then = int(time.time()) - 7200
         line = record("large")

@@ -56,16 +56,29 @@ GETs, cold search GETs with unique pagination keys, uncached POST searches
 and MCP `search_verses` calls. Cold refers to nginx cache misses. The
 driver leaves the runtime corpus cache and filesystem page cache intact.
 The short route checks and their warm-up stay outside load timings.
+Each successful measured response is checked against the selected corpus.
+Static chapter bytes must match. Query and MCP must return the requested
+verse. Search checks pagination, match counts and the verses on each page,
+including empty pages beyond the last match.
 
 ## Reading the results
 
 Compare each phase with the published baseline in the Actions output.
 The driver reports completed and successful requests/s, HTTP status counts,
 unexpected errors and per-version, per-operation p95 and p99 milliseconds.
+The HTTP timings run from the start of the request through the last response
+byte. Separate `dispatch_p95_ms` and `dispatch_p99_ms` measure delay from
+the scheduled arrival until a worker starts that request. Rising dispatch
+delay indicates the load generator fell behind its intended schedule.
 It also reports mean CPU cores, sampled peak memory including file cache,
 block I/O byte deltas and peak pending bytes and oldest pending age. A single
 process samples the origin cgroup and shipper status every two seconds.
 A null value means the corresponding controller or shipper is unavailable.
+
+Recovery starts from the failed offline import. The sampler must observe
+the same job acknowledge additional parts and rows before the last scheduled
+request is submitted. A fresh failure during recovery fails the test.
+The final check still requires the import and local cleanup to finish.
 
 The optional test requires at least 11.6 successful HTTP 200 responses/s,
 expected rejections and zero unexpected failures. Shared-runner latencies

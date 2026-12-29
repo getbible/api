@@ -114,12 +114,15 @@ def setuid_caps(process):
 def worker_probe(output):
     """Run inside a disposable installed unit with its normal sandbox."""
     helper = Path("/opt/getbible/management/current/apps/telemetry/getbible_telemetry/spools.py")
-    results = {"setuid": setuid_caps("self")}
+    historical = Path(output).name == ".probe-getbible-backfill.service"
+    results = {"setuid": setuid_caps("self"), "historical": historical}
     with tempfile.TemporaryDirectory(dir=LOG) as temp:
         directory = Path(temp) / "archive"
         directory.mkdir()
         for owner, basename in (("www-data", "access"), ("getbible-mcp", "mcp")):
-            spool = directory / f"{basename}.log-rustfs-20260101T000000Z-{secrets.token_hex(16)}.spool"
+            suffix = ("20240906-120102-1725624062000000000" if historical
+                      else f"rustfs-20260101T000000Z-{secrets.token_hex(16)}")
+            spool = directory / f"{basename}.log-{suffix}.spool"
             spool.write_bytes(b"fixture\n")
             os.chown(spool, pwd.getpwnam(owner).pw_uid, -1)
             info = spool.stat()
@@ -127,7 +130,7 @@ def worker_probe(output):
                        "size": info.st_size, "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns}
 
             def attempt(remove):
-                data = json.dumps([dict(request, remove=remove)])
+                data = json.dumps([dict(request, remove=remove, historical=historical and remove)])
                 answer, = json.loads(run("/usr/bin/python3", "-IB", helper, input=data))
                 if answer.get("reason"):
                     return [answer["reason"], answer.get("operation"), answer.get("errno")]
@@ -150,6 +153,9 @@ def spool_lease_check():
     """
     workers = (SHIPPER, "getbible-backfill.service")
     assert pid(SHIPPER) > 0 and property_of(workers[1], "ActiveState") == "inactive"
+    check(property_of(workers[1], "UnitFileState") == "static" and
+          not any(property_of(workers[1], key) for key in ("WantedBy", "RequiredBy")),
+          "historical import is separate from automatic service startup")
     live = setuid_caps(pid(SHIPPER))
     check(all(property_of(unit, "User") == "" for unit in workers), "both workers use default system identity")
     run("systemctl", "stop", SHIPPER)
@@ -177,10 +183,17 @@ def spool_lease_check():
                         + ("User=root\n" if explicit else ""))
                 run("systemctl", "daemon-reload")
                 for unit in workers:
-                    run("systemctl", "start", unit)
                     output = LOG / (".probe-" + unit)
+                    # An ignored drop-in must never launch the real importer.
+                    check(property_of(unit, "LoadState") == "loaded"
+                          and property_of(unit, "Type") == "oneshot"
+                          and property_of(unit, "User") == ("root" if explicit else "")
+                          and f"{probe} --worker-probe {output}" in property_of(unit, "ExecStart"),
+                          f"{unit} loaded the isolated probe and intended user selection")
+                    run("systemctl", "start", unit)
                     result = json.loads(output.read_text())
                     output.unlink()
+                    assert result["historical"] == (unit != SHIPPER)
                     print("Worker lease probe", unit, "explicit" if explicit else "default", result, flush=True)
                     if not explicit:
                         assert result["setuid"] == live == {"CapEff": True, "CapPrm": True}
@@ -232,7 +245,7 @@ def shipper_checks(mode):
     for retired in ("getbible-admin.service", "getbible-dashboard.service", "getbible-telemetry.service",
                     "getbible-logrotate.timer", "getbible-backfill.service"):
         check(subprocess.run(["systemctl", "is-active", "--quiet", retired]).returncode != 0,
-              retired + " has not started")
+              retired + " is inactive")
     nonce = secrets.token_hex(12)
     for kind, request in (("query", "Ge1:1"), ("search", "beginning")):
         domain = kind + (".ci.example.test" if mode == "native" else ".example.test")

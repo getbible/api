@@ -367,36 +367,41 @@ class Shipper:
             if complete:
                 receipt.unlink()
                 _sync_dir(self.state)
-            elif receipt.name == "batch.json":
+            elif receipt.suffix != ".cleanup":
                 # The ACK and all original identities are already durable.
                 self._park(receipt, "cleanup")
             else:
                 # Move this retry behind other receipts, including after restart.
                 os.utime(receipt, follow_symlinks=False)
 
-    def _pending_cleanup(self, excluded, errors):
-        """Exclude every parked member. Retry at most one ACK group per tick."""
+    def _pending_batches(self, excluded, errors):
+        """Reserve every saved member, picking one retry and one cleanup per pass."""
         active = self.state / "batch.json"
-        if active.exists() and json.loads(active.read_bytes())["ack"] is True:
-            # A crash after persisting the ACK, or an older worker's receipt.
-            self._park(active, "cleanup")
-        oldest = None
+        if active.exists():
+            # Preserve the original membership and PUT identity. Free the new
+            # batch slot before examining any potentially blocked local file.
+            ack = json.loads(active.read_bytes())["ack"]
+            self._park(active, "cleanup" if ack is True else "retry")
+        oldest = {}
         with os.scandir(self.state) as entries:
             for entry in entries:
-                if not (entry.name.startswith("batch-") and entry.name.endswith((".held", ".cleanup"))):
+                if not (entry.name.startswith("batch-") and entry.name.endswith((".held", ".cleanup", ".retry"))):
                     continue
                 receipt = Path(entry.path)
                 saved = json.loads(receipt.read_bytes())
                 excluded.update(str(self.root / name) for name in saved["files"])
-                if entry.name.endswith(".held"):
+                if receipt.suffix == ".held":
                     errors.add("batch_held")
                     continue
-                if saved.get("ack") is not True:
-                    raise ValueError("Unacknowledged cleanup receipt")
+                ack = saved["ack"]
+                if type(ack) is not bool or (receipt.suffix == ".cleanup" and not ack):
+                    raise ValueError("Invalid delivery receipt")
+                # A crash between persisting the ACK and cleanup can leave a
+                # .retry receipt with ack=true. Never send that PUT again.
                 order = (entry.stat(follow_symlinks=False).st_mtime_ns, entry.name)
-                if oldest is None or order < oldest[0]:
-                    oldest = (order, receipt, saved)
-        return oldest
+                if ack not in oldest or order < oldest[ack][0]:
+                    oldest[ack] = (order, receipt, saved)
+        return oldest.get(False), oldest.get(True)
 
     def _saved_members(self, saved):
         """Replay the exact persisted batch even when it left both scan windows."""
@@ -422,22 +427,12 @@ class Shipper:
             members.append((path, info))
         return members
 
-    def _send_small(self, order, queue, deadline, segmented):
-        """One durable batch at a time. A lost reply must retry exactly its original membership."""
-        receipt = self.state / "batch.json"
-        saved = json.loads(receipt.read_bytes()) if receipt.exists() else None
+    def _send_small(self, order, queue, deadline, segmented, *, retry=None):
+        """Use the original key and ordered members for every retry."""
+        receipt, saved = retry if retry else (self.state / "batch.json", None)
         ready, payload, seen = {}, bytearray(), set()
         hour = None
-        members = self._saved_members(saved) if saved else order
-        if saved:
-            if saved["ack"] is not False:
-                raise BatchMismatch("Unexpected delivery state")
-            if any(path in self._blocked for path, _ in members):
-                return
-            if len(self._checked(members)) != len(members):
-                # Never retry only part of a lost acknowledgement.
-                return
-        for path, info in members:
+        for path, info in order:
             filename, stamp, _ = LIVE.fullmatch(path.name).groups()
             endpoint = path.parent.parent.name
             if not saved:
@@ -465,6 +460,8 @@ class Shipper:
             ready[path] = info
             seen.add((endpoint, filename))
             payload.extend(data)
+        if not self.running:
+            return
         if not saved:
             if not ready:
                 return
@@ -565,20 +562,49 @@ class Shipper:
         if ready:
             self._cleanup(ready, queue)
 
-    def _deliver(self, queue, errors):
-        deadline = time.monotonic() + 2
-        receipt = self.state / "batch.json"
-        replay = receipt.exists()
+    def _retry_batch(self, retry, queue, errors):
+        """Return False when a local block leaves the upload slot available."""
+        _, receipt, saved = retry
+        try:
+            members = self._saved_members(saved)
+            if (not any(path in self._blocked for path, _ in members)
+                    and len(self._checked(members)) == len(members)):
+                self._send_small(members, queue, None, None, retry=(receipt, saved))
+                return True
+        except DeliveryError as exc:
+            self._backoff(exc)
+            return True  # Destination failure applies to every batch.
+        except BatchMismatch:
+            errors.add("batch_held")
+            self._park(receipt, "held")
+            return False
+        except (OSError, subprocess.SubprocessError):
+            errors.add("spool_check_failed")
+        except (ImportError, ValueError, OverflowError, RecursionError):
+            errors.add("batch_delivery_failed")
+        if receipt.exists():
+            os.utime(receipt, follow_symlinks=False)  # Give the next retry a turn.
+        return False
+
+    def _deliver(self, queue, errors, retry):
+        if retry and self._retry_batch(retry, queue, errors):
+            return
+        if not self.running:
+            return
         small, large, empty = queue.candidates(self._oldest_first, self._large_first)
-        if not replay:
-            verified = self._checked(small + large + empty)
-            small = [item for item in small if item[0] in verified]
-            large = [item for item in large if item[0] in verified]
-            empty = [item for item in empty if item[0] in verified]
+        verified = self._checked(small + large + empty)
+        # Lease checks have a separate helper timeout. A slow successful
+        # preflight must leave time for at least one eligible delivery.
+        if not self.running or time.monotonic() < self._deadline:
+            return
+        deadline = time.monotonic() + 2
+        small = [item for item in small if item[0] in verified]
+        large = [item for item in large if item[0] in verified]
+        empty = [item for item in empty if item[0] in verified]
         # A slow but successful PUT may exhaust the entire work interval.
         # Reserve alternate first slots for large files. Alternate small
         # hours independently, only when the small batch gets a turn.
-        if not replay and large:
+        if large:
             if self._large_first:
                 self._deliver_parts(large[:1], queue, deadline)
                 large = large[1:]
@@ -586,24 +612,18 @@ class Shipper:
         if not self.running or time.monotonic() < self._deadline:
             return
         segmented = []
-        if replay or (small and time.monotonic() < deadline):
-            if not replay:
-                self._oldest_first = not self._oldest_first
+        if small and time.monotonic() < deadline:
+            self._oldest_first = not self._oldest_first
             try:
                 self._send_small(small, queue, deadline, segmented)
             except DeliveryError as exc:
                 self._backoff(exc)
                 return
-            except BatchMismatch:
-                errors.add("batch_held")
-                self._park(receipt, "held")
-                return
             except (OSError, subprocess.SubprocessError):
                 errors.add("spool_check_failed")
             except (ImportError, ValueError, OverflowError, RecursionError):
-                errors.add("source_changed" if receipt.exists() else "batch_delivery_failed")
-        if not replay:
-            self._deliver_parts(segmented + large + empty, queue, deadline)
+                errors.add("batch_delivery_failed")
+        self._deliver_parts(segmented + large + empty, queue, deadline)
 
     def tick(self) -> dict:
         """Run one bounded work pass. The caller owns the process lock."""
@@ -615,7 +635,7 @@ class Shipper:
         excluded = {str(p) for p in self._blocked}
         select = self.client is not None and self.running and started >= self._deadline
         try:
-            cleanup = self._pending_cleanup(excluded, errors)
+            retry, cleanup = self._pending_batches(excluded, errors)
             queue = _Queue(select, excluded, {str(p) for p in self._resume})
             inventory = {} if self._cutover is None else None
             active = self._scan(errors, queue, inventory)
@@ -630,7 +650,7 @@ class Shipper:
             errors.add("unconfigured")
         elif select and self.running and "spool_scan_failed" not in errors:
             try:
-                self._deliver(queue, errors)
+                self._deliver(queue, errors, retry)
             except (OSError, ValueError, subprocess.SubprocessError):
                 errors.add("spool_check_failed")
             if cleanup and self.running:

@@ -59,7 +59,7 @@ events when filtering by event time.
 | Rotation | Events sampled | Median lag | Oldest event | Sealed files | ACKed objects | Drain time | Origins/s |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 15 s | 16 | 7.605 s | 15.129 s | 280 | 40 | 49.118 s | 141.4 |
-| 120 s | 121 | 60.358 s | 120.552 s | 35 | 5 | 5.711 s | 1,216.2 |
+| 120 s | 121 | 60.269 s | 120.398 s | 35 | 5 | 5.711 s | 1,216.2 |
 
 For each interval, a real shipper took one fresh runtime event roughly every
 second until its first acknowledged PUT. Lag measures each append through that

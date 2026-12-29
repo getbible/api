@@ -72,7 +72,7 @@ arguments, endpoint URLs and the Compose environment.
 | `GETBIBLE_RUSTFS_CA_FILE` | Optional mounted PEM trust bundle for private TLS |
 | `GETBIBLE_RUSTFS_ALLOW_HTTP` | Default `false`. Keep disabled in production |
 | `GETBIBLE_RUSTFS_ROTATE_MIB` | Default 8, range 1–256 |
-| `GETBIBLE_RUSTFS_ROTATE_SECONDS` | Default 15, range 1–3600 |
+| `GETBIBLE_RUSTFS_ROTATE_SECONDS` | Default 15, range 1–3600. See [rotation measurements](benchmark-rustfs.md) |
 | `GETBIBLE_RUSTFS_SPOOL_ALERT_GIB` | Alert threshold, default 1 GiB |
 | `GETBIBLE_RUSTFS_BACKFILL_MIB_PER_SECOND` | Historical job pacing budget, default 4, range 1–256 |
 
@@ -108,7 +108,11 @@ An unconfigured or inaccessible bucket leaves data on disk. Check
 the queue grows. A `batch_held` error means a source changed while a PUT
 was unresolved. The job isolates the batch, retains its manifest and files
 for investigation, and continues with unrelated logs. Never clean the queue
-by hand. A failed removal after acknowledgement moves the receipt to
+by hand. A retry blocked by an open writer keeps the original ordered
+members and object key in a separate receipt. Unrelated closed files keep
+moving while local checks retry. A destination error still backs off the
+whole uploader. The delivery budget starts after lease verification.
+A failed removal after acknowledgement moves the receipt to
 `batch-*.cleanup`. The shipper retries one acknowledged group per pass
 without uploading its members again. Other domains can continue uploading.
 Keep log and state mounts together through upgrades and restores.
