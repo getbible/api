@@ -16,7 +16,9 @@ The private test runs for same-repository pull requests and manual dispatches.
 External fork and Dependabot runs do not receive the private inputs. Make the
 six Actions secrets from [octoleo/git-user](https://github.com/octoleo/git-user#inputs)
 available to the test repository. Use a dedicated automation identity with
-read access to the five input repositories.
+read access to the five input repositories. Paste the original multiline
+exports into the repository secrets, including the key headers, blank lines
+and footers. The workflow passes them directly to the action.
 
 | Action input | Actions secret |
 | --- | --- |
@@ -60,7 +62,8 @@ Shared-runner timings are diagnostic.
 
 The job keeps a separate copy of the stopped fixture state and logs while
 upgrading the disposable working volumes in place. The original filesystem
-identities allow matching 3.x ingestion offsets. When the previous image runs the telemetry collector, the test waits for
+identities allow matching 3.x ingestion offsets. When the previous image
+runs the telemetry collector, the test waits for
 all measured requests to appear in SQLite. When the previous image already
 ships logs, it retains the queue for delivery and seeds a separate legacy
 database before the first boot. Both cases include an unread archive record.
