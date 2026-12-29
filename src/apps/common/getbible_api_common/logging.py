@@ -40,6 +40,10 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+class ShortWriteError(OSError):
+    """A runtime log append stopped before the record terminator."""
+
+
 class AppendHandler(logging.Handler):
     """One append per event. Idle workers never hold rotated segments open."""
 
@@ -50,14 +54,16 @@ class AppendHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            data = (self.format(record) + "\n").encode("utf-8", "backslashreplace")
+            # A leading tab is valid JSON whitespace and never occurs literally
+            # inside our compact JSON. It lets the shipper find a fresh record
+            # even when a previous worker left an unterminated prefix.
+            data = f"\t{self.format(record)}\n".encode("utf-8", "backslashreplace")
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o640)
             try:
-                while data:
-                    written = os.write(fd, data)
-                    if written <= 0:
-                        raise OSError("No progress appending a log record")
-                    data = data[written:]
+                # O_APPEND protects just one write. Retrying a suffix can
+                # corrupt the next worker's record or expose part of a secret.
+                if os.write(fd, data) != len(data):
+                    raise ShortWriteError
             finally:
                 os.close(fd)
         except Exception as exc:

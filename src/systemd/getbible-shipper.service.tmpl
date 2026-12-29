@@ -6,7 +6,8 @@ OnFailure=getbible-alert@%n.service
 
 [Service]
 Type=exec
-User=root
+# Use the system manager default. Explicit User=root can lose CAP_SETUID
+# on systemd 257 with seccomp, preventing cross-owner read leases.
 UMask=0077
 Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 Environment=GB_TELEGRAM_CONF={{RUN}}/telegram.conf

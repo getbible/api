@@ -608,7 +608,7 @@ mcp_protocol >/dev/null
 
 # A version change must leave operator-owned unshipped history intact.
 container install -d -m 0750 /var/log/getbible/query.example.test/archive
-container sh -ec 'echo legacy-raw > /var/log/getbible/query.example.test/archive/access.log-old.spool'
+container sh -ec 'echo legacy-raw > /var/log/getbible/query.example.test/archive/access.log-20240906-120102-1725624062000000000.spool'
 compose down --timeout 120
 export GETBIBLE_IMAGE_TAG="acceptance-$PROJECT-upgraded"
 compose up -d --wait --wait-timeout 240
@@ -637,7 +637,7 @@ tr "\0" "\n" < "/proc/$process/environ" | grep -Fx "GETBIBLE_CI_IMAGE_RELEASE=$1
 mcp_protocol > "$TEST_ROOT/mcp-upgraded-call.json"
 mcp_service_checks
 mcp_log_check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["request_id"])' "$TEST_ROOT/mcp-upgraded-call.json")" discover_apis
-container grep -qx legacy-raw /var/log/getbible/query.example.test/archive/access.log-old.spool
+container grep -qx legacy-raw /var/log/getbible/query.example.test/archive/access.log-20240906-120102-1725624062000000000.spool
 for label in v2 v3; do
     request query.example.test "/$label/test/Ge1:1" --fail -H "Authorization: Bearer $TOKEN" \
         | python3 -c 'import json,sys; assert "test_1_1" in json.load(sys.stdin)'

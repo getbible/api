@@ -121,15 +121,56 @@ def _number(text: str) -> float | str:
     return value if math.isfinite(value) else text
 
 
+def _parse(raw: bytes, event: dict) -> Any:
+    try:
+        return json.loads(raw, parse_constant=str, parse_float=_number)
+    except UnicodeDecodeError:
+        # nginx JSON escaping preserves non-UTF-8 bytes in request headers.
+        record = json.loads(raw.decode("utf-8", "replace"), parse_constant=str, parse_float=_number)
+        event["encoding_error"] = "invalid_utf8"
+        return record
+
+
+_APP_START = b'\t{"time":"'
+
+
+def _runtime_record(raw: bytes, event: dict) -> Any:
+    try:
+        return _parse(raw, event)
+    except json.JSONDecodeError:
+        # Only recover a torn AppendHandler frame. Valid old JSON (including
+        # tabs) is parsed above, and unrelated diagnostic text stays intact.
+        first = raw.find(b"\t", 1)
+        if not raw.startswith(_APP_START[:first if first >= 0 else len(raw)]):
+            raise
+        start = raw.rfind(b"\t")
+        if start > 0 and raw.startswith(_APP_START, start):
+            try:
+                record = _parse(raw[start:], event)
+            except json.JSONDecodeError:
+                if raw.endswith(b"\n"):
+                    raise
+            else:
+                event["incomplete_appends"] = raw.count(b"\t", 0, start)
+                event["offset"] += start
+                return record
+        if raw.endswith(b"\n") or not raw.startswith(_APP_START[:len(raw) - start], start):
+            raise
+        # A rotated file can end in a fragment. Never archive its contents
+        # as free text because redaction cannot rely on complete fields.
+        event["incomplete_appends"] = raw.count(b"\t")
+        return {"event": "incomplete_append"}
+
+
 def event_line(endpoint: str, source: str, filename: str, offset: int, raw: bytes) -> bytes:
     """The same envelope is used for current and imported producer logs."""
+    event = {"schema": 1, "endpoint": endpoint, "source": source, "file": filename, "offset": offset}
     try:
-        record = json.loads(raw, parse_constant=str, parse_float=_number)
+        record = _runtime_record(raw, event) if source == "runtime" and raw.startswith(b"\t") else _parse(raw, event)
         if not isinstance(record, dict):
             raise ValueError("Not a structured log")
         record = redact(record)
     except (ValueError, UnicodeError, RecursionError):
         record = {"event": "unstructured_log", "message": _scrub(raw.rstrip(b"\r\n").decode("utf-8", "backslashreplace"))}
-    event = {"schema": 1, "endpoint": endpoint, "source": source, "file": filename,
-             "offset": offset, "record": record}
+    event["record"] = record
     return (json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n").encode("ascii")

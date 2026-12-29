@@ -18,13 +18,14 @@ import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src/apps/telemetry"))
 sys.path.insert(0, str(ROOT / "src/apps/common"))
 from getbible_api_common.logging import configure_logging
 from getbible_telemetry.redaction import event_line, redact
 from getbible_telemetry.rustfs import RustFS, DeliveryError
 from getbible_telemetry.shipper import Shipper
-from getbible_telemetry.spools import inspect_spool, LIVE
+from getbible_telemetry.spools import inspect_spool, inspect_spools, LIVE
 
 
 class Bucket(BaseHTTPRequestHandler):
@@ -258,7 +259,7 @@ class ShippingTest(unittest.TestCase):
         self.assertEqual(status,json.loads((self.state/"status.json").read_text()))
 
     def test_cutover_is_one_off_and_backfill_never_blocks_live_uploads(self):
-        previous = self.create(self.archive/"v2.log-2024.spool",record(0))
+        previous = self.create(self.archive/"v2.log-20240906-120102-1725624062000000000.spool",record(0))
         self.create()
         status = self.make().tick()
         self.assertEqual(2,status["legacy_files"])
@@ -283,7 +284,7 @@ class ShippingTest(unittest.TestCase):
         self.assertEqual(record(1),next(self.archive.iterdir()).read_bytes())
 
     def test_cutover_retries_initial_snapshot_before_rotating_any_source(self):
-        path = self.create(self.archive / "access.log-old.spool", record(0))
+        path = self.create(self.archive / "access.log-20240906-120102-1725624062000000000.spool", record(0))
         self.create()
         ship = self.make()
         with patch("getbible_telemetry.shipper._snapshot", side_effect=OSError("disk full")):
@@ -333,18 +334,16 @@ class ShippingTest(unittest.TestCase):
     def test_acknowledged_group_resumes_cleanup_without_another_upload(self):
         self.create()
         self.create(self.app.parent / "v3.log", record(2))
-        removes = 0
-
-        def interrupt(path, info, *, remove=False):
-            nonlocal removes
+        def interrupt(members, *, remove=False):
             if remove:
-                removes += 1
-                if removes == 2:
-                    raise OSError("interrupted")
-            return inspect_spool(path, info, remove=remove)
+                # The helper removed the first member but did not return a reply.
+                self.assertEqual(inspect_spools(members[:1], remove=True)[0].reason, "ok")
+                raise OSError("interrupted")
+            return inspect_spools(members)
 
-        with patch("getbible_telemetry.shipper.inspect_spool", side_effect=interrupt):
-            self.assertEqual(1, self.make().tick()["pending_files"])
+        with patch("getbible_telemetry.shipper.inspect_spools", side_effect=interrupt):
+            self.assertIn("source_changed", self.make().tick()["errors"])
+        self.assertEqual(1, len(list(self.archive.iterdir())))
         with patch.object(self.sink, "put_once") as put:
             self.assertEqual(0, self.make().tick()["pending_files"])
             put.assert_not_called()
@@ -352,7 +351,12 @@ class ShippingTest(unittest.TestCase):
 
     def test_failed_scan_does_not_forget_an_acknowledged_batch(self):
         self.create()
-        with patch("getbible_telemetry.shipper.inspect_spool", side_effect=["ok", OSError("interrupted")]):
+        def interrupt(members, *, remove=False):
+            if remove:
+                raise OSError("interrupted")
+            return inspect_spools(members)
+
+        with patch("getbible_telemetry.shipper.inspect_spools", side_effect=interrupt):
             self.assertEqual(1, self.make().tick()["pending_files"])
         ship = self.make()
         with patch.object(ship, "_scan", side_effect=OSError("read failed")):
@@ -443,19 +447,112 @@ class ShippingTest(unittest.TestCase):
                 logger.info("resumed")
                 self.assertEqual("resumed", json.loads(self.app.read_text().splitlines()[-1])["message"])
 
-    def test_short_writes_are_finished_and_rotation_never_pins_descriptor(self):
+    def reader(self):
+        import duckdb
+        from tools.query import register
+
+        db = duckdb.connect()
+        self.addCleanup(db.close)
+        paths = []
+        for key, data in self.sink.objects.items():
+            if key.endswith(".parquet"):
+                path = self.root / key
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                paths.append(str(path))
+        register(db, *paths)
+        return db
+
+    def test_invalid_utf8_live_and_archived_access_count_one_rate_limited_origin(self):
+        from getbible_telemetry.backfill import Backfill
+
+        raw = (b'{"request_id":"limited","time":1700000000,"status":429,"user_agent":"Joz\xe9/0.1",'
+               b'"query":"q=search&%74oken=private-value"}\n')
+        self.create(self.archive / "access.log-20240906-120102-1725624062000000000.spool", raw)
+        self.create(self.archive / ("access.log-rustfs-20240906T120102Z-" + "a"*32 + ".spool"), raw)
+        self.sink.s3 = Mock()
+        self.sink.s3.meta.endpoint_url = "https://store.example.test"
+        self.sink.bucket = "archive"
+        self.make().tick()
+        Backfill(self.sink, self.logs, self.state, 128).run()
+        db = self.reader()
+        events = db.execute("SELECT object_key, envelope FROM events WHERE origin_candidate").fetchall()
+        self.assertEqual(["backfill", "live"], sorted(key.split("/")[0] for key, _ in events))
+        for _, text in events:
+            self.assertNotIn("private-value", text)
+            event = json.loads(text)
+            self.assertEqual("invalid_utf8", event["encoding_error"])
+            self.assertEqual("q=search&token=[REDACTED]", event["record"]["query"])
+        self.assertEqual([("limited", 1700000000, "Joz\ufffd/0.1")], db.execute(
+            "SELECT request_id, epoch(event_time), user_agent FROM origins WHERE status=429").fetchall())
+
+    def test_short_append_is_accounted_for_and_rotation_never_pins_descriptor(self):
         logger = configure_logging("test.short", "INFO", str(self.app))
         write = os.write
         def short(fd, data):
-            return write(fd, data[:12])
+            return write(fd, data[:-3])
 
-        with patch("os.write", side_effect=short):
-            logger.info("complete", extra={"request_id":"one"})
-        self.assertEqual("one", json.loads(self.app.read_text())["request_id"])
+        with patch("os.write", side_effect=short) as append, patch("sys.stderr", new_callable=StringIO) as stderr:
+            logger.info("private-fragment", extra={"request_id":"one"})
+        self.assertEqual(1, append.call_count)
+        self.assertIn("log append failed (ShortWriteError)", stderr.getvalue())
+        self.assertNotIn("private-fragment", stderr.getvalue())
         os.utime(self.app, (time.time()-10, time.time()-10))
         self.assertEqual(1, self.make().tick()["uploaded_files"])
-        logger.info("complete", extra={"request_id":"two"})
+        torn, = self.records()
+        self.assertEqual({"event": "incomplete_append"}, torn["record"])
+        self.assertEqual(1, torn["incomplete_appends"])
+        with patch("os.write", wraps=write) as append:
+            logger.info("complete", extra={"request_id":"two"})
+        self.assertEqual(1, append.call_count)
         self.assertEqual("two", json.loads(self.app.read_text())["request_id"])
+
+    def test_short_write_does_not_corrupt_another_worker(self):
+        a = configure_logging("test.a", "INFO", str(self.app))
+        b = configure_logging("test.b", "INFO", str(self.app))
+        write = os.write
+
+        def interleave(fd, data):
+            if append.call_count == 1:
+                size = write(fd, data[:12])
+                b.info("request", extra={"event": "request", "request_id": "B", "operation": "query"})
+                return size
+            return write(fd, data)
+
+        with patch("os.write", side_effect=interleave) as append, patch("sys.stderr", new_callable=StringIO) as stderr:
+            a.info("request", extra={"event": "request", "request_id": "A"})
+        self.assertEqual(2, append.call_count)
+        self.assertEqual(1, stderr.getvalue().count("log append failed"))
+        os.utime(self.app, (time.time()-10, time.time()-10))
+        self.create(self.archive / ("access.log-rustfs-20240906T120102Z-" + "b"*32 + ".spool"),
+                    b'{"request_id":"B","status":200}\n')
+        ship = self.make()
+        ship.tick()
+        self.assertEqual(0, ship.tick()["pending_files"])
+        db = self.reader()
+        self.assertEqual([("B", "query")], db.execute("SELECT request_id, operation FROM origins").fetchall())
+        recovered, = db.execute("SELECT envelope FROM events WHERE source='runtime'").fetchall()
+        event = json.loads(recovered[0])
+        self.assertEqual((12, 1), (event["offset"], event["incomplete_appends"]))
+
+    def test_last_complete_record_survives_multiple_torn_prefixes(self):
+        fragments = b'\t{"time":"t","query":"private-fragment\t{"t'
+        # Simulate a cut in the final newline only. The JSON is still intact.
+        final = b'\t{"time":"t","request_id":"last","query":"token=private-value"}'
+        data = event_line("api", "runtime", "v2.log", 8, fragments + final)
+        self.assertNotIn(b"private", data)
+        event = json.loads(data)
+        self.assertEqual("last", event["record"]["request_id"])
+        self.assertEqual((8 + len(fragments), 2), (event["offset"], event["incomplete_appends"]))
+
+    def test_tabs_in_older_records_and_diagnostic_text_are_not_framing(self):
+        raw = b'\t{"time":"old","nested":\t{"time":"child"}}\n'
+        self.assertEqual(json.loads(raw), json.loads(event_line("api", "runtime", "v2.log", 0, raw))["record"])
+        for source in ("runtime", "diagnostic", "edge"):
+            text = b'\twarning\t{"time":"example"}'
+            event = json.loads(event_line("api", source, "error.log", 0, text))
+            self.assertNotIn("incomplete_appends", event)
+            self.assertEqual({"event":"unstructured_log", "message": text.decode()}, event["record"])
 
     def test_size_rotation_multiple_acknowledged_parts_and_no_prefix_loss(self):
         text = (json.dumps({"record":"a"*5000})+"\n").encode()*530

@@ -58,6 +58,54 @@ class ServiceAlertsTest(unittest.TestCase):
         self.assertEqual(monitor._load("journal")["cursor"], "0")
         self.assertEqual(json.loads((monitor.app / "journal.log").read_text())["message"], "A" * 10)
 
+    def test_failed_journal_keeps_position_and_reports_collection_separately(self):
+        monitor = Monitor(self.root, self.root / "logs")
+        executable = self.root / "journalctl"
+        executable.write_text("#!/bin/sh\nexit 1\n")
+        executable.chmod(0o700)
+        for n in range(1, 4):
+            monitor.collect_journal(str(executable))
+            monitor.next_sample = float("inf")
+            status = {"healthy": True, "errors": []}
+            monitor(status)
+            self.assertTrue(status["delivery_healthy"])
+            self.assertFalse(status["healthy"])
+            self.assertEqual(status["errors"], ["journal_collection_failed"])
+            self.assertEqual(status["journal"]["failures"], n)
+            self.assertFalse((self.root / "journal.json").exists())
+
+        previous = dict(cursor="saved", stamp=1)
+        (self.root / "journal.json").write_text(json.dumps(previous))
+        monitor.collect_journal(str(executable))
+        self.assertEqual(monitor._load("journal"), previous)
+
+        def script(cursors, code):
+            lines = [json.dumps({"__CURSOR": c, "MESSAGE": c}) for c in cursors]
+            executable.write_text("#!/bin/sh\ncat <<'END'\n" + "\n".join(lines) + "\nEND\nexit " + str(code) + "\n")
+            monitor.collect_journal(str(executable))
+
+        script(["saved", "next"], 1)
+        self.assertFalse(monitor.journal_state["healthy"])
+        self.assertEqual(monitor._load("journal"), previous)
+        script(["next"], 0)
+        self.assertEqual(monitor.journal_state["error"], "journal_cursor_gap")
+        self.assertEqual(monitor._load("journal"), previous)
+        script(["saved", "next"], 0)
+        self.assertTrue(monitor.journal_state["healthy"])
+        self.assertEqual(monitor.journal_state["records"], 1)
+        self.assertEqual(monitor._load("journal")["cursor"], "next")
+        self.assertEqual(json.loads((monitor.app / "journal.log").read_text())["message"], "next")
+
+    def test_busy_uploader_cannot_hide_overdue_queue_or_journal_failure(self):
+        monitor = Monitor(self.root, self.root / "logs")
+        state = {"budgeted_spool_bytes": 12, "oldest_pending_age_seconds": 401,
+                 "problems": {"journal": "journal_collection_failed"}}
+        with patch.object(monitor, "_notify") as notify:
+            for now in (500, 561):
+                monitor.health({}, dict(state, heartbeat=now, last_success=now), now=now)
+        self.assertEqual({c.args[1] for c in notify.call_args_list}, {
+            "getBible capacity: rustfs_oldest", "getBible capacity: journal_collection"})
+
     def image_fixture(self):
         root = self.root / "var"
         self.incidents = ServiceIncidents(root / "shipper/service-alerts")

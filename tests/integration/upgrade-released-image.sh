@@ -24,7 +24,7 @@ phase, prior, rustfs, schema = sys.argv[1:]
 root = Path("/var/lib/getbible")
 db = root / "telemetry/traffic.sqlite3"
 snapshot = root / "state/upgrade-traffic.json"
-archive = Path("/var/log/getbible/static.example.test/archive/access.log-old.spool")
+archive = Path("/var/log/getbible/static.example.test/archive/access.log-20240906-120102-1725624062000000000.spool")
 if phase == "seed":
     import sqlite3
     db.parent.mkdir()

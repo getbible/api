@@ -1,0 +1,302 @@
+"""Live recovery, bounded queue discovery and rotation-hour partition tests."""
+
+from collections import Counter
+import errno
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src/apps/telemetry"))
+from getbible_telemetry.rustfs import DeliveryError
+from getbible_telemetry.shipper import Shipper
+from getbible_telemetry.spools import inspect_spools
+
+
+class Destination:
+    prefix = "logs/test"
+
+    def __init__(self):
+        self.clock = 10.0
+        self.delay = 0
+        self.lost_reply = False
+        self.objects = {}
+        self.calls = []
+
+    def put_once(self, key, data):
+        self.calls.append(key)
+        self.clock += self.delay
+        if self.objects.setdefault(key, data) != data:
+            raise AssertionError("Changed payload on retry")
+        if self.lost_reply:
+            raise DeliveryError("put_failed")
+        return key
+
+    def ids(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        return [identity for body in self.objects.values()
+                for identity in pq.ParquetFile(pa.BufferReader(body)).read(columns=["request_id"])[0].to_pylist()]
+
+
+def record(identity):
+    return json.dumps({"request_id": identity, "status": 200, "time": 1700000000}).encode() + b"\n"
+
+
+def segment(logs, index, stamp, modified, data):
+    folder = logs / f"domain{index}.example.test" / "archive"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"access.log-rustfs-{stamp}-{index:032x}.spool"
+    path.write_bytes(data)
+    os.utime(path, (modified, modified))
+    return path
+
+
+def multi_day_trial():
+    """Run in a separate process so Linux reports this worker's high-water mark."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    pq.write_table(pa.table({"warm": [1]}), pa.BufferOutputStream(), compression="zstd")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        logs, state = root / "logs", root / "state"
+        # Two days, 13 producers and a 15-second interval. Empty transport
+        # files isolate queue metadata from disk capacity and network speed.
+        count = 13 * 2 * 5760
+        then = int(time.time()) - 2 * 86400
+        for domain in range(13):
+            folder = logs / f"domain{domain}.example.test" / "archive"
+            folder.mkdir(parents=True)
+            for interval in range(2 * 5760):
+                epoch = then + interval * 15
+                stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(epoch))
+                name = f"access.log-rustfs-{stamp}-{domain * 11520 + interval:032x}.spool"
+                path = os.path.join(folder, name)
+                with open(path, "xb") as stream:
+                    if not domain and not interval:
+                        stream.write(record("old"))
+                        stream.flush()
+                        os.utime(stream.fileno(), (epoch, epoch))
+
+        app = logs / "domain0.example.test/app/v2.log"
+        app.parent.mkdir()
+        app.write_bytes(record("recent"))
+        os.utime(app, (then + 100, then + 100))
+        sink = Destination()
+        sink.delay = 2.2
+        with patch("getbible_telemetry.shipper.time.monotonic", side_effect=lambda: sink.clock):
+            initial = Shipper(None, logs, state).tick()
+            sink.lost_reply = True
+            lost = Shipper(sink, logs, state).tick()
+            app.write_bytes(record("during-restart"))
+            os.utime(app, (then + 200, then + 200))
+            sink.lost_reply = False
+            worker = Shipper(sink, logs, state)
+            replay = worker.tick()
+            for _ in range(2):
+                final = worker.tick()
+        peak = next(int(line.split()[1]) for line in Path("/proc/self/status").read_text().splitlines()
+                    if line.startswith("VmHWM:"))
+        print(json.dumps({"peak_kib": peak, "count": count, "initial": initial, "lost": lost,
+                          "replay": replay, "final": final, "ids": sink.ids(), "calls": sink.calls}))
+
+
+class ShipperQueueTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.logs = Path(temp.name) / "logs"
+        self.state = Path(temp.name) / "shipper"
+        self.sink = Destination()
+
+    def shipper(self):
+        return Shipper(self.sink, self.logs, self.state)
+
+    def test_multi_day_real_directory_with_arrow_and_restart(self):
+        result = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-c", "from tests.python.test_shipper_queue import multi_day_trial; multi_day_trial()"],
+            cwd=ROOT, env=dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1"), timeout=240))
+        self.assertLess(result["peak_kib"], 384 * 1024)
+        self.assertEqual(result["count"], 149760)
+        self.assertEqual(result["initial"]["rotated"], 1)
+        self.assertEqual(result["initial"]["pending_files"], 149761)
+        self.assertEqual(result["initial"]["pending_bytes"], len(record("old")) + len(record("recent")))
+        self.assertIn("put_failed", result["lost"]["errors"])
+        self.assertEqual(result["replay"]["rotated"], 1)
+        self.assertEqual(result["calls"][0], result["calls"][1])
+        self.assertCountEqual(result["ids"], ["old", "recent", "during-restart"])
+        self.assertEqual(result["final"]["pending_files"], 149759)
+        self.assertEqual(result["final"]["pending_bytes"], 0)
+
+    def test_thirteen_producers_use_one_preflight_and_one_acknowledged_cleanup(self):
+        for index in range(13):
+            payload = b"".join(record(str(index * 14 + row)) for row in range(14))
+            segment(self.logs, index, "20261102T120000Z", 100 + index, payload)
+        calls = []
+        run = subprocess.run
+
+        def observe(*args, **kwargs):
+            items = json.loads(kwargs["input"])
+            self.assertEqual(len(items), 13)
+            self.assertEqual(kwargs["timeout"], 5)
+            cleanup = bool(calls)
+            self.assertTrue(all(item["remove"] == cleanup for item in items))
+            if cleanup:
+                receipt = json.loads((self.state / "batch.json").read_text())
+                self.assertTrue(receipt["ack"])
+                self.assertEqual(len(receipt["files"]), len(items))
+            calls.append(cleanup)
+            return run(*args, **kwargs)
+
+        with patch("getbible_telemetry.spools.subprocess.run", side_effect=observe):
+            status = self.shipper().tick()
+        self.assertEqual(calls, [False, True])
+        self.assertEqual(status["pending_files"], 0)
+        self.assertEqual(len(self.sink.calls), 1)
+        self.assertCountEqual(self.sink.ids(), map(str, range(182)))
+
+    def test_partial_preflight_reports_only_safe_totals_and_retries_failed_files(self):
+        for index in range(4):
+            path = segment(self.logs, index, "20261102T120000Z", 100 + index, record(str(index)))
+            if index == 2:
+                path.rename(path.with_name(path.name.replace("access.log", "v2.log")))
+        run = subprocess.run
+
+        def deny(*args, **kwargs):
+            result = run(*args, **kwargs)
+            if not json.loads(kwargs["input"])[0]["remove"]:
+                replies = json.loads(result.stdout)
+                for answer in replies:
+                    path = answer["path"]
+                    if "domain3." in path:
+                        continue
+                    runtime = "v2.log" in path
+                    del answer["closed"]
+                    answer.update(reason="permission_denied", operation="lease" if runtime else "set_owner",
+                                  errno=errno.EACCES if runtime else errno.EPERM, error="private value")
+                result.stdout = json.dumps(replies)
+            return result
+
+        with patch("getbible_telemetry.spools.subprocess.run", side_effect=deny):
+            status = self.shipper().tick()
+        self.assertCountEqual(status["spool_failures"], [
+            dict(producer="edge", operation="set_owner", errno=errno.EPERM, count=2),
+            dict(producer="runtime", operation="lease", errno=errno.EACCES, count=1)])
+        self.assertNotIn("private value", str(status))
+        self.assertNotIn("example.test", str(status))
+        self.assertCountEqual(status["errors"], ["permission_denied_lease", "permission_denied_set_owner"])
+        self.assertEqual(self.sink.ids(), ["3"])
+        self.assertEqual(self.shipper().tick()["pending_files"], 0)
+        self.assertCountEqual(self.sink.ids(), ["0", "1", "2", "3"])
+
+    def test_held_writer_at_cleanup_retains_only_affected_member_without_second_put(self):
+        held = segment(self.logs, 0, "20261102T120000Z", 100, record("held"))
+        released = segment(self.logs, 1, "20261102T120000Z", 101, record("closed"))
+        put = self.sink.put_once
+        writers = []
+
+        def reopen(key, payload):
+            put(key, payload)
+            writers.append(held.open("ab"))
+
+        try:
+            with patch.object(self.sink, "put_once", side_effect=reopen):
+                status = self.shipper().tick()
+            self.assertEqual(status["pending_files"], 1)
+            self.assertTrue(held.exists())
+            self.assertFalse(released.exists())
+            self.assertTrue(json.loads((self.state / "batch.json").read_text())["ack"])
+            self.assertEqual(status["spool_failures"][0]["operation"], "lease")
+        finally:
+            for writer in writers:
+                writer.close()
+        self.assertEqual(self.shipper().tick()["pending_files"], 0)
+        self.assertFalse(held.exists())
+        self.assertEqual(len(self.sink.calls), 1)
+        self.assertCountEqual(self.sink.ids(), ["held", "closed"])
+
+    def test_helper_limits_and_untrusted_result_never_admit_a_prefix(self):
+        path = segment(self.logs, 0, "20261102T120000Z", 100, record("held"))
+        member = (path, path.stat())
+        with patch("getbible_telemetry.spools.subprocess.run") as run:
+            for items in ([member] * 33, [(Path("x" * 262144), member[1])]):
+                with self.assertRaises(ValueError):
+                    inspect_spools(items)
+            run.assert_not_called()
+            ok = dict(path=str(path), identity=f"{member[1].st_dev}:{member[1].st_ino}", closed=True, removed=False)
+            for answers in ([ok], [ok, dict(ok, identity="wrong")], [ok, dict(ok, path="other")],
+                            [ok, dict(ok, removed=True)], [ok, dict(ok, reason="writer_open")]):
+                run.return_value.stdout = json.dumps(answers)
+                self.assertEqual([check.reason for check in inspect_spools([member, member])], ["helper_failed"] * 2)
+
+    def test_small_batches_use_one_utc_hour_even_after_lost_reply(self):
+        for oldest_first in (True, False):
+            with self.subTest(oldest_first=oldest_first):
+                self.sink = Destination()
+                for index, stamp in enumerate(("20261102T235901Z", "20261102T235959Z",
+                                               "20261103T000001Z", "20261103T004259Z")):
+                    segment(self.logs, index, stamp, 100 + index, record(str(index)))
+                worker = self.shipper()
+                worker._oldest_first = oldest_first
+                self.sink.lost_reply = True
+                self.assertEqual(worker.tick()["pending_files"], 4)
+                expected = ["0", "1"] if oldest_first else ["2", "3"]
+                self.assertCountEqual(self.sink.ids(), expected)
+                self.sink.lost_reply = False
+                worker = self.shipper()
+                self.assertEqual(worker.tick()["pending_files"], 2)
+                self.assertEqual(self.sink.calls[0], self.sink.calls[1])
+                self.assertEqual(worker.tick()["pending_files"], 0)
+                self.assertCountEqual(self.sink.ids(), ["0", "1", "2", "3"])
+                hours = [key.split("/")[1:3] for key in self.sink.objects]
+                ordered = [["date=2026-11-02", "hour=23"], ["date=2026-11-03", "hour=00"]]
+                self.assertEqual(hours, ordered if oldest_first else ordered[::-1])
+
+    def test_saved_batch_outside_both_windows_retries_first(self):
+        segment(self.logs, 0, "20261102T120000Z", 100, record("saved"))
+        self.sink.lost_reply = True
+        self.shipper().tick()
+        for index in range(1, 81):
+            segment(self.logs, index, "20261102T120000Z", index + 59, record(str(index)))
+        self.sink.lost_reply = False
+        status = self.shipper().tick()
+        self.assertEqual(self.sink.calls[0], self.sink.calls[1])
+        self.assertEqual(self.sink.ids(), ["saved"])
+        self.assertEqual(status["pending_files"], 80)
+        self.assertEqual(status["oldest_pending"], 60)
+
+    def test_slow_successful_small_writes_cannot_starve_large_spools_or_old_hours(self):
+        then = int(time.time()) - 7200
+        line = record("large")
+        data = line[:-1].ljust(1085435) + b"\n"
+        large = segment(self.logs, 0, "20261102T123456Z", then, data)
+        segment(self.logs, 1, "20261102T134500Z", then + 1, record("old-small"))
+        self.sink.delay = 2.2
+        worker = self.shipper()
+        with patch("getbible_telemetry.shipper.time.monotonic", side_effect=lambda: self.sink.clock):
+            for index in range(8):
+                segment(self.logs, index + 2, "20261103T194201Z", then + 100 + index, record(str(index)))
+                status = worker.tick()
+                self.assertTrue(status["healthy"], status)
+                if index == 0:
+                    self.assertGreaterEqual(status["oldest_pending_age_seconds"], 7200)
+                if index == 1:
+                    self.assertFalse(large.exists())
+                if index == 2:
+                    self.assertIn("old-small", self.sink.ids())
+            for _ in range(2):
+                status = worker.tick()
+        self.assertEqual(status["pending_files"], 0)
+        self.assertIsNone(status["oldest_pending_age_seconds"])
+        self.assertCountEqual(self.sink.ids(), ["large", "old-small", *map(str, range(8))])
+        self.assertTrue(all(n == 1 for n in Counter(self.sink.calls).values()))
+
+
+if __name__ == "__main__":
+    unittest.main()

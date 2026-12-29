@@ -53,6 +53,12 @@ the complete redacted envelope in a UTF-8 column, its logical object key before
 the content digest, the producer filename and original offset or historical
 row ID. Timestamps use UTC microseconds. A missing occurrence time stays null.
 
+`journal_events` keeps one service journal message per `source_id` and
+cursor. It takes `record.cursor` from live messages and strips `journal:`
+from legacy record keys. When both contain the same message the legacy
+entry takes precedence. Query `events` to inspect the original rows.
+Messages without a cursor stay in `events` only.
+
 `origins` counts one request per source ID, domain and request ID across the
 selected files. Its `endpoint` column contains the domain name. Use `version`
 to group versioned endpoints. An absent version can mean a root request, an MCP

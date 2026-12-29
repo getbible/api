@@ -73,7 +73,7 @@ def stream(domain, basename):
         try:
             with path.open() as source:
                 for line in source:
-                    if line.endswith("\n") and line.startswith("{"):
+                    if line.endswith("\n") and line.lstrip().startswith("{"):
                         yield json.loads(line)
         except FileNotFoundError:
             continue
@@ -105,38 +105,95 @@ def mcp_logs(domain, request_id, tool):
         check(edge["auth_state"] == runtime["auth_state"] == "valid", "MCP authentication metadata retained")
 
 
-def spool_lease_check():
-    """Exercise the installed helper as root, with a file owned by another UID."""
+def setuid_caps(process):
+    status = Path(f"/proc/{process}/status").read_text().splitlines()
+    return {line.split(":")[0]: bool(int(line.split()[1], 16) & (1 << 7))
+            for line in status if line.startswith(("CapEff:", "CapPrm:"))}
+
+
+def worker_probe(output):
+    """Run inside a disposable installed unit with its normal sandbox."""
     helper = Path("/opt/getbible/management/current/apps/telemetry/getbible_telemetry/spools.py")
-    with tempfile.TemporaryDirectory(dir=VAR / "shipper") as temp:
+    results = {"setuid": setuid_caps("self")}
+    with tempfile.TemporaryDirectory(dir=LOG) as temp:
         directory = Path(temp) / "archive"
         directory.mkdir()
-        spool = directory / f"access.log-rustfs-20260101T000000Z-{secrets.token_hex(16)}.spool"
-        spool.write_bytes(b"fixture\n")
-        os.chown(spool, pwd.getpwnam("www-data").pw_uid, -1)
-        info = spool.stat()
-        request = json.dumps([{"path": str(spool), "identity": f"{info.st_dev}:{info.st_ino}",
-                               "size": info.st_size, "mtime_ns": info.st_mtime_ns, "remove": True}])
+        for owner, basename in (("www-data", "access"), ("getbible-mcp", "mcp")):
+            spool = directory / f"{basename}.log-rustfs-20260101T000000Z-{secrets.token_hex(16)}.spool"
+            spool.write_bytes(b"fixture\n")
+            os.chown(spool, pwd.getpwnam(owner).pw_uid, -1)
+            info = spool.stat()
+            request = {"path": str(spool), "identity": f"{info.st_dev}:{info.st_ino}",
+                       "size": info.st_size, "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns}
 
-        # Match the worker's effective sandbox, including the writable bind
-        # mount and service account changes used to acquire a producer lease.
-        sandbox = ["systemd-run", "--quiet", "--pipe", "--wait", "--collect",
-                   "-p", "ReadWritePaths=" + str(VAR / "shipper")]
-        for key in ("NoNewPrivileges", "ProtectSystem", "PrivateTmp", "PrivateDevices",
-                    "ProtectKernelTunables", "ProtectKernelModules", "ProtectControlGroups", "RestrictSUIDSGID"):
-            sandbox.extend(["-p", key + "=" + property_of(SHIPPER, key)])
+            def attempt(remove):
+                data = json.dumps([dict(request, remove=remove)])
+                answer, = json.loads(run("/usr/bin/python3", "-IB", helper, input=data))
+                if answer.get("reason"):
+                    return [answer["reason"], answer.get("operation"), answer.get("errno")]
+                return "ok" if answer["removed" if remove else "closed"] else "failed"
 
-        def attempt():
-            answer = json.loads(run(*sandbox, "/usr/bin/python3", "-IB", helper, input=request))[0]
-            if answer.get("errno") and answer.get("reason") != "writer_open":
-                raise AssertionError(f"Cross-owner spool failure at {answer['operation']}, errno {answer['errno']}")
-            return answer
+            with spool.open("ab"):
+                held = attempt(True)
+                assert spool.is_file()
+            closed = attempt(False)
+            removed = attempt(True)
+            results[owner] = dict(held=held, closed=closed, removed=removed, retained=spool.exists())
+    Path(output).write_text(json.dumps(results))
 
-        with spool.open("ab"):
-            result = attempt()
-            check(result.get("reason") == "writer_open" and spool.exists(),
-                  "lease helper retains an acknowledged cross-owner file with an open writer")
-        check(attempt()["removed"] and not spool.exists(), "closed cross-owner fixture can be reclaimed")
+
+def spool_lease_check():
+    """Compare explicit root with the installed service identity in the real units.
+
+    Replace only the command and lifecycle on this disposable host. In
+    particular, never start an actual historical import during the probe.
+    """
+    workers = (SHIPPER, "getbible-backfill.service")
+    assert pid(SHIPPER) > 0 and property_of(workers[1], "ActiveState") == "inactive"
+    live = setuid_caps(pid(SHIPPER))
+    check(all(property_of(unit, "User") == "" for unit in workers), "both workers use default system identity")
+    run("systemctl", "stop", SHIPPER)
+    overrides = []
+    with tempfile.TemporaryDirectory(dir=RUN) as temp:
+        probe = Path(temp) / "probe.py"
+        probe.write_bytes(Path(__file__).read_bytes())
+        try:
+            for unit in workers:
+                folder = Path("/run/systemd/system") / (unit + ".d")
+                folder.mkdir(exist_ok=True)
+                override = folder / "90-getbible-ci.conf"
+                assert not override.exists()
+                overrides.append(override)
+            for explicit in (True, False):
+                for unit, override in zip(workers, overrides):
+                    # The shared log mount is writable by both workers. Keep
+                    # probe output outside every producer and archive tree.
+                    output = LOG / (".probe-" + unit)
+                    assert not output.exists()
+                    override.write_text(
+                        "[Service]\nType=oneshot\nRestart=no\nExecStart=\n"
+                        "Environment=GB_CI_DISPOSABLE_HOST=1\n"
+                        f"ExecStart=/usr/bin/python3 -IB {probe} --worker-probe {output}\n"
+                        + ("User=root\n" if explicit else ""))
+                run("systemctl", "daemon-reload")
+                for unit in workers:
+                    run("systemctl", "start", unit)
+                    output = LOG / (".probe-" + unit)
+                    result = json.loads(output.read_text())
+                    output.unlink()
+                    print("Worker lease probe", unit, "explicit" if explicit else "default", result, flush=True)
+                    if not explicit:
+                        assert result["setuid"] == live == {"CapEff": True, "CapPrm": True}
+                        for user in ("www-data", "getbible-mcp"):
+                            test = result[user]
+                            assert test["held"][0] == "writer_open" and test["closed"] == "ok"
+                            assert test["removed"] == "ok" and not test["retained"]
+        finally:
+            for override in overrides:
+                override.unlink(missing_ok=True)
+            run("systemctl", "daemon-reload")
+            run("systemctl", "start", SHIPPER)
+    check(setuid_caps(pid(SHIPPER)) == live, "installed shipper has the tested effective and permitted CAP_SETUID")
 
 
 def unit_checks():
@@ -322,12 +379,18 @@ def main():
     parser.add_argument("--mode", choices=("native", "docker"))
     parser.add_argument("--manager")
     parser.add_argument("--mcp", nargs=3, metavar=("DOMAIN", "REQUEST_ID", "TOOL"))
+    parser.add_argument("--worker-probe")
+    parser.add_argument("--leases-only", action="store_true")
     parser.add_argument("--shipper-only", action="store_true")
     parser.add_argument("--recreated-resources", action="store_true")
     args = parser.parse_args()
     check(os.geteuid() == 0 and Path("/run/systemd/system").is_dir()
           and os.environ.get("GB_CI_DISPOSABLE_HOST") == "1",
           "acceptance requires root, systemd and explicit disposable-host authorization")
+    if args.worker_probe:
+        return worker_probe(args.worker_probe)
+    if args.leases_only:
+        return spool_lease_check()
     if args.mcp:
         mcp_logs(*args.mcp)
         return

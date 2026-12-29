@@ -30,6 +30,28 @@ QUALIFY origin_candidate AND (request_id IS NULL OR row_number() OVER req = 1)
 """
 
 
+# The first live journal read may overlap the history imported from SQLite.
+# Prefer the richer legacy payload, without deduplicating across hosts.
+JOURNAL = """
+WITH entries AS (
+    SELECT *, CASE
+        WHEN source = 'runtime' AND event = 'service_journal'
+            THEN json_extract_string(envelope, '$.record.cursor')
+        WHEN source = 'legacy_event' AND starts_with(json_extract_string(envelope, '$.record.record_key'), 'journal:')
+            THEN substr(json_extract_string(envelope, '$.record.record_key'), 9)
+    END AS journal_cursor
+    FROM events
+    WHERE source = 'legacy_event' OR (source = 'runtime' AND event = 'service_journal')
+)
+SELECT * FROM entries
+WHERE journal_cursor IS NOT NULL AND journal_cursor <> ''
+QUALIFY row_number() OVER (
+    PARTITION BY source_id, journal_cursor
+    ORDER BY (source = 'legacy_event') DESC, object_key, record_offset
+) = 1
+"""
+
+
 DAILY = """
 SELECT CAST(event_time AS DATE) AS day, source_id, endpoint AS domain, version,
        count(*) AS requests, count(DISTINCT remote_addr) AS distinct_ips,
@@ -56,6 +78,7 @@ def register(db, *paths: str) -> None:
     # and its path must never override source or endpoint fields in the rows.
     db.read_parquet(list(paths), hive_partitioning=False).create_view("events", replace=False)
     db.execute("CREATE TEMP VIEW origins AS " + ORIGINS)
+    db.execute("CREATE OR REPLACE TEMP VIEW journal_events AS " + JOURNAL)
 
 
 if __name__ == "__main__":

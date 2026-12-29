@@ -207,3 +207,22 @@ numeric owners and keys, and runtime rollback. Use disposable test fixtures.
 An integration guide does not mean a customer's firewall or Cloudflare account
 has been changed or validated. Record the actual installed versions and test
 results when the deployment is commissioned.
+
+## Updating the log encoder and CI dependencies
+
+Each management release ships its own `src/apps/telemetry/requirements.txt`.
+Run `tools/update-encoder.sh` after changing that version, or pass the new
+release as its only argument. Review the generated digests for all supported
+CPython and Linux architecture pairs. A missing or yanked wheel aborts the
+update. Installation checks these hashes and uses an isolated version and
+Python ABI directory. Rolling back the management release selects its own
+encoder. Request workers never resolve or load PyArrow.
+
+CI follows official action major tags, including the attestation action.
+These tags can move between runs, so the project trusts those publishers
+to update the code that receives each job's permissions. Review major
+upgrades, restrict workflow edits and keep release permissions confined to
+the jobs that use them. The comparison image follows `:latest` and is
+identified once per run. Package signatures, wheel digests, artifact
+checksums, provenance and retry content IDs still protect the data they
+identify.
