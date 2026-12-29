@@ -194,7 +194,7 @@ rustfs_wait() {
         fi
         sleep 2
     done
-    jq -c '{errors:.live.errors,pending:.live.pending_files,backfill:.backfill.state,error:.backfill.error}' <<<"$status" >&3
+    rustfs_summary
     return 1
 }
 
@@ -211,8 +211,9 @@ rustfs_resume() {
     # Require a real authenticated write from the restarted worker before
     # retrying the transfer. The health endpoint alone cannot prove delivery.
     rustfs_wait '.live.healthy and .live.uploaded_files > 0'
+    # The CLI submits a non-blocking systemd request. The load sampler
+    # independently checks for acknowledged import progress during traffic.
     container getbible logs backfill start
-    if [[ "${GETBIBLE_TEST_LOAD:-}" == 1 ]]; then touch "$TEST_ROOT/recovery.importing"; fi
 }
 
 rustfs_exercise() {
