@@ -115,8 +115,8 @@ Observability
   logs DOMAIN [access|error|app|journal] [ENDPOINT] [--lines N]
   logs status [--json]                   local queue, uploads and import progress
   logs check                             write a single RustFS probe object
-  logs backfill [start|status|stop]      independent, resumable 3.x import
-  logs archives DOMAIN                   list local queue files
+  logs backfill [start|status|stop]      move 3.x history and remove acknowledged sources
+  logs archives DOMAIN                   list local queue and retained files
   mcp status|configure|update|rollback DOMAIN
                                          dedicated domain root covering all API versions
   runtime DOMAIN cache ENDPOINT info|warm|drop|reload|refresh-source [TRANSLATION]

@@ -1,72 +1,107 @@
-# Off-host event compaction
+# Query the RustFS archive with DuckDB
 
-Run this on an analytics machine. The API needs neither DuckDB nor access to
-the derived Parquet data. Keep the original RustFS objects as the archive.
+Run these queries on an analytics machine. The origin writes Zstandard-compressed
+Parquet event objects directly. DuckDB can read them in place, using an independent
+read-only RustFS identity, or from a private local mirror. Keep access restricted
+because the records contain IP addresses, search strings and user agents.
 
-## Build an immutable batch
+## Read the objects
 
-With a read-only bucket identity, mirror a closed set of objects from **one**
-`<prefix>/<source-id>/` directory into a private local directory, preserving
-the relative paths. Use a fresh directory for each batch and finish the download
-before converting. Some clients transparently decompress content encoded as gzip.
-The files here must still be compressed. Keep the tree private because it
-includes IPs, search strings and user agents. The tool requires no credentials.
-
-The following example uses source ID `origin` and the mirror in `incoming/origin`.
-Run from the repository root on a host with Python 3.10 or newer.
+Run from the repository root with Python 3.10 or newer.
 
 ```bash
 umask 077
 python3 -m venv .venv-analysis
 .venv-analysis/bin/python -m pip install 'duckdb>=1.4.4,<3'
-.venv-analysis/bin/python -m unittest discover -s tools
-.venv-analysis/bin/python tools/compact.py --source-id origin incoming/origin curated/batch-001.parquet
 ```
 
-Both live and historical `.ndjson.gz` objects are accepted. The converter
-skips probes and completion markers. It writes one Zstandard Parquet file
-outside the input tree, with an input digest covering source ID, relative paths
-and compressed contents. An identical rerun reuses the result. A different
-batch needs a new output filename. An unrecognized event schema fails the batch.
-Keep batches small enough for the analytics machine and reserve temporary disk
-space next to the output. Prefer non-overlapping batches. For late arrivals,
-create another batch and query it with all previously converted files.
-
-Each row retains the original JSON envelope and typed columns for common
-filters. The object directory reflects shipping time. Use `event_time` for
-reports, which reads ISO timestamps or epoch seconds, including historical
-`stamp` fields. A missing timestamp stays null. Diagnostics, events, metrics
-and runtime-only requests remain available.
-
-## Count requests across batches
-
-Read all relevant Parquet files together. Count one origin request per source,
-domain and request ID. Prefer the raw edge event over a historical database row
-with an edge component. A matching runtime record supplies additional detail.
-It does not increase request totals. Events without an ID cannot be matched
-reliably and remain separate. With missing IDs, overlapping imports may overcount.
-
-The following example runs from the repository root.
+The following example assumes DuckDB on the analytics host already has an S3
+secret scoped to the archive's RustFS endpoint and prefix with permission to
+list and read event objects. Keep the origin's write-only identity separate.
+Set the bucket name and source ID to their deployment values. The prefix
+defaults to `getbible`.
 
 ```bash
-.venv-analysis/bin/python - <<'PY'
+archive="s3://${GETBIBLE_RUSTFS_BUCKET:?}/${GETBIBLE_RUSTFS_PREFIX:-getbible}/${GETBIBLE_RUSTFS_SOURCE_ID:?}"
+.venv-analysis/bin/python tools/query.py "$archive/live/**/*.parquet"
+```
+
+To include imported history, pass the table and spool locations as well.
+Only include patterns with matching files. For a local mirror, use the
+corresponding source directory, for example `archive=incoming/origin`.
+Pass `--mcp` to group by MCP method, tool, outcome and HTTP status.
+
+```bash
+.venv-analysis/bin/python tools/query.py \
+  "$archive/live/**/*.parquet" \
+  "$archive/backfill/*/tables/**/*.parquet" \
+  "$archive/backfill/*/spools/**/*.parquet"
+```
+
+For a small reporting interval, narrow the input to relevant delivery
+partitions plus any delayed uploads or imports. Filter on `event_time` for
+the actual occurrence. File paths reflect delivery batches and can span
+multiple producers. The reader disables DuckDB's automatic Hive partition
+inference to preserve each row's domain and source.
+
+## Count requests
+
+`register` creates two views in a fresh DuckDB connection. `events` includes
+all records, including diagnostics, service metrics, historical retention
+entries and application requests without nginx observations. Each row carries
+the complete redacted envelope in a UTF-8 column, its logical object key before
+the content digest, the producer filename and original offset or historical
+row ID. Timestamps use UTC microseconds. A missing occurrence time stays null.
+
+`origins` counts one request per source ID, domain and request ID across the
+selected files. Its `endpoint` column contains the domain name. Use `version`
+to group versioned endpoints. An absent version can mean a root request, an MCP
+request or an unresolved route. Requests without a usable ID remain separate,
+so overlapping imports of those records can overcount.
+
+Nginx supplies status, bytes, duration and IP. Historical rows with an edge
+component provide a fallback. Matching runtime events add details, including
+MCP failures returned with HTTP 200. A local nginx cache hit can retain the
+resolved operation without invoking a worker. Recorded preflights, rejections
+and HTTP errors count. Unstructured entries and entries without a numeric
+status stay out of request totals. Requests served entirely by a CDN never
+reach nginx.
+
+This example uses the same archive path and reports the last 24 hours.
+Use `INTERVAL '7 days'` to widen the window.
+
+```bash
+.venv-analysis/bin/python - "$archive/live/**/*.parquet" <<'PY'
+import sys
 import duckdb
-from tools.compact import ORIGINS
+from tools.query import register
 
 with duckdb.connect() as db:
-    db.execute("SET TimeZone='UTC'")
-    db.read_parquet('curated/*.parquet').create_view('events')
-    db.sql(f"""
-        SELECT date_trunc('day', event_time) AS day, endpoint,
-               count(*) AS requests, count(DISTINCT remote_addr) AS distinct_ips
-        FROM ({ORIGINS})
-        GROUP BY day, endpoint
-        ORDER BY day DESC, endpoint
+    register(db, *sys.argv[1:])
+    db.sql("""
+        SELECT endpoint AS domain, version, count(*) AS requests,
+               count(DISTINCT remote_addr) AS distinct_ips,
+               countif(status = 429) AS rate_limited,
+               countif(mcp_outcome IN ('protocol_error', 'tool_error')) AS mcp_errors
+        FROM origins
+        WHERE event_time >= now() - INTERVAL '24 hours' AND event_time < now()
+        GROUP BY endpoint, version
+        ORDER BY requests DESC
     """).show()
 PY
 ```
 
-The query deduplicates before grouping. For MCP analysis, inspect the runtime
-event's `mcp_outcome` and the historical envelope's `record.runtime_json`.
-Protocol failures may occur with HTTP status 200. IP counts represent observed
-addresses. Multiple people may share an address.
+Missing or unknown MCP outcomes do not establish success. Requests rejected
+before reaching the MCP service may lack `endpoint_kind`. Filter by the
+domain to include them. Distinct IPs count observed addresses and multiple
+people may share an address.
+
+## Test the writer and reader together
+
+Queries only require DuckDB. The fixture tests also use the production
+PyArrow encoder and run entirely on local synthetic data.
+
+```bash
+.venv-analysis/bin/python -m pip install 'pyarrow==27.0.0'
+.venv-analysis/bin/python -m unittest discover -s tools
+```

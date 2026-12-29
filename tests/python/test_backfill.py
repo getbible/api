@@ -8,6 +8,7 @@ from unittest.mock import patch
 import fcntl
 import gzip
 import json
+import os
 import signal
 import sqlite3
 import sys
@@ -82,12 +83,14 @@ class Archive:
         return self.prefix + "/" + key
 
     def records(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
         return [json.loads(line) for key, data in self.objects.items()
-                if not key.endswith('/_complete.ndjson.gz')
-                for line in gzip.decompress(data).splitlines()]
+                if not key.endswith('/_complete.json')
+                for line in pq.ParquetFile(pa.BufferReader(data)).read(columns=["envelope"])["envelope"].to_pylist()]
 
     def completed(self):
-        return any(k.endswith('/_complete.ndjson.gz') for k in self.objects)
+        return any(k.endswith('/_complete.json') for k in self.objects)
 
 
 class BackfillTests(unittest.TestCase):
@@ -153,16 +156,31 @@ class BackfillTests(unittest.TestCase):
         self.assertEqual(json.loads(self.status.read_text())["state"], "incomplete")
         self.assertFalse(self.archived.completed())
 
-    def test_sealed_database_with_committed_wal_is_read_only(self):
-        with closing(self.history()):
-            wal = Path(str(self.db) + "-wal")
-            before = self.db.read_bytes(), wal.read_bytes()
-            self.assertNotIn(b"original-1", before[0])
-            self.assertIn(b"original-1", before[1])
+    def sealed_wal(self, version=1):
+        paths = [self.db, Path(str(self.db) + "-wal"), Path(str(self.db) + "-shm")]
+        with closing(self.history(version)):
+            original = {p:p.read_bytes() for p in paths}
+        for path, data in original.items():
+            path.write_bytes(data)
+        return original
+
+    def test_sealed_database_with_committed_wal_moves_only_after_ack(self):
+        before = self.sealed_wal()
+        self.assertNotIn(b"original-1", before[self.db])
+        self.assertIn(b"original-1", before[Path(str(self.db) + "-wal")])
+        send = self.archived.put_once
+
+        def check_before_ack(key, data):
+            self.assertEqual(before[self.db], self.db.read_bytes())
+            self.assertEqual(before[Path(str(self.db) + "-wal")], Path(str(self.db) + "-wal").read_bytes())
+            return send(key, data)
+
+        with patch.object(self.archived, 'put_once', side_effect=check_before_ack):
             status = self.run_job()
-            self.assertEqual(status["state"], "complete")
-            self.assertTrue(status["database"])
-            self.assertEqual(before, (self.db.read_bytes(), wal.read_bytes()))
+        self.assertEqual(status["state"], "complete")
+        self.assertTrue(status["database"])
+        self.assertEqual(status["cleared_files"], 3)
+        self.assertFalse(any(p.exists() for p in before))
         rows = self.archived.records()
         requests = [r["record"] for r in rows if r["source"] == "legacy_request"]
         self.assertEqual([r["id"] for r in requests], [1, 6, 8])
@@ -179,9 +197,8 @@ class BackfillTests(unittest.TestCase):
 
     def test_closed_schema_2_is_read_without_creating_sidecars(self):
         self.history(2).close()
-        before = self.db.read_bytes()
         self.run_job()
-        self.assertEqual(before, self.db.read_bytes())
+        self.assertFalse(self.db.exists())
         self.assertFalse(Path(str(self.db) + "-wal").exists())
         self.assertFalse(Path(str(self.db) + "-shm").exists())
         row = next(r["record"] for r in self.archived.records() if r["source"] == "legacy_request")
@@ -205,10 +222,11 @@ class BackfillTests(unittest.TestCase):
         self.run_job()
         self.assertEqual(complete, self.archived.objects)
         other = Archive(bucket="other-archive")
-        self.run_job(other)
-        self.assertEqual(complete, other.objects)
+        with self.assertRaises(RuntimeError):
+            self.run_job(other)
+        self.assertFalse(other.objects)  # Cannot reuse an ACK from a different bucket.
 
-    def test_multiple_archives_preserve_input_and_avoid_active_and_live_segments(self):
+    def test_multiple_archives_clear_only_exported_files_after_ack(self):
         payload = b'{"time":1234.125,"request_id":"old","uri":"/?token=secret-value"}\n'
         legacy = self.archive / "access.log-20230420-131014-124.spool"
         legacy.write_bytes(payload + b'{"request_id":"old2"}\n')
@@ -219,7 +237,9 @@ class BackfillTests(unittest.TestCase):
         live = self.archive / ("access.log-rustfs-20261225T010101Z-" + "a" * 32 + ".spool")
         live.write_bytes(b'{"request_id":"ignored-live"}\n')
         (self.archive.parent / 'access.log').write_bytes(b'{"request_id":"ignored-active"}\n')
-        original = {p:p.read_bytes() for p in self.archive.iterdir()}
+        other = self.archive / "user-backup.gz"
+        other.write_bytes(b"not a getBible log")
+        original = {p:p.read_bytes() for p in (live, other)}
         status = self.run_job()
         self.assertEqual((status["database"],status["archives"],status["rows"]), (False,3,4))
         rows = self.archived.records()
@@ -232,6 +252,96 @@ class BackfillTests(unittest.TestCase):
         self.assertNotIn("ignored-", json.dumps(rows))
         self.assertFalse(self.db.exists())
         self.assertEqual(original, {p:p.read_bytes() for p in self.archive.iterdir()})
+
+    def test_completion_ack_is_required_before_any_cleanup(self):
+        path = self.archive / "access.log-old.spool"
+        path.write_text('{"time":1}\n')
+        self.archived.fail = 2  # data PUT succeeded, completion PUT reply was lost
+        with self.assertRaises(RuntimeError):
+            self.run_job()
+        self.assertTrue(path.exists())
+        self.assertFalse(list(self.status.parent.rglob("delivery.json")))
+        self.assertEqual(self.run_job()["cleared_files"], 1)
+        self.assertEqual(self.archived.calls[1], self.archived.calls[2])
+        self.assertFalse(path.exists())
+
+    def test_cleanup_replays_receipt_without_reupload_after_partial_unlink(self):
+        from getbible_telemetry.spools import inspect_spool
+        self.history(3).close()
+        path = self.archive / "access.log-old.spool"
+        path.write_text('{"time":1}\n')
+
+        def interrupt(candidate, info, **kwargs):
+            if candidate == self.db and kwargs.get("remove"):
+                raise OSError("interrupted")
+            return inspect_spool(candidate, info, **kwargs)
+
+        with patch('getbible_telemetry.backfill.inspect_spool', side_effect=interrupt):
+            with self.assertRaises(RuntimeError):
+                self.run_job()
+        self.assertTrue(self.db.exists())
+        self.assertFalse(path.exists())
+        self.assertTrue(self.archived.completed())
+        calls = list(self.archived.calls)
+        self.assertEqual(self.run_job()["cleared_files"], 2)
+        self.assertFalse(self.db.exists())
+        self.assertEqual(calls, self.archived.calls)
+        self.assertTrue(self.lock.exists())
+
+    def test_in_place_change_with_restored_mtime_blocks_move(self):
+        path = self.archive / "access.log-old.spool"
+        path.write_text('{"time":1}\n')
+        info = path.lstat()
+        send = self.archived.put_once
+
+        def rewrite(key, data):
+            path.write_text('{"time":2}\n')
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+            return send(key, data)
+
+        with patch.object(self.archived, 'put_once', side_effect=rewrite):
+            self.assert_incomplete()
+        self.assertEqual(path.read_text(), '{"time":2}\n')
+
+    def test_malformed_wal_or_unexpected_ids_prevent_source_removal(self):
+        self.sealed_wal(3)
+        wal = Path(str(self.db) + "-wal")
+        data = wal.read_bytes()
+        for damaged in (data[:-1], b"XXXX" + data[4:]):
+            wal.write_bytes(damaged)
+            self.assert_incomplete()
+            self.assertTrue(self.db.exists())
+        wal.write_bytes(data)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('UPDATE requests SET id=0 WHERE id=1')
+        self.assert_incomplete()
+        self.assertTrue(self.db.exists())
+        self.assertFalse(self.archived.calls)
+
+    def test_replaced_source_after_completion_is_never_deleted(self):
+        path = self.archive / "access.log-old.spool"
+        path.write_text('{"time":1}\n')
+        send = self.archived.put_once
+
+        def replace_before_cleanup(key, data):
+            result = send(key, data)
+            if key.endswith('_complete.json'):
+                path.rename(self.logs / 'exported')
+                path.write_text('{"time":2}\n')
+            return result
+
+        with patch.object(self.archived, 'put_once', side_effect=replace_before_cleanup):
+            with self.assertRaises(RuntimeError):
+                self.run_job()
+        with self.assertRaises(RuntimeError):
+            self.run_job()
+        self.assertEqual(path.read_text(), '{"time":2}\n')
+
+    def test_open_database_prevents_completion_and_deletion(self):
+        with closing(self.history(3)):
+            self.assert_incomplete()
+            self.assertTrue(self.db.exists())
+            self.assertFalse(self.archived.completed())
 
     def test_pending_live_cutover_or_active_collector_blocks_import(self):
         self.history().close()
@@ -364,6 +474,75 @@ class BackfillTests(unittest.TestCase):
         self.assert_incomplete()
         path.rename(self.logs / "not-in-archive")
         self.assert_incomplete()
+
+    def start_live(self):
+        self.cutover.unlink()
+        Shipper(self.archived, self.logs, self.live).tick()
+        self.assertFalse(self.archived.calls)
+
+    def test_disappearing_only_source_before_first_import_cannot_publish_completion(self):
+        path = self.archive / "access.log-old.spool"
+        path.write_text('{"time":1}\n')
+        self.start_live()
+        path.rename(self.logs / "not-mounted")
+        self.assert_incomplete()
+        self.assertFalse(self.archived.calls)
+
+    def test_cutover_blocks_missing_or_replaced_archive_even_with_database_present(self):
+        self.history(3).close()
+        path = self.archive / "access.log-old.spool"
+        path.write_text('{"request_id":"one"}\n')
+        self.start_live()
+        moved = path.rename(self.logs / "not-mounted")
+        self.assert_incomplete()
+        path.write_text('{"request_id":"two"}\n')
+        self.assert_incomplete()
+        self.assertFalse(self.archived.calls)
+        self.assertFalse(list(self.status.parent.rglob("inputs.json")))
+        moved.replace(path)
+        self.assertEqual(self.run_job()['state'], 'complete')
+
+    def test_cutover_requires_database_even_when_archives_survive(self):
+        self.history(3).close()
+        (self.archive / "access.log-old.spool").write_text('{"time":1}\n')
+        self.start_live()
+        self.db.rename(self.db.parent / "missing")
+        self.assert_incomplete()
+        self.assertFalse(self.archived.calls)
+
+    def test_nonempty_wal_requires_both_sidecars_before_first_import(self):
+        self.sealed_wal(3)
+        self.start_live()
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(self.db) + suffix)
+            self.assertGreater(sidecar.stat().st_size, 0)
+            moved = sidecar.rename(self.db.parent / "missing")
+            try:
+                self.assert_incomplete()
+                self.assertFalse(sidecar.exists())
+                self.assertFalse(self.archived.calls)
+                self.assertFalse(list(self.status.parent.rglob("inputs.json")))
+            finally:
+                moved.rename(sidecar)
+        self.assertEqual(self.run_job()['state'], 'complete')
+
+    def test_cutover_requires_rotated_original_and_accepts_late_flush(self):
+        self.history().close()
+        app = self.archive.parent / "app"
+        app.mkdir()
+        active = app / "v2.log"
+        active.write_text('{"request_id":"old"}\n')
+        with active.open("a") as writer:
+            self.start_live()
+            writer.write('{"request_id":"last"}\n')
+        rotated, = self.archive.glob("v2.log-legacy-*.spool")
+        moved = rotated.rename(self.logs / "missing")
+        self.assert_incomplete()
+        self.assertFalse(self.archived.calls)
+        moved.rename(rotated)
+        self.assertEqual(self.run_job()['state'], 'complete')
+        self.assertEqual(["old", "last"], [r["record"]["request_id"] for r in self.archived.records()
+                                            if r["source"] == "runtime"])
 
     def test_orphan_wal_is_not_an_empty_database(self):
         wal = Path(str(self.db) + "-wal")

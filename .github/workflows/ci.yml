@@ -48,7 +48,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nginx haproxy jq shellcheck rsync python3-boto3 openssh-client openssh-server whiptail acl
           sudo systemctl stop nginx || true
-      - name: Lint, unit and command line tests
+      - name: Lint, unit, Parquet query and command line tests
         run: tests/run.sh
       - name: Integration tests (real nginx, gunicorn and SSH)
         run: |

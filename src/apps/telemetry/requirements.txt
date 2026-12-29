@@ -1,0 +1,13 @@
+# Dedicated log delivery dependency. PyPI manylinux_2_28 CPython wheels for
+# 3.11 through 3.15, in aarch64 and x86_64 pairs. No source builds.
+pyarrow==27.0.0 \
+    --hash=sha256:f31c4913cc787c483612727d6464d8925271902d5d54f508f05f04cb30d0b4a4 \
+    --hash=sha256:0502f77ea3847a587be5733d53be2e6ddc5ebebea47e75bd0803b62fc2c0df94 \
+    --hash=sha256:445cf09ebd76cd75afa74d1950ad77b6cd74b3be6a0daa8eb454a186d0989001 \
+    --hash=sha256:b7c4215d1230d7af4f53c88010bd94a30d91c5b6fc75b4e2dbc49dd366e9fd69 \
+    --hash=sha256:dee9a41dd18eb05c77eb47b1886e3d69f4f9d5f68c20dede0afb53f8b875359f \
+    --hash=sha256:21cd19d77ca7c8a448bca363470416e146044a275e979388f403b976fc74817d \
+    --hash=sha256:68abde8134dd9286469e47d92944d208727ec8a879b0f7542b3d3ff620099d72 \
+    --hash=sha256:074845e705ba9f56a4ddbdd602a4e94ec55bce4c2c1055ac59112dfd43e76927 \
+    --hash=sha256:5a4124fe8c2f7cc357c8c44e3540fa06466f68f8c736cb795d3609c4953d61eb \
+    --hash=sha256:63478bbb053101737ed5d90e221ebaa3cc427d705d795ed00144e7be7778d2e0

@@ -8,6 +8,7 @@ OnFailure=getbible-alert@%n.service
 Type=exec
 User=root
 UMask=0077
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 Environment=GB_TELEGRAM_CONF={{RUN}}/telegram.conf
 ExecStart={{PYTHON}} -IB {{MANAGEMENT_RELEASE}}/bin/getbible-shipper backfill --settings {{RUN}}/shipper.env --state {{VAR}}/shipper --log-root {{LOG}} --notify {{LIBEXEC}}/getbible-notify
 Restart=on-failure
@@ -29,4 +30,4 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TasksMax=32
 MemoryHigh=256M
 MemoryMax=384M
-ReadWritePaths={{VAR}}/shipper-backfill
+ReadWritePaths={{VAR}}/shipper-backfill -{{VAR}}/telemetry {{LOG}}

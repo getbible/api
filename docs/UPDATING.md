@@ -22,10 +22,24 @@
 4. Verify service health and `logs status --json` separately. The old dashboard,
    broker, collector and rotation units are retired. Remove obsolete external
    dashboard routes separately. The CLI now handles management.
-5. Once delivery works, follow the [historical import procedure](LOGGING.md)
-   to start backfill explicitly. Preserve the originals and backups. Never
-   point a 3.x container at these live volumes for rollback. Its collector can
-   resume oldest-first pruning.
+5. Verify the independent recovery backup and live delivery. Check that all
+   runtime and MCP targets have updated and old workers have drained. Read
+   the [historical move procedure](LOGGING.md) before starting the job.
+   **The first `getbible logs backfill start` authorizes automatic deletion
+   of the local historical sources after delivery.**
+
+RustFS must acknowledge all parts and the completion manifest. The importer
+then writes a durable receipt under `/var/lib/getbible/shipper-backfill`
+before removing only unchanged files from its inventory of `traffic.sqlite3`,
+the matching `-wal` and `-shm` files, and closed 3.x log archives. Active
+files, CLI configuration and API serving data remain untouched. The importer
+neither reads nor deletes independent recovery backups.
+
+If interrupted, retain the receipt and remaining inputs. Inspect
+`getbible logs backfill status`, correct any reported issue and use
+`getbible logs backfill start` again to resume. A stop cannot reverse
+completed deletions. Never point a 3.x container at these live volumes for
+rollback. Its collector can resume oldest-first pruning.
 
 ## Docker image updates
 
@@ -91,8 +105,8 @@ interpreter for rollback in both modes. Inside the container, both `getbible sel
 and `getbible-api self-update` direct the operator to replace the image on the host.
 
 The live shipper handles new records independently of historical import.
-Legacy sources remain on disk. A successful image update neither imports them
-nor confirms remote delivery. After updating, use these root-shell checks.
+Image replacement alone leaves legacy sources on disk. Confirm remote
+delivery separately. After updating, use these root-shell checks.
 
 ```sh
 getbible logs status --json
@@ -297,8 +311,8 @@ Management code, launchers and service templates are staged under
 generation. The activation journal and retained service definitions allow
 compatible recovery. If no compatible CLI management release exists, inspect
 the failure and retry the management target. Do not re-enable a retired 3.x
-collector or rotation timer. Legacy history remains available for separate
-import. A whole-container replacement still has a shutdown and startup window.
+collector or rotation timer. Preserve the historical transfer receipt
+and any pending files across recovery. A whole-container replacement still has a shutdown and startup window.
 
 ## Choose the operation
 
@@ -308,7 +322,7 @@ import. A whole-container replacement still has a shutdown and startup window.
 | `status` | Shows service state and, in Docker, image release, applied release and image-update state. |
 | `logs status [--json]` | Reports live queue and historical import progress. |
 | `logs check` | Sends a unique conditional PUT probe and checks the acknowledgement. |
-| `logs backfill start`, `status`, `stop` | Controls the independent 3.x import. Source files remain in place. |
+| `logs backfill start`, `status`, `stop` | Starts or resumes the 3.x move, checks progress or stops work. Starting authorizes automatic cleanup of unchanged inventoried historical files after acknowledgement. |
 | `doctor` | Diagnoses the installation without applying an update. |
 | `self-update` | Uses APT for the packaged manager, fast-forwards the upstream branch for a clean Git checkout, or directs Docker operators to replace the image. Native deployment to hosted domains is a separate action. |
 | `update [DOMAIN]` | Uses the shared target planner. Without a domain, selects eligible changed targets; an interactive invocation presents a checklist. A domain restricts the scope to its targets and does not implicitly select management. Native retains the selected exact Python patch; Docker adopts the newest bundled patch of the selected family. |

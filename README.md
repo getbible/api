@@ -45,8 +45,8 @@ describes the official MCP service at [https://mcp.getbible.net/](https://mcp.ge
 - **Access modes** per domain: open, metered (public budget per address,
   token holders unlimited) or token only, with bearer tokens issued from
   the menu.
-- **Operations**: [asynchronous RustFS log delivery](docs/LOGGING.md), independent
-  read-only import of 3.x traffic history, Telegram
+- **Operations** include [asynchronous RustFS log delivery](docs/LOGGING.md),
+  an explicit move of 3.x traffic history to RustFS, Telegram
   notifications for every change, Cloudflare integration, manager updates
   from the menu or one command, application updates and generation rollback.
 - **Hardware alignment**: `getbible resources realign` reviews effective
@@ -159,7 +159,16 @@ Management lives in the CLI and terminal menu. Configure the RustFS S3 endpoint,
 bucket, stable source ID and mounted key files **before upgrading**. The separate
 shipper keeps pending segments on disk until acknowledged. A missing endpoint
 or a prolonged outage can fill the filesystem. Read the [cutover guide](docs/LOGGING.md)
-before replacing a 3.x image. Import the old history explicitly after live delivery works.
+before replacing a 3.x image. Upgrading alone leaves the old history in place.
+
+**Starting `getbible logs backfill start` authorizes automatic removal of the
+local historical files after delivery.** First confirm live delivery and keep
+an independent recovery backup. After RustFS acknowledges every part and the
+completion manifest, the importer saves a durable receipt and removes only
+unchanged files listed in its original inventory of the 3.x traffic database,
+WAL/SHM sidecars and closed log archives. The receipt lets cleanup resume
+after interruption. The importer leaves active files, separate backups, CLI
+settings and API serving data alone.
 
 ### Install from Git
 

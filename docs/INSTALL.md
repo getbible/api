@@ -223,9 +223,18 @@ sudo getbible-api logs status --json
 ```
 
 The check writes a probe object. Until delivery succeeds, allow local storage
-for pending files. A 3.x upgrade also needs an explicit historical import.
-See [LOGGING.md](LOGGING.md) for the write-only policy, private CA,
-queue sizing and backfill procedures.
+for pending files. See [LOGGING.md](LOGGING.md) for the write-only policy,
+private CA and queue sizing.
+
+A fresh installation needs no historical import. When upgrading from 3.x,
+confirm live delivery and an independent recovery backup before the first
+start. **`sudo getbible-api logs backfill start` authorizes automatic removal
+of the local historical sources on completion.** After the acknowledgement
+of every part and the completion manifest, the importer records a durable
+receipt and removes only unchanged inventoried traffic database files,
+their WAL/SHM sidecars and closed legacy log archives. It leaves active logs,
+separate backups, CLI state and API serving files alone. Retain the receipt
+for resumable cleanup. Follow the [cutover checklist](UPDATING.md#moving-from-3x-to-40).
 
 ## 3. Telegram (recommended first)
 
@@ -315,8 +324,8 @@ Let's Encrypt certificate is issued.
 | `/opt/getbible/<kind>/<label>/active`, `previous`, `deployments/` | active and previous generations, each with its own environment, service configuration and release reference |
 | `/opt/getbible/python/` | managed CPython distributions with verified provenance; never upgraded in place |
 | `/var/log/getbible/<domain>/` | `access.log`, `error.log`, `app/<label>.log` (runtime), `archive/` |
-| `/var/lib/getbible/` | state, the ledger of installed files, sync users' homes and any prior `telemetry/` history |
-| `/var/lib/getbible/shipper/`, `/var/lib/getbible/shipper-backfill/` | live queue status, operational snapshots and historical import checkpoints |
+| `/var/lib/getbible/` | state, the ledger of installed files, sync users' homes and any `telemetry/` history awaiting transfer |
+| `/var/lib/getbible/shipper/`, `/var/lib/getbible/shipper-backfill/` | live queue status, operational snapshots, historical import checkpoints and cleanup receipts |
 | `/var/lib/getbible/sync/<user>/.ssh/` | separate deploy keys for each static endpoint and repository URL, plus the domain sync user's pinned repository host keys |
 | `/var/backups/getbible/` | backup sets taken before every configuration change |
 

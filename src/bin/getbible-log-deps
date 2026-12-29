@@ -1,0 +1,72 @@
+#!/usr/bin/python3 -IB
+"""Install a verified log encoder outside all Python and API search paths."""
+
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+VERSION = "27.0.0"
+ROOT = Path("/usr/lib/getbible-logs") / ("pyarrow-" + VERSION)
+REQUIREMENTS = Path(__file__).resolve().parents[1] / "apps/telemetry/requirements.txt"
+
+
+def check(target):
+    # Exercise real Zstd Parquet encoding and confirm the isolated import.
+    # A globally installed copy must never mask an incomplete deployment.
+    if not (target / "pyarrow/__init__.py").is_file():
+        raise RuntimeError(f"Missing log encoder in {target}")
+    import boto3
+    import botocore
+    sys.path.insert(0, str(target))
+    import pyarrow
+    import pyarrow.parquet as parquet
+    if Path(pyarrow.__file__).resolve().parent != target / "pyarrow" or pyarrow.__version__ != VERSION:
+        raise RuntimeError("Unexpected PyArrow installation")
+    output = pyarrow.BufferOutputStream()
+    parquet.write_table(pyarrow.table({"sample": ["getBible"]}), output, compression="zstd")
+    info = parquet.read_metadata(pyarrow.BufferReader(output.getvalue()))
+    if info.num_rows != 1 or info.row_group(0).column(0).compression != "ZSTD":
+        raise RuntimeError("Zstd Parquet encoding unavailable")
+
+
+def install():
+    # The package is architecture-independent. Resolve the host wheel once,
+    # before activating a service, and never modify an in-use interpreter.
+    os.umask(0o022)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with (ROOT / ".install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        target = ROOT / sys.implementation.cache_tag
+        if target.exists():
+            return check(target)
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            stage = Path(directory) / "packages"
+            subprocess.run([
+                sys.executable, "-IB", "-m", "pip", "--isolated", "--disable-pip-version-check",
+                "--no-input", "--no-cache-dir", "install", "--only-binary=:all:", "--require-hashes",
+                "--no-deps", "--no-compile", "--target", str(stage), "-r", str(REQUIREMENTS)
+            ], check=True, timeout=300)
+            check(stage)
+            stage.rename(target)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["install", "check"])
+    args = parser.parse_args()
+    if args.action == "install":
+        install()
+    else:
+        check(ROOT / sys.implementation.cache_tag)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ImportError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"Log delivery dependency check failed: {error}")

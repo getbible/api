@@ -15,7 +15,7 @@ step "syntax"
 for f in getbible.sh docker/*.sh src/lib/*.sh src/types/*/type.sh src/bin/getbible-sync src/bin/getbible-notify src/bin/getbible-runtime-retire tests/run.sh tests/cli/*.sh tests/integration/*.sh; do
     bash -n "$f" || fail "bash -n $f"
 done
-python3 -m py_compile src/bin/getbible-render src/bin/getbible-tokens src/bin/getbible-export-tree src/bin/getbible-shipper src/bin/getbible-cloudflare src/bin/getbible-identities src/bin/getbible-resources || fail "py_compile tools"
+python3 -m py_compile src/bin/getbible-render src/bin/getbible-tokens src/bin/getbible-export-tree src/bin/getbible-shipper src/bin/getbible-log-deps src/bin/getbible-cloudflare src/bin/getbible-identities src/bin/getbible-resources || fail "py_compile tools"
 find src/apps -name '*.py' -not -path '*/build/*' -print0 | xargs -0 python3 -m py_compile || fail "py_compile apps"
 
 step "shellcheck"
@@ -69,12 +69,17 @@ if [[ -n "${GB_TEST_MCP_WHEEL:-}" ]]; then
     sed '/^getbible-mcp==/d' src/apps/mcp/requirements.txt > "$MCP_REQUIREMENTS"
     "$VENV/bin/python" -m pip install --quiet --no-deps "$GB_TEST_MCP_WHEEL"
 fi
+"$VENV/bin/python" -m pip install --quiet --only-binary=:all: --no-deps --require-hashes --requirement src/apps/telemetry/requirements.txt
+"$VENV/bin/python" -m pip install --quiet --only-binary=:all: "duckdb==2.0.1"
 "$VENV/bin/python" -m pip install --quiet "boto3>=1.34,<2" --requirement src/apps/query/requirements.txt --requirement src/apps/search/requirements.txt --requirement "$MCP_REQUIREMENTS"
 [[ "$MCP_REQUIREMENTS" == src/apps/mcp/requirements.txt ]] || rm -f "$MCP_REQUIREMENTS"
 "$VENV/bin/python" -m pip install --quiet --no-deps --force-reinstall src/apps/common src/apps/query src/apps/search src/apps/mcp
 "$VENV/bin/python" -m pip check || fail "python dependency compatibility"
 rm -rf src/apps/*/build src/apps/*/*.egg-info
 "$VENV/bin/python" -m unittest discover -s tests/python -t . -v 2>&1 | tail -50 || fail "python unit tests"
+
+step "read-only Parquet tools"
+"$VENV/bin/python" -m unittest discover -s tools -p 'test_*.py' -v || fail "query tools"
 
 step "command line tests (sandbox prefix)"
 for script in tests/cli/test_*.sh; do

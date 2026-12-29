@@ -18,7 +18,7 @@ Every action that changes files on the server sends a message:
 | certificates | issued (with the validation method), renewed (from certbot's deploy hook), failed |
 | staging and go-live | domain staged; live (certificate, DNS outcome, verification); go-live failed at the certificate or at activation; staged again |
 | tokens | issued (label), revoked (id) |
-| log rotation | archive count per domain, warning at the retention ceiling |
+| log delivery | queue pressure warnings and requests to start or stop a [historical move](LOGGING.md) |
 | update | started, complete, or finished with failures |
 | Cloudflare | DNS and rules applied, protected cache policy |
 

@@ -65,7 +65,9 @@ verify_shipper() {
     local app=/usr/lib/getbible-api
     [[ -x "$app/src/bin/getbible-shipper" && ! -e "$app/src/apps/dashboard/getbible_dashboard/server.py" ]]
     cmp -- src/bin/getbible-shipper "$app/src/bin/getbible-shipper"
-    /usr/bin/python3 -IB -c 'import boto3, botocore'
+    cmp -- src/bin/getbible-log-deps "$app/src/bin/getbible-log-deps"
+    cmp -- src/apps/telemetry/requirements.txt "$app/src/apps/telemetry/requirements.txt"
+    /usr/bin/python3 -IB "$app/src/bin/getbible-log-deps" check
 }
 
 if "$candidate"; then
@@ -101,5 +103,8 @@ fi
 [[ "$(dpkg-query -W -f='${Architecture}' "$name")" == all ]]
 [[ "$(/usr/bin/getbible-api --version)" == "$version" ]]
 [[ "$(< /usr/lib/getbible-api/DEBIAN_REVISION)" == "$GITHUB_SHA" ]]
+# APT deliberately has no installation hooks. This signed-feed smoke test
+# does not deploy services, so prepare the encoder as the manager would.
+sudo /usr/bin/python3 -IB /usr/lib/getbible-api/src/bin/getbible-log-deps install
 verify_shipper
 sudo /usr/bin/getbible-api list

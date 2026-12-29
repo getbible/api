@@ -106,8 +106,13 @@ management_release_recover() {
 }
 
 infrastructure_install() {
-    local unit stage python template before after shipper_active=false
+    local unit stage python unit_python template before after shipper_active=false
     GB_SHIPPER_START_FAILED=false
+    # Docker ships the verified codec in the image. Never fetch dependencies
+    # on image startup, during a sandbox render or in an API worker.
+    if [[ -z "$GB_PREFIX" && "$GB_DRY_RUN" != true ]] && ! gb_is_docker; then
+        /usr/bin/python3 -IB "$GB_TOOLS/getbible-log-deps" install || return 1
+    fi
     gb_ensure_dir "$GB_VAR/shipper" 0700 || return 1
     gb_ensure_dir "$GB_VAR/shipper-backfill" 0700 || return 1
     gb_ensure_dir "$GB_VAR/storage" 02770 "root:$GB_READERS_GROUP" || return 1
@@ -127,8 +132,13 @@ infrastructure_install() {
     for unit in getbible-prepare.service getbible-shipper.service getbible-backfill.service getbible-adapt.service getbible-adapt.timer getbible-storage.service getbible-storage.timer getbible-alert@.service; do
         template="$GB_MANAGEMENT_TEMPLATES/$unit.tmpl"
         [[ -f "$template" ]] || template="$GB_SRC/systemd/$unit.tmpl"
+        unit_python="$python"
+        # Only the two log units need the distribution's boto3 and PyArrow ABI.
+        case "$unit" in
+            getbible-shipper.service|getbible-backfill.service) unit_python=/usr/bin/python3 ;;
+        esac
         gb_render "$template" "$stage/$unit" \
-            "PYTHON=$python" "PREFIX=$GB_PREFIX" "ETC=$GB_ETC" "VAR=$GB_VAR" "LOG=$GB_LOG" "RUN=$GB_RUN" \
+            "PYTHON=$unit_python" "PREFIX=$GB_PREFIX" "ETC=$GB_ETC" "VAR=$GB_VAR" "LOG=$GB_LOG" "RUN=$GB_RUN" \
             "OPT=$GB_OPT" "SRV=$GB_SRV" "CACHE=$GB_CACHE" "LIBEXEC=$GB_LIBEXEC" "MANAGER=$GB_SELF" \
             "MANAGEMENT_RELEASE=${GB_MANAGEMENT_CANDIDATE:-$GB_LIBEXEC}" \
             "SYSTEMCTL=$GB_SYSTEMCTL" "NGINX_USER=$GB_NGINX_USER" "NOTIFY_GROUP=$GB_NOTIFY_GROUP" "READERS_GROUP=$GB_READERS_GROUP" || return 1

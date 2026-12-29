@@ -38,7 +38,7 @@ def probe():
 
 
 def history():
-    paths = (DB, Path(str(DB) + "-wal"), ARCHIVE)
+    paths = (DB, Path(str(DB) + "-wal"), Path(str(DB) + "-shm"), ARCHIVE)
     return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths if path.is_file()}
 
 
@@ -59,6 +59,9 @@ def before(fixture):
     run(MANAGER, "deploy", "mcp", "--domain", "mcp.package.example.test", "--access", "open",
         "--staged", timeout=900)
     probe()
+    # Isolate APT from periodic manager invocations. An adaptive source
+    # refresh can otherwise apply new defaults between checksum and verify.
+    run("systemctl", "stop", "getbible-adapt.timer", "getbible-adapt.service")
     if DB.exists():
         run("systemctl", "stop", "getbible-logrotate.timer", "getbible-logrotate.service",
             "getbible-telemetry.service")
@@ -68,7 +71,6 @@ def before(fixture):
     deployments = upgrade_deployments()
     check(len(deployments) == 3 and all(worker > 0 for _, worker in deployments.values()),
           "all three packaged services are running")
-    (fixture / "baseline.json").write_text(json.dumps([deployments, pid("nginx.service"), history()]))
 
     # Stop at the precise journal boundary before activation. The initiating
     # process really exits before APT runs. No service is killed or replaced.
@@ -77,12 +79,16 @@ def before(fixture):
     run(sys.executable, "/usr/lib/getbible-api/src/bin/getbible-upgrades", "record",
         "--state", VAR / "state/upgrades.json", "--row", row, "--owner", str(os.getpid()), "--outcome", "updating")
     check(plan()[SEARCH]["status"] == "updating", "live journal owner recognized before APT")
+    # Even the read-only 3.x schema check can create empty WAL and SHM
+    # sidecars. Capture every file after the final legacy planner has exited.
+    (fixture / "baseline.json").write_text(json.dumps([deployments, pid("nginx.service"), history()]))
 
 
 def after(fixture):
     saved, master, retained = json.loads((fixture / "baseline.json").read_text())
     original = {key: tuple(value) for key, value in saved.items()}
     check(upgrade_deployments() == original, "APT preserved serving generations and processes")
+    check(history() == retained, "APT preserved historical data and raw archives")
     initial = plan()
     check(initial[SEARCH]["outcome"] == "interrupted", "new manager recognizes the interrupted operation")
     run(MANAGER, "update", "--target", QUERY, "--force", "--yes", timeout=900)
@@ -106,6 +112,8 @@ def after(fixture):
           "the live shipper runs after the upgrade")
     check(subprocess.run(["systemctl", "is-active", "--quiet", "getbible-telemetry.service"]).returncode != 0,
           "the previous collector cannot resume retention")
+    check(not subprocess.run(["systemctl", "is-active", "--quiet", "getbible-adapt.timer"]).returncode,
+          "management upgrade restarted the adaptive timer")
     previous = producer_sizes()
     probe()
     wait_for(lambda: all(n > previous[name] for name, n in producer_sizes().items()),

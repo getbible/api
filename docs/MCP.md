@@ -167,8 +167,10 @@ domain's reporting. Protocol and tool failures remain visible even when their
 HTTP response status is 200.
 
 Reporting excludes raw tool arguments, request bodies and credentials. It may
-retain safe token identifiers and authentication state. Existing telemetry
-history is preserved.
+retain safe token identifiers and authentication state. Upgrading preserves
+3.x history locally. Starting the [historical move](LOGGING.md) authorizes
+automatic removal of unchanged historical sources once RustFS acknowledges
+the data and completion manifest. Keep an independent recovery backup.
 
 ## Docker and package validation
 

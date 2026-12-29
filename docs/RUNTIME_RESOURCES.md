@@ -263,11 +263,19 @@ getbible capacity --json
 ```
 
 Check delivery progress and the age of observations. Confirm RustFS is
-accepting new objects before starting historical import. Import runs in a
-separate service with `GETBIBLE_RUSTFS_BACKFILL_MIB_PER_SECOND=4` by
-default. If API latency, memory pressure or disk contention increases, stop
-the import with `getbible logs backfill stop`. Preserve its checkpoints and
-original sources. See [LOGGING.md](LOGGING.md) for restart and verification.
+accepting new objects and retain a separate recovery backup. **The first
+`getbible logs backfill start` authorizes automatic local source removal
+after delivery.** Budget for all historical inputs until RustFS acknowledges
+every part and the completion manifest. The importer saves a durable receipt
+before reclaiming unchanged inventoried database, WAL/SHM and closed archive
+files. Active logs, separate backups, CLI state and API data remain intact.
+
+The import runs in a separate service with
+`GETBIBLE_RUSTFS_BACKFILL_MIB_PER_SECOND=4` by default. If API latency,
+memory pressure or disk contention increases, stop the import with
+`getbible logs backfill stop`. Keep the receipt, checkpoints and remaining
+sources for a restart. Interrupted cleanup resumes from the receipt.
+See [LOGGING.md](LOGGING.md) for verification and recovery.
 
 Service failure alerts share durable incident records under
 `/var/lib/getbible/shipper/service-alerts`. The first failure reports the
