@@ -342,7 +342,7 @@ class ShippingTest(unittest.TestCase):
             return inspect_spools(members)
 
         with patch("getbible_telemetry.shipper.inspect_spools", side_effect=interrupt):
-            self.assertIn("source_changed", self.make().tick()["errors"])
+            self.assertIn("spool_check_failed", self.make().tick()["errors"])
         self.assertEqual(1, len(list(self.archive.iterdir())))
         with patch.object(self.sink, "put_once") as put:
             self.assertEqual(0, self.make().tick()["pending_files"])
@@ -361,7 +361,7 @@ class ShippingTest(unittest.TestCase):
         ship = self.make()
         with patch.object(ship, "_scan", side_effect=OSError("read failed")):
             self.assertIn("spool_scan_failed", ship.tick()["errors"])
-        self.assertTrue((self.state / "batch.json").exists())
+        self.assertEqual(len(list(self.state.glob("batch-*.cleanup"))), 1)
         with patch.object(self.sink, "put_once") as put:
             self.assertEqual(0, self.make().tick()["pending_files"])
             put.assert_not_called()

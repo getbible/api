@@ -182,6 +182,14 @@ ENV
     released_token="$(manager token query.example.test add upgrade-fixture |
         python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
     manager access query.example.test token
+    if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 && "${GETBIBLE_TEST_LOAD:-}" == 1 ]]; then
+        # Compare the same real per-client policies on both images. Leave the
+        # study catalogs and the token-only query domain as deployed above.
+        for kind in static search mcp; do
+            manager access "$kind.example.test" metered
+        done
+        manager limits static.example.test --rate 10 --burst 72
+    fi
     released_domain_state > "$TEST_ROOT/released-state"
     if [[ "${GETBIBLE_TEST_RUSTFS:-}" == 1 ]]; then
         rustfs_traffic baseline

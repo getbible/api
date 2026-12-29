@@ -77,7 +77,7 @@ except BaseException as exc:
     trace = exc.__cause__ or exc.__context__ or exc
     for frame in traceback.extract_tb(trace.__traceback__):
         filename = Path(frame.filename).name
-        if filename in ("rustfs_traffic.py", "rustfs_routes.py", "rustfs_reader.py"):
+        if filename in ("rustfs_traffic.py", "rustfs_routes.py", "rustfs_reader.py", "rustfs_load.py"):
             print(f"{filename} line {frame.lineno}: {type(trace).__name__}", flush=True)
     raise
 PY
@@ -85,11 +85,21 @@ PY
 
 rustfs_traffic() {
     printf 'Exercising public HTTP contracts and generating %s traffic.\n' "$1" >&3
-    local script
+    local script recovery_pid=""
     for script in routes traffic; do
         GB_TEST_TOKEN="${released_token:?}" rustfs_python python3 "$ROOT/tests/integration/rustfs_$script.py" \
             "$GETBIBLE_HTTP_PORT" "$1" "$TEST_ROOT" >&3
     done
+    if [[ "${GETBIBLE_TEST_LOAD:-}" == 1 ]]; then
+        if [[ "$1" == recovery ]]; then
+            # Do not let a small backlog drain before the load generator starts.
+            rustfs_resume &
+            recovery_pid=$!
+        fi
+        GB_TEST_TOKEN="${released_token:?}" rustfs_python python3 "$ROOT/tests/integration/rustfs_load.py" \
+            "$GETBIBLE_HTTP_PORT" "$1" "$TEST_ROOT" "$CONTAINER" >&3
+        if [[ -n "$recovery_pid" ]]; then wait "$recovery_pid"; fi
+    fi
 }
 
 rustfs_wait_for_history() {
@@ -188,6 +198,23 @@ rustfs_wait() {
     return 1
 }
 
+rustfs_resume() {
+    if [[ "${GETBIBLE_TEST_LOAD:-}" == 1 ]]; then
+        local deadline=$((SECONDS + 30))
+        until [[ -e "$TEST_ROOT/recovery.measuring" ]]; do
+            (( SECONDS < deadline )) || return 1
+            sleep 1
+        done
+    fi
+    docker start "$RUSTFS_CONTAINER"
+    rustfs_ready
+    # Require a real authenticated write from the restarted worker before
+    # retrying the transfer. The health endpoint alone cannot prove delivery.
+    rustfs_wait '.live.healthy and .live.uploaded_files > 0'
+    container getbible logs backfill start
+    if [[ "${GETBIBLE_TEST_LOAD:-}" == 1 ]]; then touch "$TEST_ROOT/recovery.importing"; fi
+}
+
 rustfs_exercise() {
     container sh -c 'cat > /run/getbible/infrastructure-ci.py' < "$ROOT/tests/integration/infrastructure.py"
     container env GB_CI_DISPOSABLE_HOST=1 /usr/bin/python3 -IB /run/getbible/infrastructure-ci.py --leases-only >&3
@@ -205,12 +232,7 @@ rustfs_exercise() {
     container systemctl stop getbible-backfill.service
     released_history after
     container systemctl restart getbible-shipper.service
-    docker start "$RUSTFS_CONTAINER"
-    rustfs_ready
-    # Require a real authenticated write from the restarted worker before
-    # retrying the transfer. The health endpoint alone cannot prove delivery.
-    rustfs_wait '.live.healthy and .live.uploaded_files > 0'
-    container getbible logs backfill start
+    if [[ "${GETBIBLE_TEST_LOAD:-}" != 1 ]]; then rustfs_resume; fi
     rustfs_traffic recovery
     rustfs_wait '.live.healthy and .live.pending_files == 0 and .backfill.state == "complete" and .backfill.cleared_files >= 2'
     rustfs_reader final
