@@ -87,24 +87,6 @@ jobs:
           persist-credentials: false
       # Check the private inputs first. Nothing is stored inside the build
       # context, and the isolated identity is removed before Docker runs.
-      - name: Check the isolated GPG agent and private key format
-        if: env.PRIVATE_ORIGIN_TEST == 'true'
-        env:
-          HOME: ${{ runner.temp }}/getbible-git
-          GNUPGHOME: ${{ runner.temp }}/getbible-git/.gnupg
-          GPG_KEY: ${{ secrets.GPG_KEY }}
-        run: |
-          install -d -m 700 "$HOME" "$GNUPGHOME"
-          gpg-connect-agent /bye >/dev/null
-          if [[ "$GPG_KEY" != *"-----BEGIN PGP PRIVATE KEY BLOCK-----"* ||
-                "$GPG_KEY" != *"-----END PGP PRIVATE KEY BLOCK-----"* || "$GPG_KEY" != *$'\n'* ]]; then
-            echo "::error::GPG_KEY must contain the full multiline ASCII-armored private key export."
-            exit 1
-          fi
-          if ! gpg --batch --dry-run --import-options show-only --import <<<"$GPG_KEY" >/dev/null 2>&1; then
-            echo "::error::GnuPG cannot parse the supplied key. Check the complete ASCII-armored export."
-            exit 1
-          fi
       - name: Set up the isolated Git identity
         if: env.PRIVATE_ORIGIN_TEST == 'true'
         uses: octoleo/git-user@v2
@@ -138,9 +120,8 @@ jobs:
         with:
           name: manager-debs
           path: dist
-      # A 4.x entrypoint cannot be tested with the published 3.x manager. Keep
-      # the production Dockerfile signed-feed-only and substitute the exact
-      # tested package in this unpublishable PR build.
+      # The candidate may still be unpublished. Use the same manager package
+      # as native tests, without changing the production signed APT feed.
       - name: Prepare candidate-only APT input
         run: |
           mv dist/getbible-api_*_all.deb dist/candidate.deb

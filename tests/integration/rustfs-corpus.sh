@@ -60,6 +60,9 @@ for v in v2 v3; do
     jq -e --slurpfile volume "$src/$book.json" \
         '{translation,abbreviation,lang,language,direction,encoding,books:$volume}' \
         "$src/$book/1.json" > "$dest/$code.json"
+    # Fail before deployment if the search fixture spans the wrong book.
+    jq -e --arg book "$book" '(.books | length) == 1 and
+        ((.books[0].nr // .books[0].book_nr) | tostring) == $book' "$dest/$code.json" >/dev/null
 done
 sparse bookmarks v1/index.json v1/topics.json "v1/verses/$book/1.json"
 sparse commentaries v1/commentaries.json v1/abbott/metadata.json
