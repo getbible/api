@@ -14,12 +14,16 @@ trap 'printf "Private Git fixture failed at line %s (exit %s).\n" "$LINENO" "$?"
 export GIT_TERMINAL_PROMPT=0
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-# Use the isolated SSH configuration from octoleo/git-user. Check the
-# server against GitHub's published host keys before opening a private repo.
-# Avoid the shared runner's anonymous API quota. Keep the workflow token
-# out of Git and keep SSH host verification mandatory.
-printf 'Authorization: Bearer %s\n' "${GH_TOKEN:?}" |
-    curl --header @- --retry 3 --retry-all-errors --max-time 20 -fsS https://api.github.com/meta -o github.json
+# Resolve public metadata with the runner token before Git or Docker.
+# Anonymous requests share a quota with unrelated hosted jobs.
+metadata() {
+    printf 'Authorization: Bearer %s\n' "${GH_TOKEN:?}" |
+        curl --header @- --retry 3 --retry-all-errors --max-time 20 -fsS "https://api.github.com/$1" -o "$2"
+}
+metadata meta github.json
+for repo_name in rustfs cli; do
+    metadata "repos/rustfs/$repo_name/releases/latest" "$out/$repo_name.json"
+done
 unset GH_TOKEN
 jq -er '.ssh_keys[] | "github.com " + .' github.json > "$HOME/.ssh/known_hosts"
 sparse() {

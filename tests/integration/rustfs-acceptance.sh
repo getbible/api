@@ -7,10 +7,15 @@ source "$ROOT/tests/integration/rustfs-iam.sh"
 # checksum in this script needs editing when the test dependencies advance.
 rustfs_download() {
     local repo=$1 pattern=$2 file=$3 asset url digest
-    asset=$(curl -fsSL --retry 3 --max-time 30 "https://api.github.com/repos/rustfs/$repo/releases/latest" |
-        jq -er --arg pattern "$pattern" '
-            [.assets[] | select(.name | test($pattern))] | select(length == 1) |
-            .[0] | [.browser_download_url, .digest] | @tsv')
+    local release="$RUNNER_TEMP/getbible-input/$repo.json"
+    # Hosted tests already resolved these with the job token. Local synthetic
+    # runs have no GitHub credentials and can use public release metadata.
+    if [[ ! -s "$release" ]]; then
+        curl -fsS --retry 3 --max-time 30 "https://api.github.com/repos/rustfs/$repo/releases/latest" -o "$release"
+    fi
+    asset=$(jq -er --arg pattern "$pattern" '
+        [.assets[] | select(.name | test($pattern))] | select(length == 1) |
+        .[0] | [.browser_download_url, .digest] | @tsv' "$release")
     IFS=$'\t' read -r url digest <<<"$asset"
     [[ "$url" == "https://github.com/rustfs/$repo/releases/download/"* && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
     curl -fsSL --retry 3 --max-time 180 "$url" -o "$TEST_ROOT/$file"
