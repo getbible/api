@@ -87,6 +87,8 @@ def source_files(source: Path) -> dict[str, Path]:
     folder = source / "src/apps/telemetry/getbible_telemetry"
     if not folder.is_dir():
         raise ValueError("Missing management package: " + str(folder))
+    # Each immutable generation must keep its own encoder pin across upgrades.
+    files["apps/telemetry/requirements.txt"] = folder.parent / "requirements.txt"
     for path in tree_files(folder):
         files[str(Path("apps/telemetry/getbible_telemetry") / path.relative_to(folder))] = path
     for helper in HELPERS:

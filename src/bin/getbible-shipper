@@ -4,14 +4,16 @@
 import sys
 from pathlib import Path
 
-# The API virtual environments never import the isolated Parquet writer.
-sys.path.insert(0, "/usr/lib/getbible-logs/pyarrow-27.0.0/" + sys.implementation.cache_tag)
 base = Path(__file__).resolve().parent
 for path in (base / "apps" / "telemetry", base.parent / "apps" / "telemetry"):
     if path.is_dir():
         sys.path.insert(0, str(path))
         break
 
+from getbible_telemetry.encoder import TARGET
+
+# Only the log workers add the release's isolated Parquet writer.
+sys.path.insert(1, str(TARGET))
 from getbible_telemetry.cli import main
 
 if __name__ == "__main__":
