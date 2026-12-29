@@ -1,18 +1,10 @@
-"""Read-only capacity diagnostics, including configuration ownership.
-
-This reader deliberately does not open TelemetryStore: capacity diagnosis must
-remain available when the collector needs a schema migration. It reads one
-bounded metadata row and never migrates, creates or resets a database.
-"""
+"""Read bounded CLI health snapshots and identify configuration owners."""
 from __future__ import annotations
 
 import json
-from contextlib import closing
 import os
 from pathlib import Path
 import shlex
-import sqlite3
-from types import SimpleNamespace
 from typing import Any
 
 from .capacity import capacity_report, GIB
@@ -44,18 +36,15 @@ def read_capacity(path: str | os.PathLike[str], config: str | os.PathLike[str],
                   environment: str | os.PathLike[str], *, now: float | None = None) -> dict[str, Any]:
     result: dict[str, Any]
     try:
-        # A corrupt/locked database is not allowed to block management.
-        with closing(sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            db.execute("PRAGMA query_only=ON")
-            result = capacity_report(SimpleNamespace(db=db), now=now)
-    except (sqlite3.Error, ValueError, TypeError, KeyError, OSError):
+        result = capacity_report(path, now=now)
+    except (ValueError, TypeError, KeyError, AttributeError, OSError):
         result = {"state": "unavailable", "limits": [], "collection": {"state": "unknown"},
-                  "note": "Capacity history is unavailable. Inspect the collector, reporting preparation and filesystem; no history was modified."}
+                  "note": "No capacity sample. Inspect getbible-shipper.service and getbible logs status."}
     saved = read_config(config)
     captured = read_config(environment)
     for row in result.get("limits", []):
         key = row.get("setting")
-        if key not in {"TELEMETRY_MAX_GIB", "TELEMETRY_SPOOL_MAX_GIB", "GETBIBLE_MEMORY_LIMIT",
+        if key not in {"RUSTFS_SPOOL_ALERT_GIB", "GETBIBLE_MEMORY_LIMIT",
                        "GETBIBLE_CPU_LIMIT", "GETBIBLE_PIDS_LIMIT"}:
             row["configuration"] = {"owner": "host", "value": None, "editable": False}
         elif key.startswith("GETBIBLE_"):

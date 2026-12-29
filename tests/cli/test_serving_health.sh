@@ -21,19 +21,19 @@ curl() { printf '%s\n' "$*" >> "$T/calls"; [[ -z "$FAIL" || "$*" != *"$FAIL"* ]]
 systemctl() { [[ "$*" == 'is-active --quiet nginx.service' ]]; }
 : > "$T/calls"
 healthcheck_main "$T"
-[[ "$(wc -l < "$T/calls")" == 4 ]]
+[[ "$(wc -l < "$T/calls")" == 3 ]]
 grep -qF -- '--unix-socket /run/mcp.sock' "$T/calls"
-grep -qF 'Host: dashboard.example.test' "$T/calls"
+if grep -qF getbible-dashboard "$T/calls"; then echo "Stale dashboard probed" >&2; exit 1; fi
 # The existence of broken unselected candidates or failed upgrade state does
 # not falsify the readiness of selected, still-serving generations.
 mkdir -p "$T/opt/getbible/query/v2/deployments/rejected" "$T/var/lib/getbible/state"
 printf 'STATUS=failed\n' > "$T/var/lib/getbible/state/image-update.conf"
 healthcheck_main "$T"
-for FAIL in query.sock mcp.sock getbible-dashboard/http.sock __getbible_health; do
+for FAIL in query.sock mcp.sock __getbible_health; do
     if healthcheck_main "$T"; then printf 'Failed service accepted: %s\n' "$FAIL" >&2; exit 1; fi
 done
 FAIL=getbible-dashboard/http.sock
-printf 'DASHBOARD_ENABLED=false\n' > "$T/run/getbible/dashboard.conf"
+rm "$T/run/getbible/dashboard.conf"
 healthcheck_main "$T"
 FAIL=''
 # Disabled endpoints and domains may retain failed or missing generations.
@@ -59,4 +59,4 @@ mv "$T/runtime-saved.env" "$T/opt/getbible/query/v2/active/runtime.env"
 rm "$T/opt/getbible/mcp/mcp_example_test/active/.socket"
 if healthcheck_main "$T" 2>/dev/null; then echo 'Missing selected MCP socket accepted' >&2; exit 1; fi
 [[ "$(cat "$T/var/lib/getbible/state/image-update.conf")" == STATUS=failed ]]
-printf 'Serving health covers selected runtimes, MCP and enabled dashboard without mutating upgrade state\n'
+printf 'Serving health covers selected runtimes and MCP without mutating upgrade state\n'

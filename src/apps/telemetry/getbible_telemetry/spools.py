@@ -1,10 +1,10 @@
-"""Reclaim committed, closed transport spools without inspecting other processes.
+"""Check or reclaim closed transport spools without inspecting other processes.
 
 A Linux read lease fails while *any* writable descriptor exists. This is a
 kernel-enforced check, unlike a /proc walk which a rootful Docker container may
 not be permitted to perform. Unsupported filesystems fail closed. This helper
 runs in a separate, single-threaded process so adopting a file owner's effective
-UID for the lease cannot change the collector's or sampler's credentials.
+UID for the lease cannot change the shipper's credentials.
 """
 from __future__ import annotations
 
@@ -13,16 +13,34 @@ import errno
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import stat
+import subprocess
 import sys
 from typing import Any
+
+LIVE = re.compile(r"(.+\.log)-rustfs-(\d{8}T\d{6}Z)-([0-9a-f]{32})\.spool")
+
+
+def inspect_spool(path: Path, info: os.stat_result, *, remove: bool = False) -> str:
+    """Probe the lease before upload and require it again after PUT acknowledgement."""
+    item = {"path": str(path), "identity": f"{info.st_dev}:{info.st_ino}",
+            "size": info.st_size, "mtime_ns": info.st_mtime_ns, "remove": remove}
+    result = subprocess.run([sys.executable, "-IB", str(Path(__file__).absolute())],
+                            input=json.dumps([item]), capture_output=True, text=True, timeout=5, check=True)
+    answer, = json.loads(result.stdout)
+    if answer.get("identity") != item["identity"] or answer.get("path") != item["path"]:
+        return "helper_failed"
+    if answer.get("removed" if remove else "closed"):
+        return "ok"
+    return answer.get("reason", "helper_failed")
 
 
 def reclaim(item: dict[str, Any]) -> dict[str, Any]:
     path = Path(item["path"])
     result = {"path": str(path), "identity": item["identity"], "removed": False}
-    if path.parent.name != "archive" or ".log-" not in path.name or not path.name.endswith(".spool"):
+    if path.parent.name != "archive" or (item.get("remove") and not LIVE.fullmatch(path.name)):
         return {**result, "reason": "not_a_transport_spool"}
     fd = archive = None
     original_uid = os.geteuid()
@@ -65,10 +83,13 @@ def reclaim(item: dict[str, Any]) -> dict[str, Any]:
                 or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
                 != (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)):
             return {**result, "reason": "source_changed_or_opening"}
+        if not item.get("remove"):
+            return {**result, "closed": True}
         # Producers open their active .log path, never a closed archive name.
         # Keep the lease until after unlink so no existing writer is overlooked.
         operation = "unlink"
         os.unlink(path.name, dir_fd=archive)
+        os.fsync(archive)
         return {**result, "removed": True}
     except FileNotFoundError:
         return {**result, "reason": "source_missing"}
@@ -96,7 +117,7 @@ def reclaim(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
-    # Input comes only from the root collector's bounded cleanup batch.
+    # Input comes only from the shipper's bounded lease checks.
     items = json.loads(sys.stdin.buffer.read(256 * 1024))
     if not isinstance(items, list) or len(items) > 32:
         raise ValueError("Expected at most 32 committed transport spools")

@@ -18,7 +18,7 @@ for lib in core platform ui config deployment registry resources users telegram 
     # shellcheck source=/dev/null
     source "$GB_REPO_DIR/src/lib/$lib.sh"
 done
-for extra in analytics cloudflare update doctor golive dashboard mcp menu; do
+for extra in cloudflare update doctor golive infrastructure mcp menu; do
     # shellcheck source=/dev/null
     [[ -f "$GB_REPO_DIR/src/lib/$extra.sh" ]] && source "$GB_REPO_DIR/src/lib/$extra.sh"
 done
@@ -113,18 +113,12 @@ Pages and OpenAPI (every domain page, endpoint page and document is public)
 
 Observability
   logs DOMAIN [access|error|app|journal] [ENDPOINT] [--lines N]
-  logs archives DOMAIN | logs rotate
-  logs reset --discard-history           start a fresh traffic history; keep raw logs and settings
-  analytics [--window today|24h|7d|30d|all] [--domain D] [--json]
+  logs status [--json]                   local queue, uploads and import progress
+  logs check                             write a single RustFS probe object
+  logs backfill [start|status|stop]      independent, resumable 3.x import
+  logs archives DOMAIN                   list local queue files
   mcp status|configure|update|rollback DOMAIN
                                          dedicated domain root covering all API versions
-  dashboard status|enable DOMAIN|apply|update|disable
-                                         update installs/restarts the current dashboard;
-                                         status compares manager, installed and running releases
-  dashboard password set [--stdin]|reset
-  dashboard sessions [revoke ID|all] | blocks | unblock IP
-                                         private management dashboard; password and
-                                         Telegram sign-in, 30-day revocable sessions
   runtime DOMAIN cache ENDPOINT info|warm|drop|reload|refresh-source [TRANSLATION]
                                          inspect or manage resident translation data
 
@@ -187,7 +181,6 @@ gb_system_init() {
     gb_environment_telegram || return 1
     tg_install_helper || return 1
     sync_install_tools || return 1
-    logs_render_rotation || return 1
     infrastructure_ensure
 }
 
@@ -206,7 +199,6 @@ cmd_container_init() {
         nginx_render_global "$stage" || return 1
         cp -a "$stage/." "$GB_NGINX/" || return 1
     fi
-    dashboard_restore_route || return 1
     mcp_restore || return 1
     if [[ -n "$(ep_list_by_type runtime)" ]]; then
         endpoint_source_type runtime
@@ -427,12 +419,7 @@ cmd_token() {
 cmd_logs() {
     local domain="${1:-}" which="${2:-access}" lines=200 label=""
     case "$domain" in
-        rotate) gb_system_init; logs_rotate_now; return ;;
-        reset)
-            [[ $# -eq 2 && "$2" == --discard-history ]] || gb_die "logs reset requires --discard-history"
-            gb_system_init
-            logs_reset_history --discard-history
-            return ;;
+        status|check|backfill) logs_delivery "$@"; return ;;
         archives) logs_archives "${2:?domain}"; return ;;
         "") gb_die "logs DOMAIN [access|error|app|journal] [ENDPOINT] [--lines N]" ;;
     esac
@@ -562,13 +549,6 @@ main() {
             # acquire the deployment lock or save defaults merely to inspect.
             if [[ "${1:-}" != realign ]]; then gb_system_init; fi
             resources_cli "$@" ;;
-        dashboard)
-            if [[ "${1:-status}" == status ]]; then
-                gb_require_root
-            else
-                gb_system_init
-            fi
-            dashboard_cli "$@" ;;
         mcp) gb_system_init; mcp_cli "$@" ;;
         list) ep_list ;;
         status)
@@ -620,13 +600,12 @@ main() {
             if [[ -z "${1:-}" ]]; then logo_status_text; else logo_set_system "$1" && endpoint_apply_all; fi ;;
         docs) gb_require_root; pages_cli "${1:?domain}" publish ;;
         logs) cmd_logs "$@" ;;
-        analytics) analytics_cli "$@" ;;
         capacity) capacity_cli "$@" ;;
         telegram)
             gb_system_init
             case "${1:-}" in
                 enable) tg_configure ;;
-                configure) shift; dashboard_telegram_configure "$@" ;;
+                configure) shift; infrastructure_telegram_configure "$@" ;;
                 disable) cfg_set "$GB_TELEGRAM_CONF" TELEGRAM_ENABLED false; gb_log "Telegram disabled." ;;
                 test) tg_test ;;
                 *) gb_die "telegram enable|disable|test" ;;

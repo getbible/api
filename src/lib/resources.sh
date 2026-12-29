@@ -138,8 +138,8 @@ resources_status() {
 resources_realign_plan() {
     local budget="${1:-}" format="${2:-json}"
     local -a args=(--realign --config "$GB_GLOBAL_CONF" --format "$format"
-        --telemetry-db "$GB_VAR/telemetry/traffic.sqlite3" --environment "$GB_ENVIRONMENT_CONF" --storage-state "$GB_VAR/storage"
-        --storage-path "data=$GB_SRV" --storage-path "runtime=$GB_OPT" --storage-path "telemetry=$GB_VAR"
+        --capacity-snapshot "$GB_VAR/shipper/capacity.json" --environment "$GB_ENVIRONMENT_CONF" --storage-state "$GB_VAR/storage"
+        --storage-path "data=$GB_SRV" --storage-path "runtime=$GB_OPT" --storage-path "shipper=$GB_VAR"
         --storage-path "cache=$GB_CACHE")
     [[ -z "$budget" ]] || args+=(--realign-budget "$budget")
     resources_plan "${args[@]}"

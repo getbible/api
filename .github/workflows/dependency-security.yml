@@ -75,35 +75,3 @@ jobs:
             ${{ runner.temp }}/python-audit.json
           if-no-files-found: warn
           retention-days: 14
-
-  dashboard:
-    name: Dashboard dependencies
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Verify the complete dashboard lockfile
-        working-directory: src/apps/dashboard/ui
-        run: npm ci --ignore-scripts --no-audit --no-fund --include=dev --include=optional --include=peer
-      - name: Verify vendored assets match the audited packages
-        working-directory: src/apps/dashboard/ui
-        run: npm run vendor:check
-      - name: Audit runtime and development dependencies at every severity
-        working-directory: src/apps/dashboard/ui
-        run: |
-          npm audit --audit-level=info --include=dev --include=optional --include=peer --json \
-            | tee "$RUNNER_TEMP/dashboard-audit.json"
-      - name: Preserve audit evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: dependencies-dashboard
-          path: ${{ runner.temp }}/dashboard-audit.json
-          if-no-files-found: warn
-          retention-days: 14

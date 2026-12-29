@@ -1,15 +1,13 @@
-"""The helper programs under src/bin: render, tokens, analytics."""
+"""The helper programs under src/bin: render, tokens."""
 
 from __future__ import annotations
 
-import gzip
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -60,66 +58,3 @@ class TokensTest(unittest.TestCase):
             expired = json.loads(run("getbible-tokens", store, "add", "--label", "old", "--expires", "2000-01-01").stdout)
             self.assertEqual(run("getbible-tokens", store, "count").stdout.strip(), "0")
             self.assertIn(expired["id"], run("getbible-tokens", store, "list").stdout)
-
-
-class AnalyticsTest(unittest.TestCase):
-    def test_totals_and_unique_callers(self) -> None:
-        now = datetime.now(timezone.utc).isoformat()
-        request_number = 0
-
-        def line(**fields):
-            nonlocal request_number
-            request_number += 1
-            base = {"time": now, "host": "a", "endpoint": "a", "version": "v2", "remote_addr": "203.0.113.5", "method": "GET",
-                    "uri": "/v2/kjv/1/1.json", "status": 200, "bytes": 512, "request_length": 100, "request_time": 0.01,
-                    "upstream_time": "-", "cache": "-", "referer": "", "user_agent": "curl", "request_id": "x", "token": "",
-                    "scheme": "https", "protocol": "HTTP/2.0", "tls": "TLSv1.3", "country": "-"}
-            base.update(fields)
-            base["request_id"] = str(request_number)
-            return json.dumps(base)
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "a.test" / "archive").mkdir(parents=True)
-            (root / "b.test").mkdir()
-            (root / "a.test" / "access.log").write_text("\n".join([
-                line(), line(), line(remote_addr="2001:db8::1"), line(remote_addr="2001:db8::2"), line(remote_addr="2001:db9::1"),
-                line(token="tk_1", remote_addr="198.51.100.1"), line(method="OPTIONS"), line(status=429), "garbage",
-                line(status=404, uri="/v2/x.json?y=1"),
-            ]) + "\n")
-            with gzip.open(root / "a.test" / "archive" / "access.log-20260101.gz", "wt") as handle:
-                handle.write(line(remote_addr="203.0.113.9") + "\n")
-            (root / "b.test" / "access.log").write_text("\n".join([
-                line(endpoint="b"), line(endpoint="b", token="tk_1", remote_addr="198.51.100.2", cache="HIT"), line(endpoint="b", cache="MISS"),
-            ]) + "\n")
-            database = str(root / "traffic.sqlite3")
-            run("getbible-telemetry", "collect", "--once", "--db", database, "--log-root", str(root))
-            report = json.loads(run("getbible-analytics", "--db", database, "--window", "24h", "--json").stdout)
-            a, b, combined = report["endpoints"]["a.test"], report["endpoints"]["b.test"], report["combined"]
-            self.assertEqual((a["total_calls"], a["unique_callers"], a["preflights"], a["rate_limited"], a["malformed_lines"]), (9, 5, 1, 1, 1))
-            self.assertEqual(a["status"], {"2xx": 7, "4xx": 2})
-            self.assertEqual(a["top_paths"][0], ["/v2/kjv/1/1.json", 8])
-            self.assertEqual((b["total_calls"], b["unique_callers"], b["cache_hit_ratio"]), (3, 2, 0.5))
-            self.assertEqual((combined["total_calls"], combined["unique_callers"], combined["unique_tokens"]), (12, 5, 1))
-            text = run("getbible-analytics", "--db", database, "--window", "7d").stdout
-            self.assertIn("unique callers (union): 5", text)
-            self.assertNotIn("203.0.113", text)
-
-
-class SettingsTest(unittest.TestCase):
-    def test_validation(self) -> None:
-        from getbible_api_common.settings import LibrarianSettings, ServiceSettings
-        with self.assertRaises(ValueError):
-            LibrarianSettings(version="two")
-        with self.assertRaises(ValueError):
-            ServiceSettings(prefix="QUERY", default_translation="Not Valid!")
-        with self.assertRaises(ValueError):
-            ServiceSettings(prefix="QUERY", default_translation="kjv", allowed_translations=("aov",))
-        settings = ServiceSettings(prefix="QUERY", default_translation="KJV", allowed_translations=("KJV", "aov"))
-        self.assertEqual(settings.default_translation, "kjv")
-        self.assertTrue(settings.translation_allowed("AOV"))
-        self.assertFalse(settings.translation_allowed("vulgate"))
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -523,7 +523,7 @@ def management_observations(args) -> dict:
             break
     try:
         from getbible_telemetry.diagnostics import read_capacity
-        capacity = read_capacity(getattr(args, "telemetry_db", "/var/lib/getbible/telemetry/traffic.sqlite3"),
+        capacity = read_capacity(getattr(args, "capacity_snapshot", "/var/lib/getbible/shipper/capacity.json"),
                                  getattr(args, "config", "/etc/getbible/getbible.conf"),
                                  getattr(args, "environment", "/run/getbible/environment.conf"))
     except ImportError:
@@ -632,7 +632,7 @@ def realignment(args) -> dict:
             "allocation": allocation, "endpoints": comparisons, "domains": domains,
             "management": management_observations(args),
             "limitations": ["Storage figures are filesystem availability, not corpus usage; no data tree is scanned and no storage quota is changed.",
-                            "Storage guard and telemetry collector retain separate service limits. Runtime realignment does not repair their failures or raise those limits.",
+                            "Storage guard and RustFS shipper retain separate service limits. Runtime realignment does not repair their failures or raise those limits.",
                             "Deployment CPU/memory caps remain operator-owned. Measurements under representative traffic determine throughput; this plan is not a universal optimum.",
                             "Apply uses normal runtime deployments for the listed domains and the installed manager's current code/configuration; it may also bring those domains to the installed runtime code version.",
                             "Selected settings describe the active generation files; normal readiness and live cgroup overlap checks remain required during apply."]}
@@ -687,7 +687,7 @@ def main() -> int:
     parser.add_argument("--config", default="/etc/getbible/getbible.conf")
     parser.add_argument("--storage-path", action="append", default=[], metavar="NAME=PATH")
     parser.add_argument("--storage-state", default="/var/lib/getbible/storage")
-    parser.add_argument("--telemetry-db", default="/var/lib/getbible/telemetry/traffic.sqlite3")
+    parser.add_argument("--capacity-snapshot", default="/var/lib/getbible/shipper/capacity.json")
     parser.add_argument("--environment", default="/run/getbible/environment.conf")
     parser.add_argument("--policy", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--authoritative", action="append", default=[])

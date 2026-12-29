@@ -24,7 +24,7 @@ changes through the menu or `sudo getbible-api settings set KEY VALUE`;
 `settings environment` shows effective values and their sources. A variable
 passed to one native command affects that invocation; use saved settings for
 values that must survive reboot. Native defaults retain managed TLS and do not
-enable Cloudflare or the dashboard automatically.
+enable Cloudflare automatically.
 
 Docker startup captures supported nonempty `GETBIBLE_*` values for systemd and
 reconciles existing runtime resource and cache settings. Recreating the container
@@ -138,9 +138,8 @@ The first two commands are read-only. They report effective CPU capacity,
 physical and cgroup-limited RAM, available memory, filesystem byte/inode
 headroom, configuration ownership, and selected versus proposed runtime
 settings. They do not walk the Bible corpus or initialize an installation.
-The existing capacity observations also distinguish collection/reclamation
-problems from a request for more storage. Missing or stale observations are
-reported explicitly.
+The existing capacity observations include log delivery and filesystem
+pressure. Missing or stale observations are reported explicitly.
 
 Docker uses its finite effective cgroup memory allowance; the container cannot
 raise the deployment's CPU or memory ceiling. An existing explicit application
@@ -173,7 +172,7 @@ subject to their existing precedence and hardware bounds.
 
 The same review and apply controls are available under Settings > Deployment
 settings > Hardware alignment and runtime memory budget. Alignment does not
-increase telemetry allowances to conceal failed cleanup, remove data, change
+change log delivery, remove data, change
 storage admission policy, or change the host's container configuration.
 
 ```sh
@@ -187,15 +186,13 @@ getbible runtime search.example.org v2 set WORKERS auto
 getbible resources apply
 ```
 
-The domain menu's Translation memory screen and dashboard use the same
+The domain menu's Translation memory screen uses the CLI's
 allowlisted control helper. It fans out to every serving worker, reports each
 PID and its measured RSS/private memory, and includes Librarian's per-translation
 estimated cache usage. RSS includes shared pages and must not be summed as if
 it were unique physical memory. Partial worker failures are reported explicitly.
-The dashboard groups resident data by translation first; selecting one opens
-the per-worker layer. Query chapters, search verses/index and snapshots have
-separate columns. Warm-list configuration describes startup intent, while the
-resident table and readiness state describe current observed memory.
+Warm-list configuration describes startup intent. Check worker reports and
+readiness for current observed memory.
 
 Control listeners are private mode-0600 Unix sockets below the endpoint cache
 directory, started after fork. Only root and the runtime service UID may use
@@ -244,70 +241,39 @@ after 24 hours; committed charges do not expire merely with time.
 Snapshot and reservations live in
 `/var/lib/getbible/storage`.
 
-This is an application admission guard, not a filesystem quota. Git fetches,
-telemetry and other writers can consume space between samples; snapshots plus
-outstanding reservations may conservatively count some storage twice. A strict
-physical bound requires a host-supported filesystem quota. Never remove the
-live corpus to reclaim room. Telemetry has its own oldest-first retention cap;
-the dashboard reports both budgets and measured usage.
+This guard controls application admission. Git fetches, pending log files and
+other writers can consume space between samples. Snapshots plus outstanding
+reservations may conservatively count some storage twice. A strict physical
+bound requires a host-supported filesystem quota. Never remove the live
+corpus or pending files to reclaim room.
 
-Service failure alerts share durable incident records under
-`/var/lib/getbible/telemetry/service-alerts` between systemd and the collector.
-The first failure reports the unit's result and exit status;
-continuing failures send bounded reminders instead of one message per retry.
-A retry in `activating` state or `reset-failed` is not recovery. Storage recovery
-also requires a newer complete, fresh accounting snapshot. An ingested rotated
-telemetry spool is not necessarily closed: `getbible capacity --json` reports
-the reclamation reason before any safe removal. Keep unread files and files
-with writable descriptors intact.
+## Log delivery and storage pressure
 
-## Measuring reporting cost
-
-On a **disposable host** with free space for a temporary database, start with
-a small synthetic history. Increase the number of rows only after checking
-available space and the database, WAL and temporary file sizes. The default
-nine-million-request fixture can require many GiB. Do not run it on a live
-installation or use its history as a fixture.
+The live shipper rotates files by size or time (defaults of 8 MiB and 15
+seconds). Local storage must accommodate an outage. Estimate the required
+space from the peak sustained rate of **uncompressed** local log bytes times
+the outage duration, then allow headroom for active writers, retry files,
+old history, backups and deployments. Monitor free blocks and inodes.
+`GETBIBLE_RUSTFS_SPOOL_ALERT_GIB=1` sets an alert threshold. Crossing it
+does not authorize deleting unshipped files.
 
 ```sh
-python3 tests/performance/reporting.py --rows-per-day 1000 --days 30
-python3 tests/performance/reporting.py --rows-per-day 10000 --days 30 --repeat 3
+getbible logs status --json
+getbible capacity --json
 ```
 
-The Reporting performance workflow runs the full 300,000 requests per day
-for 30 days when reporting code changes. It also supports manual runs. The
-seven-day artifact records per-query timings, errors, the p95 and maximum
-across the report samples, and available disk before and after the exercise.
-Compare like windows and scopes, including query v3 and errors only. The
-mixed-scope p95 is a benchmark statistic, not an individual API's latency.
+Check delivery progress and the age of observations. Confirm RustFS is
+accepting new objects before starting historical import. Import runs in a
+separate service with `GETBIBLE_RUSTFS_BACKFILL_MIB_PER_SECOND=4` by
+default. If API latency, memory pressure or disk contention increases, stop
+the import with `getbible logs backfill stop`. Preserve its checkpoints and
+original sources. See [LOGGING.md](LOGGING.md) for restart and verification.
 
-Both runs cover Live (900 seconds), 24 hours, seven days and 30 days while
-another connection ingests requests. Each report ends at a fixed boundary
-before the new writes so its expected totals are deterministic. Check
-`ok`, failures, late joins and ingestion progress before comparing timings.
-Reader CPU seconds exclude the ingest thread. Elapsed seconds include waits.
-Process peak RSS includes fixture creation, backfill, reads and writes together.
-History file sizes include the database, WAL and shared memory at the end of
-backfill. These are separate from transport spools, backup space and image
-layers. Repeat each revision under equivalent limits, storage and competing
-load. Keep the per-report timeout fixed.
-
-In the [initial 3.8.0 reporting run](https://github.com/getbible/api/actions/runs/52025351460/job/160858953015),
-the nine-million-row fixture used 8.04 GiB including WAL and shared memory.
-The benchmark process peaked at 44.2 MiB RSS. All 32 checks passed with
-99.96 concurrent inserts per second. The mixed p95 was 1.55 seconds and
-the slowest report took 1.99 seconds. This fixture repeats 64 distinct
-profiles. It cannot predict storage for high-cardinality client populations,
-resident corpus caches or a production container. Keep space for temporary
-files and backups in addition to the database and transport logs.
-
-A sparse history can contain hundreds of gaps. Reports reuse just the ready
-hours in the requested snapshot, skip gaps with no records and read late or
-partial intervals directly from canonical history. This avoids SQLite's limit
-on compound queries and preserves exact distinct counts across intervals.
-Existing schema 3 data needs no conversion. An older release that fails with
-`too many terms in compound SELECT` can use a shorter window until the
-updated reporting code is installed and applied. Keep the existing history.
+Service failure alerts share durable incident records under
+`/var/lib/getbible/shipper/service-alerts`. The first failure reports the
+unit's result and exit status. Continuing failures send bounded reminders.
+A retry in `activating` state or `reset-failed` cannot establish recovery.
+Storage recovery also requires a newer complete, fresh accounting snapshot.
 
 The planner tests check allocation at the admission boundary. A plan that
 fits the desired ceilings can still be blocked during replacement if live
@@ -340,17 +306,15 @@ The Docker job additionally measures idle and warmed multi-version fixtures,
 reports the Docker image size and, with sufficient runner storage, a gzip
 level 1 archive of `docker image save`. Registry compression and reused layers
 can give different transfer sizes. The allocated-byte snapshots include offline
-interpreters, wheels, deployed and retained releases, caches, telemetry, logs,
+interpreters, wheels, deployed and retained releases, caches, shipper state, logs,
 backups and free backup space. Spools are a subset of logs. Never add free
 space to allocated sizes. These observations use disposable fixtures only
 and cannot establish an operator's sizing profile.
 
 During Docker realignment, `disposable-overlap` records p95 HTTP latency for
-query, search and static fixture reads, uncached query and search readiness
-probes, and p95 overview time including startup under the dashboard account. The installed collector rotates logs with a
-temporary 1 KiB threshold while nginx serves requests. Every successful
-logged fixture request ID must reach canonical history through the normal collector
-within 45 seconds of the workload ending. Missing records, HTTP errors and
-failed reports fail acceptance. Compare free log space with the surrounding
-cgroup sample and backup space. This fixture checks continuity under replacement
-with small synthetic datasets. Size production caches from host measurements.
+query, search and static fixture reads and uncached query/search readiness.
+In this disposable profile RustFS credentials are absent. Within 15 seconds
+of the workload ending, all successful logged fixture request IDs must appear
+in the local buffers or rotated files. Missing records or HTTP errors fail
+acceptance. This exercises local continuity during replacement. Measure
+delivery to the selected RustFS endpoint and size caches on the target host.

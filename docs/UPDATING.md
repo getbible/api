@@ -1,5 +1,32 @@
 # Updating and recovery
 
+## Moving from 3.x to 4.0
+
+1. Keep the 3.x collector and rotation timer stopped during preservation.
+   Closing the dashboard has no effect on either. Confirm the installation
+   and mounted paths before working on them. Check free space on the logs
+   filesystem while the APIs continue writing.
+2. Make a consistent, protected backup of the whole deployment. Preserve
+   `/var/lib/getbible/telemetry`, including `traffic.sqlite3` and any journal
+   or WAL companions, `/var/log/getbible` and `/var/backups/getbible` together.
+   A raw copy of an actively changing database or log tree can be inconsistent.
+   Use a consistent snapshot or arrange a planned stop. Keep backups outside
+   the installation. Never reset history to prepare an upgrade.
+3. Set up the RustFS bucket, write-only identity and root-only credential
+   files as described in [LOGGING.md](LOGGING.md). On Docker, merge the 4.x
+   [Compose settings](DOCKER.md#rustfs-log-delivery) into the deployment,
+   preserving the project name, existing mounts and public API settings.
+   Replace the image only after the selected 4.x build is available. On a
+   native host, install the new package or update the checkout and dependencies,
+   then apply the management target as described below.
+4. Verify service health and `logs status --json` separately. The old dashboard,
+   broker, collector and rotation units are retired. Remove obsolete external
+   dashboard routes separately. The CLI now handles management.
+5. Once delivery works, follow the [historical import procedure](LOGGING.md)
+   to start backfill explicitly. Preserve the originals and backups. Never
+   point a 3.x container at these live volumes for rollback. Its collector can
+   resume oldest-first pruning.
+
 ## Docker image updates
 
 From the Docker host, open the menu or a root command shell using the container
@@ -13,8 +40,7 @@ docker exec -it --user root <container-name> /bin/bash
 ```
 
 Inside the root shell, run `getbible` commands without `sudo`. For example,
-`getbible dashboard update` followed by `getbible dashboard status` updates and
-verifies the installed dashboard. Use `exit` to return to the host for the
+`getbible logs status --json` shows local delivery progress. Use `exit` to return to the host for the
 Docker image commands below.
 
 Docker installations run the shared manager package installed in
@@ -33,7 +59,7 @@ This replaces the whole system container and causes a service restart; allow
 the configured graceful stop period. Mounted configuration, numeric account
 identities, data, interpreters and saved runtime generations survive. After
 restoring the saved services, `getbible-image-update.service` automatically applies
-a new or previously unapplied image to the dashboard, telemetry and enabled
+a new or previously unapplied image to management services, log shipping and enabled
 endpoints. It uses bundled dependencies, checks runtime candidates before
 switching traffic, and preserves previous generations on failure. It does not
 fetch or scan Bible source data, issue certificates or change public DNS.
@@ -64,17 +90,18 @@ The compatible offline bundle is checked before changing saved selections. Nativ
 interpreter for rollback in both modes. Inside the container, both `getbible self-update`
 and `getbible-api self-update` direct the operator to replace the image on the host.
 
-Telemetry history remains in place. Before the collector starts, updates inspect
-the stored schema version and apply supported versioned migrations, including
-schemas 1 and 2 through schema 3, after a protective backup under `/var/backups/getbible/telemetry`.
-Requests, events, metrics, retention records, metadata and ingestion cursors are
-preserved. Database schema versions are independent of image releases and Bible
-API versions; the stored database version determines the migration. The current
-schema is unchanged; unknown or newer schemas remain intact and report a failure.
-There is no update-time history reset. Bible source files remain unchanged.
-Schema 3 prepares historical reporting summaries incrementally after startup;
-the dashboard retries reports while their history is being prepared. This work
-runs in the collector and does not redeploy public API workers.
+The live shipper handles new records independently of historical import.
+Legacy sources remain on disk. A successful image update neither imports them
+nor confirms remote delivery. After updating, use these root-shell checks.
+
+```sh
+getbible logs status --json
+getbible logs check
+getbible capacity --json
+```
+
+`logs check` writes a separate conditional PUT probe. Confirm the live queue
+is draining and check free space before starting the historical import.
 
 `latest` follows accepted merges into `main`; it is not an automatic updater. Pulling and
 recreating is still necessary. Numbered tags provide repeatability. Returning
@@ -108,7 +135,7 @@ Manual application leaves systemd's previous exit result intact. Under the
 management lock, the manager captures the failed oneshot's boot identity and
 monotonic exit time. It publishes that evidence as `MANUAL_REPAIR` with the
 verified release only when the final plan confirms every required target.
-The collector can then announce recovery once for that exact failed execution.
+The service monitor can then announce recovery once for that exact failed execution.
 A later failure, a missing service observation, a partial application or a
 matching version alone cannot establish recovery. Use the next fresh health
 sample to confirm the incident cleared. Do not use `systemctl reset-failed`
@@ -186,17 +213,21 @@ staged: an update never requests a certificate or changes DNS for them. An
 update rewrites every generated page and OpenAPI document; the ones an
 operator has taken over are left alone (`PAGES.md`).
 
-Explicit updates also install the current collector, dashboard and management
-service code. The broker finishes accepted jobs and preserves their results
-before restarting; issued credentials remain available until collected or their
-existing one-use window expires. Saved settings and state stay outside the
-checkout under `/etc/getbible` and `/var/lib/getbible`. Updating source never
-replaces those values with the example configuration.
-An unavailable telemetry collector or a reporting-specific backup/migration
-failure is recorded as an incomplete management target, but does not prevent
-independent selected API targets from proceeding. Unknown history is never reset. Use `dashboard
-update` to refresh the dashboard and reporting services without redeploying
-API domains, then `dashboard status` to verify the running release.
+A domain-only update leaves the management target unselected. For the first
+native 4.0 deployment, install the system Python dependencies first (included
+by APT, or run `sudo ./getbible.sh install-deps` for a Git checkout). Apply
+management separately, then configure the [RustFS destination](INSTALL.md#configure-the-rustfs-destination)
+and review the remaining targets before updating domains.
+
+```sh
+sudo getbible-api update --plan
+sudo getbible-api update --target management --yes
+sudo getbible-api logs status --json
+```
+
+Saved settings and state stay under `/etc/getbible` and `/var/lib/getbible`.
+If the shipper fails, check its unit, configuration and queue before retrying.
+The public API targets can still be selected independently.
 
 ## Select targets and verify completion
 
@@ -217,7 +248,7 @@ getbible update --retry --yes
 These examples use `getbible` in the Docker root shell. On a packaged host use
 `sudo getbible-api` with the same arguments. Use the exact IDs reported by your plan: `management`,
 `runtime/DOMAIN/vN` (or `root`), `mcp/DOMAIN`, and `static/DOMAIN`.
-The menu and dashboard's **Upgrade targets** use this same controller. Changed
+The terminal menu's **Upgrade targets** use this same controller. Changed
 eligible targets are selected by default. Clear the selection to perform no
 work. A displayed plan is rechecked under the management writer lock before
 activation, and stale plans must be reviewed again.
@@ -261,27 +292,13 @@ redeploy unselected neighbours to obtain capacity.
 
 ## Management release recovery
 
-Management code, launchers, service templates and frontend assets are staged
-under `/opt/getbible/management/releases`. Validation checks syntax/imports,
-asset references, identity and service-readable permissions before selection.
-The `current` link selects a complete generation; running processes resolve their
-own release rather than importing a mixture of old and newly copied files.
-The private activation journal and retained service definitions allow compatible
-recovery after copy, startup, health-check or interrupted activation failures.
-Unknown journal formats remain intact for inspection.
-
-The database version is inspected before stopping the collector. A current
-schema needs no stop or backup; supported migrations retain a durable snapshot.
-Dashboard reads remain available while reporting migrates, though reports may
-show temporary preparation/unavailability. A failed migration is rolled back by
-SQLite and does not reset history. If a newer schema already committed, old code
-that cannot read it is not restored: the status requires compatible forward
-recovery instead. Reapplying the desired management target retries safely.
-
-An unchanged management release keeps its original version/revision identity.
-`running_latest` compares implementation fingerprints, not just the global image
-number. There is no promise of zero interruption for a whole system-container
-replacement; its shutdown/startup is distinct from a graceful runtime handoff.
+Management code, launchers and service templates are staged under
+`/opt/getbible/management/releases`. The `current` link selects a complete
+generation. The activation journal and retained service definitions allow
+compatible recovery. If no compatible CLI management release exists, inspect
+the failure and retry the management target. Do not re-enable a retired 3.x
+collector or rotation timer. Legacy history remains available for separate
+import. A whole-container replacement still has a shutdown and startup window.
 
 ## Choose the operation
 
@@ -289,16 +306,17 @@ replacement; its shutdown/startup is distinct from a graceful runtime handoff.
 | --- | --- |
 | Docker image replacement | Automatically applies the installed release to management services and enabled endpoints after restoring saved services; an already applied image skips refresh on restart. |
 | `status` | Shows service state and, in Docker, image release, applied release and image-update state. |
-| `dashboard status` | Reports dashboard configuration, installed and running releases, service health and session counts. It leaves settings, units and authentication records untouched, even on a fresh installation. Unavailable authentication counts appear as null. |
+| `logs status [--json]` | Reports live queue and historical import progress. |
+| `logs check` | Sends a unique conditional PUT probe and checks the acknowledgement. |
+| `logs backfill start`, `status`, `stop` | Controls the independent 3.x import. Source files remain in place. |
 | `doctor` | Diagnoses the installation without applying an update. |
 | `self-update` | Uses APT for the packaged manager, fast-forwards the upstream branch for a clean Git checkout, or directs Docker operators to replace the image. Native deployment to hosted domains is a separate action. |
-| `dashboard update` | Stages and validates management code/assets together, activates changed code and verifies the backend; unchanged code is not restarted. Compatible prior code/units are retained for recovery. API runtimes are not redeployed. |
 | `update [DOMAIN]` | Uses the shared target planner. Without a domain, selects eligible changed targets; an interactive invocation presents a checklist. A domain restricts the scope to its targets and does not implicitly select management. Native retains the selected exact Python patch; Docker adopts the newest bundled patch of the selected family. |
 | `update --plan [--json]` | Inspects relevant implementation/configuration, selected generation and serving readiness without changing services or upgrade state. |
 | `update --target ID` | Applies only that target; repeat the option for multiple targets. `--targets ID,ID` is equivalent; `--targets ''` applies nothing. |
 | `update --retry` | Retries failed/interrupted targets. A currently blocked retry reports failure rather than silently succeeding. |
 | `update --force` | Explicitly allows fresh generations for selected unchanged targets. It is not needed for ordinary upgrades. |
-| `capacity [--json]` | Reports measured usage, saturation, collector backlog/throughput and advisory limits without changing any setting. |
+| `capacity [--json]` | Reports measured usage, saturation, log queue observations and advisory limits without changing any setting. |
 | `runtime DOMAIN update` | Rebuilds application dependencies and adopts the latest reviewed patch of each endpoint's selected Python family. `runtime DOMAIN v3 update` does it for one endpoint. |
 | `runtime DOMAIN [vN] update --python 3.14` | Explicitly selects the catalog's current 3.14 patch and creates a new runtime release. An exact catalog patch is also accepted. |
 | `runtime DOMAIN redeploy` | Starts a fresh deployment of every endpoint's current release and settings, rebuilding code only if its inputs changed. |
@@ -421,14 +439,3 @@ service users, upgrades, failure recovery and a request-load smoke test. These
 checks do not establish an enterprise SLA. The source repositories remain authoritative; production
 updates do not run corpus validation or introduce additional monitoring/load
 tests. Maintain the host independently of the application.
-
-### Reporting-schema eligibility
-
-An unchanged management release can still require history preparation. Upgrade
-plans inspect the stored telemetry schema independently of the collector's
-process state: `Type=exec` may briefly report an active process before its
-schema check fails. Required preparation therefore remains selected even when
-code fingerprints match. This inspection is read-only; the normal management
-transaction retains protective backups, runs supported migrations and restarts
-the collector. Unsupported or unreadable history remains intact and the update
-stays incomplete; independent selected APIs can still proceed.

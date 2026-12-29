@@ -40,7 +40,7 @@ check "limits metered"           "burst=250"               "$(cat "$SB/etc/nginx
 check "auth open"                "no token required"       "$(cat "$SB/etc/nginx/getbible/$D/auth.conf")"
 check "sync unit rendered"       "GB_SYNC_REPO=git@github.com:getbible/v2_scripture.git" "$(cat "$SB/etc/systemd/system/getbible-sync-static_example_test-v2.service")"
 check "sync timer monthly"       "OnCalendar=monthly"      "$(cat "$SB/etc/systemd/system/getbible-sync-static_example_test-v2.timer")"
-check "telemetry rotation rendered" "telemetry owns"       "$(cat "$SB/etc/getbible/logrotate.conf")"
+check "RustFS service rendered" "getbible-shipper" "$(cat "$SB/etc/systemd/system/getbible-shipper.service")"
 check "docs page rendered"       "<h1>$D</h1>"             "$(cat "$SB/var/www/getbible/$D/index.html")"
 check "docs list version"        "https://$D/v2/"          "$(cat "$SB/var/www/getbible/$D/index.html")"
 check "endpoint page rendered"   "<h1>$D <code>/v2/</code></h1>" "$(cat "$SB/var/www/getbible/$D/v2/index.html")"

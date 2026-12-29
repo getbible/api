@@ -12,10 +12,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src/apps/telemetry"))
 
-from getbible_telemetry.collector import Collector
+from getbible_telemetry.monitor import Monitor
 from getbible_telemetry.health import HealthInspector
 from getbible_telemetry.service_alerts import ServiceIncidents, main, parse_units, successful
-from getbible_telemetry.store import TelemetryStore
 
 
 UNIT = "getbible-example.service"
@@ -43,7 +42,7 @@ class ServiceAlertsTest(unittest.TestCase):
 
     def image_fixture(self):
         root = self.root / "var"
-        self.incidents = ServiceIncidents(root / "telemetry/service-alerts")
+        self.incidents = ServiceIncidents(root / "shipper/service-alerts")
         state = root / "state/image-update.conf"
         state.parent.mkdir(parents=True)
         unit = "getbible-image-update.service"
@@ -62,17 +61,16 @@ class ServiceAlertsTest(unittest.TestCase):
         self.assertIn("getbible update --plan", state["message"])
         path.write_text("DESIRED_VERSION=2.0.0\nAPPLIED_VERSION=2.0.0\nSTATUS=current\n"
                         "MANUAL_REPAIR=boot-one:100000000\nLAST_ERROR=\n")
-        with TelemetryStore(self.incidents.directory.parent / "traffic.sqlite3") as store:
-            collector = Collector(store, str(self.root))
-            with patch.object(collector, "_notify") as notify:
-                for now in (151, 206, 87000):
-                    sample = {"available": True, "sampled_at": now, "boot_id": "boot-one",
-                              "monotonic": now, "conditions": {"service:" + unit: {
-                                  "unhealthy": True, "unit_state": values}}}
-                    collector.health({"services": sample}, {}, now=now)
-                notify.assert_called_once()
-                self.assertIn("manual", notify.call_args.args[2].lower())
-                self.assertIn("systemd", notify.call_args.args[2])
+        collector = Monitor(self.incidents.directory.parent, self.root)
+        with patch.object(collector, "_notify") as notify:
+            for now in (151, 206, 87000):
+                sample = {"available": True, "sampled_at": now, "boot_id": "boot-one",
+                          "monotonic": now, "conditions": {"service:" + unit: {
+                              "unhealthy": True, "unit_state": values}}}
+                collector.health({"services": sample}, {}, now=now)
+            notify.assert_called_once()
+            self.assertIn("manual", notify.call_args.args[2].lower())
+            self.assertIn("systemd", notify.call_args.args[2])
         self.assertFalse(self.incidents.snapshot()[unit]["active"])
         path.write_text("STATUS=updating\n")
         self.assertIsNone(self.observe(values, now=87050, unit=unit)[1])
@@ -183,32 +181,21 @@ class ServiceAlertsTest(unittest.TestCase):
 
     def test_collector_deduplicates_onfailure_and_preserves_missing_unit(self):
         self.observe(observation())  # OnFailure already sent the immediate alert.
-        with TelemetryStore(self.root / "traffic.sqlite3") as store:
-            collector = Collector(store, str(self.root))
-            with patch.object(collector, "_notify") as notify:
-                for now in (110, 180, 250):
-                    collector.health({"services": {"available": True, "conditions": {}, "sampled_at": now,
-                                                   "boot_id": "boot-one", "monotonic": now}}, {}, now=now)
-                self.assertEqual(notify.call_count, 0)
-                alerts = json.loads(store.db.execute("SELECT value FROM metadata WHERE key='health_alerts'").fetchone()[0])
-                self.assertTrue(alerts["service:" + UNIT]["active"])
-
-    def test_existing_sqlite_service_incident_is_imported_without_second_alert(self):
-        with TelemetryStore(self.root / "traffic.sqlite3") as store:
-            store.set_metadata("health_alerts", {"service:" + UNIT: {"active": True, "last_sent": 100, "since": 40}})
-            collector = Collector(store, str(self.root))
-            with patch.object(collector, "_notify") as notify:
-                collector.health({"services": {"available": True, "sampled_at": 200,
-                    "conditions": {"service:" + UNIT: {"unhealthy": True, "unit_state": observation()}}}}, {}, now=200)
-                self.assertEqual(notify.call_count, 0)
-            self.assertTrue(self.incidents.snapshot()[UNIT]["active"])
+        collector = Monitor(self.root, self.root)
+        with patch.object(collector, "_notify") as notify:
+            for now in (110, 180, 250):
+                collector.health({"services": {"available": True, "conditions": {}, "sampled_at": now,
+                                               "boot_id": "boot-one", "monotonic": now}}, {}, now=now)
+            self.assertEqual(notify.call_count, 0)
+            alerts = collector._load("alerts")
+            self.assertTrue(alerts["service:" + UNIT]["active"])
 
     def test_alert_template_uses_literal_unit_and_shared_incident_journal(self):
         template = ROOT / "src/systemd/getbible-alert@.service.tmpl"
         result = subprocess.run([sys.executable, str(ROOT / "src/bin/getbible-render"), str(template),
             "PYTHON=/usr/bin/python3", "MANAGEMENT_RELEASE=/opt/getbible/management/current",
             "VAR=/var/lib/getbible", "SYSTEMCTL=/usr/bin/systemctl"], capture_output=True, text=True, check=True)
-        self.assertIn("service_alerts.py %i --directory /var/lib/getbible/telemetry/service-alerts", result.stdout)
+        self.assertIn("service_alerts.py %i --directory /var/lib/getbible/shipper/service-alerts", result.stdout)
         self.assertNotIn('"Service failed: %I"', result.stdout)
 
 
@@ -227,15 +214,14 @@ class ServiceAlertsTest(unittest.TestCase):
 
     def test_stale_services_sample_cannot_clear_incident(self):
         self.observe(observation())
-        with TelemetryStore(self.root / "traffic.sqlite3") as store:
-            collector = Collector(store, str(self.root))
-            sample = {"services": {"available": True, "sampled_at": 150, "boot_id": "boot-one",
-                "conditions": {"service:" + UNIT: {"unhealthy": False,
-                    "unit_state": observation(state="inactive", result="success", code="1", status="0", exit_at=140)}}}}
-            with patch.object(collector, "_notify") as notify:
-                collector.health(sample, {}, now=300)
-                self.assertEqual(notify.call_count, 0)
-            self.assertTrue(self.incidents.snapshot()[UNIT]["active"])
+        collector = Monitor(self.root, self.root)
+        sample = {"services": {"available": True, "sampled_at": 150, "boot_id": "boot-one",
+            "conditions": {"service:" + UNIT: {"unhealthy": False,
+                "unit_state": observation(state="inactive", result="success", code="1", status="0", exit_at=140)}}}}
+        with patch.object(collector, "_notify") as notify:
+            collector.health(sample, {}, now=300)
+            self.assertEqual(notify.call_count, 0)
+        self.assertTrue(self.incidents.snapshot()[UNIT]["active"])
 
     def test_cached_previous_invocation_cannot_clear_a_later_failure(self):
         self.observe({**observation(), "InvocationID": "failed-run"})

@@ -234,7 +234,7 @@ class ResourceTest(unittest.TestCase):
 
     def realign_args(self, **overrides):
         return self.args(config=str(self.root / "global.conf"), storage_path=["data=" + str(self.root)],
-                         storage_state=str(self.root / "storage"), telemetry_db=str(self.root / "missing.sqlite3"),
+                         storage_state=str(self.root / "storage"), capacity_snapshot=str(self.root / "missing.json"),
                          environment=str(self.root / "environment.conf"), **overrides)
 
     def test_native_realign_recommends_available_memory_less_host_reserve_without_mutation(self):
@@ -245,7 +245,7 @@ class ResourceTest(unittest.TestCase):
         self.assertTrue(result["ready"])
         self.assertEqual(result["memory_budget"]["proposed"], "4096M")
         self.assertFalse((self.root / "global.conf").exists())
-        self.assertFalse((self.root / "missing.sqlite3").exists())
+        self.assertFalse((self.root / "missing.json").exists())
         self.assertFalse(self.runtime.exists())
         self.assertEqual(result["management"]["capacity"]["state"], "unavailable")
         self.assertEqual(result["hardware"]["storage"][0]["status"], "observed")

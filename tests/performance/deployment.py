@@ -47,7 +47,7 @@ def snapshot(group):
 def service_kind(name):
     if not name.endswith(".service"):
         return None
-    for kind in ("query", "search", "mcp", "dashboard", "admin", "telemetry", "storage"):
+    for kind in ("query", "search", "mcp", "shipper", "backfill", "storage"):
         if name.startswith(("getbible-" + kind + "-", "getbible-" + kind + ".")):
             return kind
     return "nginx" if name == "nginx.service" else None
@@ -80,7 +80,7 @@ def allocated(path):
 def disk():
     paths = {"interpreters": "/usr/share/getbible/runtime/python", "wheels": "/usr/share/getbible/runtime/wheels",
              "runtime_including_retained": "/opt/getbible", "cache": "/var/cache/getbible",
-             "nginx_cache": "/var/cache/nginx/getbible", "telemetry": "/var/lib/getbible/telemetry",
+             "nginx_cache": "/var/cache/nginx/getbible", "shipper": "/var/lib/getbible/shipper",
              "logs_including_spools": "/var/log/getbible", "backups": "/var/backups/getbible",
              "published_and_sources": "/srv/getbible"}
     sizes = {k: allocated(Path(v)) for k, v in paths.items()}

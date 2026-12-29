@@ -7,7 +7,7 @@ The backend-pool tables follow the OPNsense form, including advanced fields.
 The forwarding setup accepts both Cloudflare-proxied and direct HTTPS requests
 for configured domains. It does not require Cloudflare-only firewall rules,
 hardcoded Cloudflare address lists, or HAProxy request-denial rules. nginx
-continues to enforce the configured API access modes and dashboard authentication.
+continues to enforce the configured API access modes.
 
 ## Setup order
 
@@ -32,7 +32,7 @@ The illustrative addresses below are unrelated to any operator's deployment:
 | Published HTTP origin port | `8080` |
 | HAProxy LAN source address | `10.0.0.1` |
 | Public firewall IPv4 | `203.0.113.20` |
-| Public domains | `api.example.org`, `query.example.org`, `dashboard.example.org` |
+| Public domains | `api.example.org`, `query.example.org` |
 
 Replace these examples locally. Keep credentials and actual infrastructure
 details outside the repository. Field names can differ between plugin versions:
@@ -111,7 +111,7 @@ and [native installation](INSTALL.md).
 
 Start the container/native services and configure the domains and endpoints
 through the existing menu. The environment does not create those domains.
-One backend IP/port serves every static, query, search and dashboard domain:
+One backend IP/port serves every static, query, search and MCP domain:
 nginx selects the domain from `Host`, then the endpoint from its path.
 Keep `Host` as the requested public name.
 
@@ -226,8 +226,7 @@ generate an active health check. Select the monitor.
 
 Set **Table type: None** before **Persistence type: None** if changing
 persistence hides the table section. Clearing persistence alone can leave a
-stick table configured. getBible's dashboard session cookie still passes
-normally; it does not require HAProxy persistence or Basic Authentication.
+stick table configured.
 Frontend HTTP/2 can remain enabled independently of backend HTTP/1.1.
 
 ### Tuning Options, Rules and Error Messages
@@ -330,7 +329,7 @@ download fails. It does not retain the last downloaded list as that fallback.
 Empty fallback content gives an empty source match list. Forwarding then uses
 the connection-source address; it does not reject a request because the list
 is empty, stale or could not be downloaded. During that fallback, Cloudflare visitors
-may share proxy addresses in logs, rate limits and dashboard IP blocking.
+may share proxy addresses in logs and rate limits.
 A malformed successful download can fail the configuration test; review the
 plugin log and generated configuration when diagnosing reload failures.
 
@@ -362,13 +361,13 @@ configuration. Direct requests use the actual connection-source IP and proceed
 to nginx. Recognized Cloudflare connections use their single valid visitor-IP
 header. Missing, duplicate or invalid visitor headers fall back to the peer
 address rather than stopping the request. A direct caller cannot choose its
-rate-limit or dashboard-block identity by inventing a Cloudflare header.
+rate-limit identity by inventing a Cloudflare header.
 
 | Information | Behavior |
 | --- | --- |
 | Host | Preserved automatically; selects the correct nginx domain |
 | Authorization / bearer token | Preserved to nginx for validation; never capture it in HAProxy logs |
-| Cookie / Set-Cookie | Preserved; dashboard sessions do not need proxy authentication |
+| Cookie / Set-Cookie | Preserved |
 | Path, query string, request body | Forwarded without rewriting |
 | X-Forwarded-For / X-Real-IP | One normalized address chosen above |
 | X-Forwarded-Proto | `https`, because TLS terminates on the HTTPS frontend |
@@ -384,14 +383,14 @@ For simple forwarding without Cloudflare address restoration, omit the map
 files, marker rule and scheduled refresh, and omit only the second line of the
 block (the conditional visitor-IP override). Traffic still passes, but requests
 through Cloudflare are identified by the Cloudflare peer address. That groups
-visitors in per-IP budgets and dashboard blocks, so use automatic recognition
+visitors in per-IP budgets, so use automatic recognition
 when per-visitor analytics and policies are required.
 
 ### What nginx already handles
 
 In external-TLS mode nginx trusts the configured HAProxy peer, consumes the
 normalized X-Forwarded-For value, validates bearer tokens and enforces API
-access modes/limits. The dashboard applies its own sign-in and session rules.
+access modes/limits.
 The native managed-TLS Cloudflare integration refreshes nginx's Cloudflare
 ranges separately; external-TLS nginx does not do that job for HAProxy.
 
@@ -424,9 +423,7 @@ ordinary direct HTTPS clients from using that listener.
    getBible backend as a plaintext public route.
 
 Every getBible domain uses the same pool. HTTPS SNI selects a certificate on
-HAProxy, while the preserved HTTP Host selects the nginx vhost. A dashboard
-domain additionally needs its existing Telegram/password/enable setup inside
-getBible; proxy routing does not enable it by itself. See [DASHBOARD.md](DASHBOARD.md).
+HAProxy, while the preserved HTTP Host selects the nginx vhost. Retire any obsolete 3.x management host rule separately.
 
 ## JSON errors, caching and timeouts
 
@@ -483,7 +480,7 @@ controls; preserve headroom when changing any inner timeout.
 4. Use getBible's explicit Go live for the prepared domain. In external TLS,
    certificate provisioning is owned by HAProxy; the manager checks the local
    HTTP origin and verifies public HTTPS after activation.
-5. Check both public hostnames and the dashboard over HTTPS. Verify correct
+5. Check both public hostnames over HTTPS. Verify correct
    endpoint discovery and redirects without internal addresses or ports.
 6. Test direct HTTPS while preserving both SNI and Host:
 
@@ -496,13 +493,13 @@ controls; preserve headroom when changing any inner timeout.
    existing external firewall/Cloudflare-only policy may still block direct
    traffic independently of the forwarding rules in this guide.
 7. Request an uncached API resource through Cloudflare and directly; check
-   origin analytics for the actual visitor addresses. Deliberately forged
+   the shipped origin records for the actual visitor addresses. Deliberately forged
    X-Forwarded-For and CF-Connecting-IP headers on the direct request must not
    change that direct client's identity. Confirm IPv6 visitor addresses remain
    intact even with an IPv4-only origin. Edge cache hits do not reach origin logs.
 8. Test token-only data without a token, with a valid token and after revocation.
    Keep secrets out of URLs/logs. Verify anonymous cache behavior separately
-   from token-bearing bypass and dashboard sessions.
+   from token-bearing bypass.
 9. Confirm the map download and daily reload are configured. On a disposable
    proxy, verify empty source lists still forward direct/proxied requests with
    peer-IP fallback. Do not simulate outages on a shared production listener.

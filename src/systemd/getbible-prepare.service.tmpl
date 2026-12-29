@@ -1,7 +1,7 @@
 [Unit]
 Description=getBible effective service configuration
 After=local-fs.target
-Before=getbible-telemetry.service getbible-admin.service getbible-dashboard.service getbible-adapt.service getbible-storage.service
+Before=getbible-shipper.service getbible-backfill.service getbible-adapt.service getbible-storage.service
 
 [Service]
 Type=oneshot

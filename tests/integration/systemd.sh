@@ -18,10 +18,10 @@ export GB_YES=true GB_UI=none NO_PROXY='*' no_proxy='*' GB_VERIFY_PUBLIC=false
 # untrusted certificates with --insecure.
 export CURL_CA_BUNDLE=/srv/getbible-ci/ca-bundle.crt
 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
-# Exercise the collector's actual cross-owner lease helper as root, including
-# a held writer. This cannot run in the unprivileged Python matrix.
-/usr/bin/python3 -IB "$ROOT/tests/python/test_capacity.py" -v \
-    CapacityTest.test_reclamation_of_other_uid_does_not_require_proc_or_new_capabilities
+# Exercise the distribution's SDK against a write-only loopback bucket as
+# well as testing the real service's queue with the remote disabled below.
+/usr/bin/python3 -IB -c 'import boto3, botocore'
+(cd "$ROOT" && /usr/bin/python3 -B -m unittest tests.python.test_rustfs.RustFSTest)
 GB="$ROOT/getbible.sh"
 Q=query.ci.example.test
 S=search.ci.example.test
@@ -253,23 +253,7 @@ mcp_rpc 4 tools/call "$MCP_QUERY" > /srv/getbible-ci/mcp-call.json
 /usr/bin/python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert not p.get("error") and not p["result"].get("isError"),p' /srv/getbible-ci/mcp-call.json
 MCP_REQUEST_ID="$(sed -n 's/^[Xx]-[Rr]equest-[Ii][Dd]: *//p' /srv/getbible-ci/mcp-response.headers | tr -d '\r' | tail -1)"
 [[ "$MCP_REQUEST_ID" =~ ^[0-9a-f]{32}$ ]]
-/usr/bin/python3 - "$M" "$MCP_REQUEST_ID" <<'PYMCPTELEMETRY'
-import json, sqlite3, sys, time
-for _ in range(180):
-    with sqlite3.connect("file:/var/lib/getbible/telemetry/traffic.sqlite3?mode=ro", uri=True, timeout=5) as db:
-        rows = db.execute("SELECT endpoint_kind,edge_json,runtime_json FROM requests WHERE endpoint=? AND request_id=?", sys.argv[1:]).fetchall()
-    if rows and rows[0][1] and rows[0][2]:
-        assert len(rows) == 1 and rows[0][0] == "mcp", rows
-        edge, runtime = json.loads(rows[0][1]), json.loads(rows[0][2])
-        assert edge["auth_state"] == "valid", edge
-        assert runtime["mcp_tool"] == "query_verses" and runtime["mcp_outcome"] == "success", runtime
-        assert runtime["upstream_service"] == "query" and runtime["upstream_api_version"] == "v2", runtime
-        print("ok: MCP request collected once with edge, protocol, token and upstream facts")
-        break
-    time.sleep(.25)
-else:
-    raise AssertionError("MCP request was not joined by the actual telemetry collector")
-PYMCPTELEMETRY
+/usr/bin/python3 -IB "$ROOT/tests/integration/infrastructure.py" --mcp "$M" "$MCP_REQUEST_ID" query_verses
 # Stopping only the service proves that the managed socket activates its real
 # Gunicorn process again; the public nginx route remains unchanged.
 MCP_OLD_PID="$(mcp_pid)"

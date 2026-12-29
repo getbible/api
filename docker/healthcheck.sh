@@ -12,7 +12,7 @@ healthcheck_socket() {
 
 # An optional filesystem prefix supports the same disposable fixtures as the
 # manager; the image always calls this without a prefix. No discovery mutates
-# settings, release pointers, telemetry history or systemd state.
+# settings, release pointers, log queues or systemd state.
 healthcheck_value() {
     local key="$1" file="$2" fallback="${3:-}"
     if [[ -f "$file" ]]; then
@@ -62,14 +62,7 @@ healthcheck_main() {
     done
     # Disabled domains/endpoints and unregistered retained generations are not
     # serving obligations. All probes above come from enabled registry entries.
-    environment="$prefix/run/getbible/dashboard.conf"
-    [[ -f "$environment" ]] || return 1
-    enabled="$(sed -n 's/^DASHBOARD_ENABLED=//p' "$environment")" || return 1
-    if [[ "$enabled" == true ]]; then
-        domain="$(sed -n 's/^DASHBOARD_DOMAIN=//p' "$environment")" || return 1
-        [[ -n "$domain" ]] || return 1
-        healthcheck_socket "$prefix/run/getbible-dashboard/http.sock" /health "$domain" || return 1
-    fi
+    # Remote log delivery has independent status and never gates API readiness.
     return 0
 }
 

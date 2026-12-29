@@ -22,12 +22,10 @@ menu_main() {
             golive "Go live: switch a staged domain to its public name" \
             self-update "$manager_label" \
             update "$update_label" \
-            analytics "Traffic analytics: calls and unique callers" \
             capacity "Capacity: effective limits, collection health and sizing advice" \
-            dashboard "Private dashboard: domain, password, sessions, blocked addresses" \
             mcp "MCP domains: configure, update or roll back" \
-            logs "Logs: view, archives, rotate" \
-            settings "Settings: Telegram, Cloudflare, icons, defaults, retention" \
+            logs "Logs: RustFS queue, delivery and import" \
+            settings "Settings: Telegram, Cloudflare, icons, defaults" \
             system "System: host check, dependencies, self-test" \
             exit "Exit")" || return 0
         case "$choice" in
@@ -45,9 +43,7 @@ menu_main() {
                     [[ "$GB_DRY_RUN" == true ]] || return 0
                 fi ;;
             update) menu_update ;;
-            analytics) menu_analytics ;;
             capacity) ui_run "Capacity diagnostics" capacity_cli ;;
-            dashboard) menu_dashboard ;;
             mcp) mcp_menu ;;
             logs) menu_logs ;;
             settings) menu_settings ;;
@@ -192,7 +188,7 @@ menu_endpoint() {
             remove)
                 if ui_yesno "Remove" "Stop serving $domain and remove its configuration?" no; then
                     local purge=false
-                    ui_yesno "Remove" "Also delete its synced data, releases and logs?" no && purge=true
+                    ui_yesno "Remove" "Also delete its synced data, releases and generated pages? Unshipped logs are preserved." no && purge=true
                     ui_run "Remove $domain" endpoint_remove "$domain" "$purge"
                     return 0
                 fi ;;
@@ -210,7 +206,7 @@ menu_endpoint_logs() {
             error "Error log (last 200 lines)" \
             app "Application log (runtime domains)" \
             journal "Service journal" \
-            archives "Archived logs" \
+            archives "Pending log files" \
             back "Back")" || return 0
         [[ "$choice" == back ]] && return 0
         out="$(gb_tmpdir)/log.$$"
@@ -260,33 +256,19 @@ menu_update() {
     esac
 }
 
-menu_analytics() {
-    local window domain out
-    window="$(ui_radiolist "Analytics" "Time window" today "Today" off 24h "Last 24 hours" on 7d "Last 7 days" off 30d "Last 30 days" off all "Everything retained" off)" || return 0
-    out="$(gb_tmpdir)/analytics.$$"
-    analytics_report "$window" "" > "$out" 2>&1 || true
-    ui_textbox "Analytics ($window)" "$out"
-}
-
 menu_logs() {
-    local choice domain out
-    choice="$(ui_menu "Logs" "Canonical history: up to $(gb_global TELEMETRY_MAX_GIB 10) GiB and $(gb_global TELEMETRY_RETENTION_DAYS 180) days. The oldest data is pruned first." \
-        view "View a domain's logs" \
-        rotate "Rotate now (files above the size limit)" \
-        force "Force rotation of every log now" \
-        retention "Change retention" \
-        reset "Start a fresh traffic history" \
+    local choice domain
+    choice="$(ui_menu "Logs" "RustFS delivery and historical import" \
+        status "Delivery status and pending files" \
+        check "Send a single RustFS probe object" \
+        start "Start or resume historical import" \
+        stop "Pause historical import" \
+        view "View a domain's current log buffer" \
         back "Back")" || return 0
     case "$choice" in
-        view)
-            domain="$(menu_pick_domain)" || return 0
-            menu_endpoint_logs "$domain" ;;
-        rotate) ui_run "Rotate" logs_rotate_now ;;
-        force) ui_run "Force rotation" logs_rotate_now ;;
-        retention) menu_settings_retention ;;
-        reset)
-            ui_yesno "Reset traffic history" "Discard all canonical requests, events and metric history and start collecting from now? Raw logs, authentication and settings are retained." no || return 0
-            ui_run "Reset traffic history" logs_reset_history --discard-history ;;
+        view) domain="$(menu_pick_domain)" || return 0; menu_endpoint_logs "$domain" ;;
+        status|check) ui_run "RustFS delivery" logs_delivery "$choice" ;;
+        start|stop) ui_run "Historical import" logs_delivery backfill "$choice" ;;
     esac
 }
 
@@ -356,7 +338,6 @@ menu_settings() {
             cloudflare "Cloudflare API token" \
             icons "Icons for all domains: favicon $(favicon_status_text | sed 's/^System favicon: //; s/^the repository icon .*/from the repository/'), logo $(logo_status_text | sed 's/^System logo: //; s/^the repository icons .*/from the repository/')" \
             defaults "Defaults for new domains (access, limits, caching, schedule)" \
-            retention "Log retention" \
             deploymode "New domains: go live at once, or stage them for a later go-live" \
             certmethod "$certmethod_label" \
             certbot "$certbot_label" \
@@ -374,7 +355,6 @@ menu_settings() {
                 cloudflare_configure || true ;;
             icons) menu_settings_icons ;;
             defaults) menu_settings_defaults ;;
-            retention) menu_settings_retention ;;
             deploymode) menu_settings_deploy_mode ;;
             certmethod) menu_settings_cert_method ;;
             addresses) menu_settings_addresses ;;
@@ -540,19 +520,6 @@ menu_settings_defaults() {
     (( ${#values[@]} > 0 )) || return 0
     menu_settings_save Defaults "${values[@]}" || return 0
     ui_msg "Defaults" "Saved. Existing domains keep their own values."
-}
-
-menu_settings_retention() {
-    local size keep
-    menu_settings_editable "$GB_GLOBAL_CONF" TELEMETRY_MAX_GIB TELEMETRY_RETENTION_DAYS || return 0
-    size="$(ui_input "Traffic retention" "Maximum local traffic history size in GiB" "$(gb_global TELEMETRY_MAX_GIB 10)")" || return 0
-    keep="$(ui_input "Traffic retention" "Maximum traffic history age in days (0: size limit only)" "$(gb_global TELEMETRY_RETENTION_DAYS 180)")" || return 0
-    menu_settings_save 'Traffic retention' TELEMETRY_MAX_GIB "$size" TELEMETRY_RETENTION_DAYS "$keep" || return 0
-    if ! infrastructure_environment || ! logs_render_rotation; then
-        ui_msg 'Traffic retention' 'Settings were saved, but collector configuration could not be applied. Check the reported error before retrying.'
-        return 0
-    fi
-    ui_msg "Traffic retention" "Traffic history is limited to $size GiB and $keep days. Oldest records are pruned first."
 }
 
 menu_system() {

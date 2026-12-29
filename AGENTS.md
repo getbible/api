@@ -30,7 +30,7 @@ See `docs/MCP.md` for setup and the package-release prerequisite. Keep MCP
 outside the versioned query/search runtime kinds: `src/apps/mcp/bundle.conf`
 declares its offline package bundle without adding a runtime kind manifest.
 
-MCP telemetry has its own service classification and dashboard view. Join
+Preserve MCP service classification in shipped log records. Analysis tools join
 protocol metadata to nginx requests by request ID without counting the same
 origin request twice; preserve rejected/malformed requests and existing
 history. Protocol/tool failures can occur with HTTP 200 and must remain
@@ -111,13 +111,12 @@ the protocol endpoint, not a generated documentation page or version index.
 
 - Support fresh installations and ongoing maintenance of this implementation.
   Preserve normal updates, redeployment, certificate renewal and generation
-  rollback. Upgrade known telemetry schemas through explicit versioned migrations
-  before the collector starts, preserving reporting records and ingestion cursors.
-  Save a protective pre-migration backup under `/var/backups/getbible/telemetry`.
-  The schema 1 to 2 migration must retain existing history; verify it using real
-  prior-format records. The current schema is a no-op; unknown or newer schemas
-  remain intact and report failure. Do not reset history as part of an update or
-  add conversions of legacy filesystem layouts.
+  rollback. Preserve the 3.x database, sidecars and pending log files on upgrade.
+  Only the explicit read-only backfill may open old traffic databases. Keep
+  request handling independent of compression, object storage and retries.
+  Acknowledge a closed live file only after all its parts succeed with
+  create-only PUTs. Never delete historical inputs or lose an unacknowledged
+  segment. See docs/LOGGING.md.
 
 - Preserve both native and Docker execution modes. Docker is one Linux system
   container with systemd, nginx and managed services; keep service identities,
@@ -204,7 +203,7 @@ sudo env GB_CI_DISPOSABLE_HOST=1 tests/integration/systemd.sh
 ## Upgrade and capacity contracts
 
 `src/lib/upgrades.sh` and `src/bin/getbible-upgrades` own selective whole-system
-planning for CLI, menu, dashboard and automatic image reconciliation. Keep plan
+planning for CLI, menu and automatic image reconciliation. Keep plan
 inspection read-only, fingerprints relative and limited to relevant code/config,
 empty selections empty, stale plan rejection explicit, and skipped required
 changes pending. Per-target failures must not block independent selected APIs.
@@ -215,12 +214,11 @@ Do not bypass resource-overlap admission or redeploy unselected neighbours.
 
 Management code/assets use `getbible-management-release`: stage complete code,
 validate permissions/imports without writing bytecode, then select atomically.
-Never overwrite a serving release or restore incompatible old code over a
-committed newer history schema. Retain exact interpreters for generation rollback;
+Never overwrite a serving release or re-enable a retired traffic collector. Retain exact interpreters for generation rollback;
 MCP image application must use its selected family's new offline bundled patch.
 
 Capacity observations and persisted incidents are not automatic configuration
 changes. Preserve unread/active spools; distinguish consumed archives from backlog;
 report collection/reclamation failure honestly. Missing observations must not
-clear an incident. CLI and dashboard recommendations must retain evidence windows,
+clear an incident. CLI recommendations must retain evidence windows,
 units, assumptions, configuration ownership and insufficient/stale-data states.

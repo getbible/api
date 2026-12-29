@@ -18,7 +18,7 @@ manager_selftest() {
     fi
 }
 
-GB_APT_PACKAGES=(nginx certbot python3 python3-venv python3-pip whiptail rsync git openssh-client curl logrotate acl ca-certificates openssl xz-utils tar util-linux)
+GB_APT_PACKAGES=(nginx certbot python3 python3-venv python3-pip python3-boto3 whiptail rsync git openssh-client curl acl ca-certificates openssl xz-utils tar util-linux)
 
 doctor_check() {
     # doctor_check LABEL STATUS DETAIL
@@ -26,7 +26,7 @@ doctor_check() {
 }
 
 doctor_required_tools() {
-    printf '%s\n' nginx python3 whiptail rsync git ssh-keygen curl logrotate flock setfacl openssl tar sha256sum systemctl
+    printf '%s\n' nginx python3 whiptail rsync git ssh-keygen curl flock setfacl openssl tar sha256sum systemctl
     nginx_external_tls || printf '%s\n' certbot
 }
 
@@ -120,7 +120,7 @@ doctor_run() {
         if ! nginx_external_tls; then
             sd_is_active certbot.timer && doctor_check "certbot.timer" ok active || doctor_check "certbot.timer" WARN "not active; run install-deps to enable automatic certificate renewal"
         fi
-        sd_is_active getbible-logrotate.timer && doctor_check "log rotation timer" ok active || doctor_check "log rotation timer" WARN "not active; run any deploy or update"
+        sd_is_active getbible-shipper.service && doctor_check "RustFS shipper" ok active || doctor_check "RustFS shipper" WARN "inactive. Check getbible logs status"
     fi
     gb_group_exists "$GB_READERS_GROUP" && doctor_check "readers group" ok "$GB_READERS_GROUP" || doctor_check "readers group" WARN "created on first deploy"
     if [[ -x "$GB_LIBEXEC/getbible-notify" ]]; then doctor_check "telegram helper" ok "$GB_LIBEXEC/getbible-notify"; else doctor_check "telegram helper" WARN "not installed yet"; fi

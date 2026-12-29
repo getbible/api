@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import math
 import re
 import shlex
 import subprocess
@@ -13,13 +14,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .store import timestamp
+
 from .service_alerts import PROPERTIES, ServiceIncidents, boot_id, failure_message, parse_units
+
+
+def timestamp(value: Any, fallback: float | None = None) -> float:
+    try:
+        result = float(value)
+    except (ValueError, TypeError):
+        try:
+            result = datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        except (ValueError, TypeError, OverflowError):
+            result = time.time() if fallback is None else fallback
+    return result if math.isfinite(result) else (time.time() if fallback is None else fallback)
 
 
 class HealthInspector:
     def __init__(self, executable: str = "/usr/bin/systemctl", *,
-                 incident_directory: str | Path = "/var/lib/getbible/telemetry/service-alerts",
+                 incident_directory: str | Path = "/var/lib/getbible/shipper/service-alerts",
                  storage_directory: str | Path = "/var/lib/getbible/storage") -> None:
         self.executable = executable
         self.last_sample: dict[str, Any] = {"available": False, "conditions": {}}

@@ -28,7 +28,7 @@ update_image_failed() {
     return 1
 }
 
-# The same planner/target transactions serve image, CLI, menu and dashboard.
+# The same planner/target transactions serve image, CLI and menu.
 # An image's --force means reconcile an already applied image, not rebuild
 # every unchanged service. Operators use `update --force` to redeploy explicitly.
 update_image() {

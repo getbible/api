@@ -71,7 +71,7 @@ cfg_set() {
     [[ "$replaced" == true ]] || printf '%s=%s\n' "$key" "$value" >> "$tmp" || return 1
     mv -f -- "$tmp" "$file" || return 1
     if [[ "${GB_CONFIG_INITIALIZING:-false}" != true && "$file" == "$GB_TELEGRAM_CONF" ]] && declare -F gb_environment_telegram >/dev/null; then
-        if [[ -n "${GB_SYSTEMD:-}" && -f "$GB_SYSTEMD/getbible-telemetry.service" ]] \
+        if [[ -n "${GB_SYSTEMD:-}" && -f "$GB_SYSTEMD/getbible-shipper.service" ]] \
             && declare -F infrastructure_environment >/dev/null; then
             infrastructure_environment || return 1
         else
@@ -136,8 +136,6 @@ GB_GLOBAL_DEFAULTS=(
     "DEFAULT_SHA_CACHE_TTL=300"
     "DEFAULT_SYNC_SCHEDULE=monthly"
     "DEFAULT_EXTENSIONS=json,sha,txt"
-    "LOG_ROTATE_SIZE=1G"
-    "LOG_ROTATE_KEEP=30"
     "HSTS_INCLUDE_SUBDOMAINS=false"
     "CLOUDFLARE_ENABLED=false"
     "SERVER_PUBLIC_IPV4="
@@ -186,24 +184,23 @@ GB_GLOBAL_DEFAULTS=(
     "ADAPTIVE_HIGH_PERCENT=80"
     "ADAPTIVE_LOW_PERCENT=20"
     "ADAPTIVE_SUSTAINED_SAMPLES=4"
-    "TELEMETRY_MAX_GIB=10"
-    "TELEMETRY_RETENTION_DAYS=180"
-    "TELEMETRY_BATCH_SIZE=1000"
-    "TELEMETRY_FLUSH_SECONDS=1"
-    "TELEMETRY_METRICS_SECONDS=5"
-    "TELEMETRY_BACKUP_SECONDS=900"
-    "TELEMETRY_MIGRATION_SECONDS=900"
-    "DASHBOARD_DOMAIN="
-    "DASHBOARD_ENABLED=false"
-    "DASHBOARD_SESSION_DAYS=30"
-    "DASHBOARD_IDLE_SECONDS=60"
-    "DASHBOARD_TOKEN_SECONDS=60"
+    "RUSTFS_ENDPOINT="
+    "RUSTFS_BUCKET="
+    "RUSTFS_SOURCE_ID="
+    "RUSTFS_REGION=us-east-1"
+    "RUSTFS_PREFIX=getbible"
+    "RUSTFS_ACCESS_KEY_FILE="
+    "RUSTFS_SECRET_KEY_FILE="
+    "RUSTFS_CA_FILE="
+    "RUSTFS_ALLOW_HTTP=false"
+    "RUSTFS_ROTATE_MIB=8"
+    "RUSTFS_ROTATE_SECONDS=15"
+    "RUSTFS_SPOOL_ALERT_GIB=1"
+    "RUSTFS_BACKFILL_MIB_PER_SECOND=4"
     "STORAGE_MAX_GIB=0"
     "STORAGE_SCAN_MAX_SECONDS=900"
     "ADAPTIVE_ALLOW_IDLE_SHRINK=false"
     "ALERT_SYNC_GRACE_SECONDS=3600"
-    "TELEMETRY_SPOOL_MAX_GIB=1"
-    "TELEMETRY_SPOOL_ROTATE_MIB=16"
     "ALERT_COOLDOWN_SECONDS=900"
     "ALERT_REMINDER_SECONDS=86400"
     "ALERT_HOLD_SECONDS=60"
@@ -260,7 +257,7 @@ gb_global_set() {
     # Existing services read their own effective snapshots. Refresh after the
     # write, so a CLI/menu change is visible without an unrelated later command.
     if [[ "${GB_CONFIG_INITIALIZING:-false}" != true && "${GB_REFRESHING_SERVICE_SETTINGS:-false}" != true \
-        && -n "${GB_SYSTEMD:-}" && -f "$GB_SYSTEMD/getbible-telemetry.service" ]] \
+        && -n "${GB_SYSTEMD:-}" && -f "$GB_SYSTEMD/getbible-shipper.service" ]] \
         && declare -F infrastructure_environment >/dev/null; then
         local GB_REFRESHING_SERVICE_SETTINGS=true
         if ! infrastructure_environment; then

@@ -60,7 +60,7 @@ the menu. The libraries:
 | `sync` | domain sync users; endpoint/repository deploy keys and access tests; per-endpoint sync units |
 | `pages` | the files a domain publishes besides its data: pages, OpenAPI documents, favicon and icons, versions.json, and where each comes from (`PAGES.md`) |
 | `platform`, `python` | host capability detection, reviewed standalone CPython distributions and immutable runtime releases |
-| `logs`, `analytics`, `telegram`, `cloudflare` | rotation, reports, notifications, Cloudflare |
+| `logs`, `infrastructure`, `telegram`, `cloudflare` | RustFS delivery, systemd services, notifications, Cloudflare |
 | `docs`, `endpoint`, `update`, `doctor`, `menu` | shared pieces of the documentation pages, the domain pipeline, update, host checks, the menu tree |
 | `golive` | staged endpoints going live: preflight, certificate first, then the switch, Cloudflare DNS, verification |
 
@@ -98,9 +98,17 @@ reports pending verification while preserving the active origin.
 
 Helper programs in `src/bin/` are installed to `/usr/local/lib/getbible`
 for timers and hooks that run as other users: `getbible-sync`,
-`getbible-export-tree`, `getbible-notify`, `getbible-logrotate-hook`. The
-rest (`getbible-render`, `getbible-tokens`, `getbible-analytics`,
+`getbible-export-tree`, `getbible-notify`, `getbible-shipper`. The
+rest (`getbible-render`, `getbible-tokens`, `getbible-capacity`,
 `getbible-cloudflare`) run from the checkout.
+
+## Logging boundary
+
+nginx and the application logger append locally. Only the shipping service
+rotates and compresses live logs, sends S3 PUTs and manages retries. The manual
+historical importer runs independently, under a separate CPU and I/O budget.
+The public path has no remote logging client. Analysis runs on another system.
+See [Logging](LOGGING.md) for the event contract and recovery behavior.
 
 ## nginx layout
 

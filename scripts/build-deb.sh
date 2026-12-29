@@ -16,8 +16,8 @@ doc="$root/usr/share/doc/getbible-api"
 install -d "$app" "$root/usr/bin" "$doc" "$root/DEBIAN"
 
 # Only ship tracked runtime files. Local settings, Python build caches and
-# node_modules can exist alongside a developer's checkout.
-git ls-files -z -- getbible.sh scripts/check-spools.sh src img docs ':!src/apps/dashboard/ui' |
+# untracked files can exist alongside a developer's checkout.
+git ls-files -z -- getbible.sh src img docs |
     tar -cf - --null -T - | tar -xf - -C "$app"
 chmod -R u=rwX,go=rX "$app"
 ln -s ../lib/getbible-api/getbible.sh "$root/usr/bin/getbible-api"
@@ -34,11 +34,11 @@ Priority: optional
 Architecture: all
 Maintainer: getBible <roline@vdm.io>
 Homepage: https://github.com/getbible/api
-Depends: bash, systemd, nginx, python3 (>= 3.11), python3-venv, python3-pip, whiptail, rsync, git, openssh-client, curl, logrotate, acl, ca-certificates, openssl, xz-utils, tar, util-linux, procps, passwd, iproute2
+Depends: bash, systemd, nginx, python3 (>= 3.11), python3-venv, python3-pip, whiptail, rsync, git, openssh-client, curl, python3-boto3, acl, ca-certificates, openssl, xz-utils, tar, util-linux, procps, passwd, iproute2
 Recommends: certbot, python3-certbot-dns-cloudflare
 Description: Host manager for getBible API domains
  Deploy and maintain static Bible content, query and search endpoints, MCP,
- and the private management dashboard on a systemd host.
+ and RustFS log delivery on a systemd host.
  .
  Installation and configuration: https://github.com/getbible/api/blob/$revision/docs/INSTALL.md
  Docker deployment: https://github.com/getbible/api/blob/$revision/docs/DOCKER.md

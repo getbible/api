@@ -12,10 +12,10 @@ upgrade_effective_values() {
     if gb_is_docker; then defaults[TLS_MODE]=external; defaults[DEFAULT_DEPLOY_MODE]=staged; fi
     while IFS= read -r key; do
         case "$kind:$key" in
-            management:DASHBOARD_*|management:TELEMETRY_*|management:ALERT_*|management:ADAPTIVE_*|management:STORAGE_*|management:LOG_ROTATE_*|management:TELEGRAM_*) ;;
+            management:RUSTFS_*|management:ALERT_*|management:ADAPTIVE_*|management:STORAGE_*|management:TELEGRAM_*) ;;
             runtime:MEMORY_*|runtime:CACHE_*|runtime:RESOURCE_*|runtime:SHARED_*|runtime:CHAPTER_*|runtime:TRANSLATION_*|runtime:REFERENCE_*) ;;
             runtime:"${service^^}"_*|runtime:DEFAULT_"${service^^}"_*) ;;
-            static:STORAGE_*|static:DEFAULT_SYNC_*|static:LOG_ROTATE_*) ;;
+            static:STORAGE_*|static:DEFAULT_SYNC_*) ;;
             *:TLS_MODE|*:TRUSTED_PROXY_CIDRS|*:PUBLIC_SCHEME|*:ORIGIN_HTTP_PORT|*:HSTS_INCLUDE_SUBDOMAINS) ;;
             *) continue ;;
         esac
@@ -27,9 +27,9 @@ upgrade_source_arguments() {
     local kind="$1" part
     local -a parts=(src/lib/core.sh src/lib/config.sh src/lib/deployment.sh src/lib/systemd.sh)
     if [[ "$kind" == management ]]; then
-        parts+=(src/lib/dashboard.sh src/lib/management-release.sh src/bin/getbible-management-release
+        parts+=(src/lib/infrastructure.sh src/lib/management-release.sh src/bin/getbible-management-release
             src/lib/upgrades.sh src/bin/getbible-upgrades getbible.sh src/systemd/getbible-image-update.service.tmpl
-            src/nginx/dashboard.conf.tmpl src/bin/getbible-notify src/bin/getbible-logrotate-hook src/lib/logs.sh src/lib/telegram.sh)
+            src/bin/getbible-notify src/lib/logs.sh src/lib/telegram.sh)
     else
         parts+=(src/lib/endpoint.sh src/lib/transactions.sh src/lib/nginx.sh src/lib/registry.sh src/lib/pages.sh
             src/lib/docs.sh src/lib/access.sh src/nginx/endpoint-http.conf.tmpl src/nginx/http.conf.tmpl
@@ -103,7 +103,7 @@ upgrade_socket_ready() {
 # One subprocess isolates the registry/manifest globals used by each driver.
 upgrade_describe() (
     local id="$1" kind domain='' label='' selected='' app='' app_hash='' generation='' release='' expected='' fingerprint='' serving=unknown matches=false value extra phase resource_values variable key
-    local history_schema incoming_schema installed_schema=0 pending_reason=''
+    local pending_reason=''
     local -a args=() sources=() row_args=()
     kind="${id%%/*}"
     if [[ "$kind" != management ]]; then
@@ -118,35 +118,25 @@ upgrade_describe() (
     args+=("${sources[@]}")
     case "$kind" in
         management)
-            value="$(dashboard_release_manifest)" || return 1
+            value="$(management_release_manifest)" || return 1
             app_hash="$(printf '%s' "$value" | "$GB_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["fingerprint"])')" || return 1
-            history_schema="$(management_release schema --db "$GB_VAR/telemetry/traffic.sqlite3")" || return 1
-            incoming_schema="$(management_release schema --source "$GB_REPO_DIR")" || return 1
             generation="$(management_release current)" || return 1
             if [[ -n "$generation" ]]; then
                 expected="$(management_release status)" || return 1
-                installed_schema="$(printf '%s' "$expected" | "$GB_PYTHON" -c 'import json,sys; print(json.load(sys.stdin).get("telemetry_schema") or 0)')" || return 1
                 phase="$(printf '%s' "$expected" | "$GB_PYTHON" -c 'import json,sys; p=json.load(sys.stdin); print(p.get("phase", "pending") if p.get("integrity")=="valid" else "invalid")')" || return 1
                 expected="$(printf '%s' "$expected" | "$GB_PYTHON" -c 'import json,sys; print((json.load(sys.stdin).get("release") or {}).get("fingerprint", ""))')" || return 1
                 if [[ "$phase" == current && "$expected" == "$app_hash" ]]; then matches=true; fi
-                if [[ "$matches" == true && "$(gb_global DASHBOARD_ENABLED false)" == true ]] && ! dashboard_route_matches; then matches=false; fi
-            fi
-            # Type=exec acknowledges execution, not a successful database open.
-            # A restarting collector can briefly be active with unusable history.
-            # Schema preparation is required even when code and settings match;
-            # never hash the mutable stored schema into the desired fingerprint.
-            if [[ "$history_schema" != "$incoming_schema" ]]; then
-                matches=false
-                pending_reason="Traffic history schema $history_schema requires preparation for schema $incoming_schema"
+                if [[ -e "$GB_SYSTEMD/getbible-telemetry.service" || -L "$GB_NGINX/sites-enabled/getbible-dashboard.conf" ]]; then
+                    matches=false
+                    pending_reason="Retire previous management services"
+                fi
             fi
             if ! sd_available; then serving=offline
-            elif [[ "$installed_schema" != 0 && "$history_schema" == "$installed_schema" ]] && sd_is_active getbible-telemetry.service; then
-                serving=ready
-                if [[ "$(gb_global DASHBOARD_ENABLED false)" == true ]] && ! dashboard_management_ready >/dev/null 2>&1; then
-                    serving=unavailable
-                    pending_reason="${pending_reason:-Check getbible-dashboard.service and its connection to getbible-admin.service}"
-                fi
-            else serving=unavailable; fi
+            elif sd_is_active getbible-shipper.service; then serving=ready
+            else
+                serving=unavailable
+                pending_reason="${pending_reason:-Check getbible-shipper.service}"
+            fi
             ;;
         runtime)
             label="${id##*/}"
@@ -219,7 +209,13 @@ upgrade_describe() (
         *) return 1 ;;
     esac
     extra="$(upgrade_effective_values "$kind" "${EP_KIND:-}")" || return 1
-    while IFS= read -r value; do [[ -z "$value" ]] || args+=(--value "$value"); done <<< "$extra"
+    # Do not put RustFS credentials or bot tokens in process arguments.
+    if [[ "$kind" == management ]]; then
+        value="$(printf '%s' "$extra" | sha256sum | cut -d' ' -f1)" || return 1
+        args+=(--value "settings=$value")
+    else
+        while IFS= read -r value; do [[ -z "$value" ]] || args+=(--value "$value"); done <<< "$extra"
+    fi
     args+=(--value "application=$app_hash" --value "mode=$(gb_execution_mode)")
     fingerprint="$(upgrade_helper fingerprint --root "$GB_REPO_DIR" "${args[@]}")" || return 1
     row_args=(--target "$id" --kind "$kind" --domain "$domain" --label "$label" --fingerprint "$fingerprint" --generation "$generation" --serving "$serving")
@@ -285,9 +281,8 @@ upgrade_apply_target() {
     case "$kind" in
         management)
             gb_global_init && gb_ensure_base_groups && gb_ensure_base_dirs || return 1
-            tg_install_helper && logs_render_rotation || return 1
-            infrastructure_update || return 1
-            if [[ "$(gb_global DASHBOARD_ENABLED false)" == true ]]; then dashboard_route_apply || return 1; fi ;;
+            tg_install_helper || return 1
+            infrastructure_update || return 1 ;;
         runtime)
             endpoint_source_type runtime || return 1
             upgrade_admit_scope "$domain" || return 1

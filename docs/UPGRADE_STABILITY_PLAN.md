@@ -1,3 +1,5 @@
+> Historical 3.x plan. For 4.0 delivery and cutover instructions see [Logging](LOGGING.md).
+
 # Dependable upgrades and capacity stability
 
 ## Outcome
