@@ -2,31 +2,22 @@
 
 ## Moving from 3.x to 4.0
 
-1. Keep the 3.x collector and rotation timer stopped during preservation.
-   Closing the dashboard has no effect on either. Confirm the installation
-   and mounted paths before working on them. Check free space on the logs
-   filesystem while the APIs continue writing.
-2. Make a consistent, protected backup of the whole deployment. Preserve
-   `/var/lib/getbible/telemetry`, including `traffic.sqlite3` and any journal
-   or WAL companions, `/var/log/getbible` and `/var/backups/getbible` together.
-   A raw copy of an actively changing database or log tree can be inconsistent.
-   Use a consistent snapshot or arrange a planned stop. Keep backups outside
-   the installation. Never reset history to prepare an upgrade.
-3. Set up the RustFS bucket, write-only identity and root-only credential
-   files as described in [LOGGING.md](LOGGING.md). On Docker, merge the 4.x
-   [Compose settings](DOCKER.md#rustfs-log-delivery) into the deployment,
-   preserving the project name, existing mounts and public API settings.
-   Replace the image only after the selected 4.x build is available. On a
-   native host, install the new package or update the checkout and dependencies,
-   then apply the management target as described below.
-4. Verify service health and `logs status --json` separately. The old dashboard,
-   broker, collector and rotation units are retired. Remove obsolete external
-   dashboard routes separately. The CLI now handles management.
-5. Verify the independent recovery backup and live delivery. Check that all
-   runtime and MCP targets have updated and old workers have drained. Read
-   the [historical move procedure](LOGGING.md) before starting the job.
-   **The first `getbible logs backfill start` authorizes automatic deletion
-   of the local historical sources after delivery.**
+For Docker, follow the [direct 3.8.0 to 4.0.1 upgrade](DOCKER.md#from-380-to-401).
+Configure RustFS in the existing deployment and run the helper from the new
+image. It checks write access before stopping legacy collection, preserves
+the existing data mounts and replaces the one service. Allow for a restart.
+Already paused collection can stay paused. The upgrade needs no Git checkout,
+intermediate release or extra copy of the traffic database.
+
+On a native host, stop legacy collection and rotation, configure
+[RustFS](LOGGING.md#configure-rustfs), install the new manager package and
+dependencies, then apply the management target. Retire external dashboard
+routes separately. Management remains in the CLI and terminal menu.
+
+Confirm that the APIs are serving and [live uploads are advancing](LOGGING.md#check-live-delivery).
+**The first `getbible logs backfill start` authorizes automatic removal of
+the local historical sources after delivery.** The [historical move](LOGGING.md#move-3x-history-to-rustfs)
+runs independently of current log shipping.
 
 RustFS must acknowledge all parts and the completion manifest. The importer
 then writes a durable receipt under `/var/lib/getbible/shipper-backfill`
@@ -42,6 +33,8 @@ completed deletions. Never point a 3.x container at these live volumes for
 rollback. Its collector can resume oldest-first pruning.
 
 ## Docker image updates
+
+These are the routine update steps after the 3.8.0 migration.
 
 From the Docker host, open the menu or a root command shell using the container
 name shown by `docker ps`:
@@ -121,8 +114,7 @@ is draining and check free space before starting the historical import.
 recreating is still necessary. Numbered tags provide repeatability. Returning
 to a previous image is different from runtime generation rollback: if a newer
 image has already applied incompatible persisted configuration, restore the
-matching backup as well. Keep a consistent, numeric-ownership-preserving
-backup before updating; see [DOCKER.md](DOCKER.md).
+matching backup as well. See [optional backup and recovery](DOCKER.md#optional-backup-and-recovery).
 
 ### A failed startup service after a manual retry
 

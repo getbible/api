@@ -36,10 +36,10 @@ pydantic_core==2.50.5
 PyJWT==2.15.1
 python-multipart==0.0.37
 referencing==0.37.0
-regex==2026.12.23
+regex==2026.12.28
 requests==2.34.2
 rpds-py==2026.9.1
-sse-starlette==4.0.1
+sse-starlette==4.0.3
 starlette==1.11.2
 truststore==0.10.5
 typing-inspection==0.4.5

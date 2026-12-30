@@ -28,7 +28,7 @@ check test "$(gb_execution_mode)" = native
 export GETBIBLE_EXECUTION_MODE=native
 gb_global_init
 check test "$(gb_global TLS_MODE)" = managed
-check test "$(gb_global RUSTFS_ROTATE_SECONDS)" = 15
+check test "$(gb_global RUSTFS_ROTATE_SECONDS)" = 120
 check test "$(gb_global RUSTFS_ROTATE_MIB)" = 8
 export GETBIBLE_TLS_MODE=external
 check test "$(gb_execution_mode)" = native

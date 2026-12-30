@@ -82,7 +82,7 @@ arguments, endpoint URLs and the Compose environment.
 | `GETBIBLE_RUSTFS_CA_FILE` | Optional mounted PEM trust bundle for private TLS |
 | `GETBIBLE_RUSTFS_ALLOW_HTTP` | Default `false`. Keep disabled in production |
 | `GETBIBLE_RUSTFS_ROTATE_MIB` | Default 8, range 1–256 |
-| `GETBIBLE_RUSTFS_ROTATE_SECONDS` | Default 15, range 1–3600. See [rotation measurements](benchmark-rustfs.md) |
+| `GETBIBLE_RUSTFS_ROTATE_SECONDS` | Default 120, range 1–3600. See [rotation measurements](benchmark-rustfs.md) |
 | `GETBIBLE_RUSTFS_SPOOL_ALERT_GIB` | Alert threshold, default 1 GiB |
 | `GETBIBLE_RUSTFS_BACKFILL_MIB_PER_SECOND` | Historical job pacing budget, default 4, range 1–256 |
 
@@ -94,7 +94,7 @@ destination and source ID stable during retries.
 
 ## Check live delivery
 
-Run these as root inside the 4.0 installation. The check writes one small
+Run these as root inside the 4.0.1 installation. The check writes one small
 probe under `_probe/` with a fresh name. It uploads no real traffic.
 
 ```bash
@@ -141,17 +141,14 @@ through upgrades and restores, including the `reserved`, `payloads` and
 once RustFS acknowledges the entire move. No age or size threshold triggers
 deletion.
 
-1. Before upgrading, stop the 3.x collector and its rotation jobs and confirm
-   they stay stopped. Closing the dashboard does not do this. Confirm that
-   Nginx and public APIs still serve. Reserve disk for ongoing writes. Keep
-   a consistent, independent backup of the state and log volumes including
-   `telemetry/traffic.sqlite3`, its WAL, SHM, `traffic.collector.lock`,
-   active logs and every archive. Preserve file identities on the original
-   volumes for source-offset matching. Follow [Upgrading](UPDATING.md).
-2. Start 4.0 with those same volumes. The shipper isolates preexisting
-   nonempty active files as legacy inputs when prior history or archives
-   are present. It records the cutover under `/var/lib/getbible/shipper`
-   and starts normal delivery without waiting for historical import.
+1. Use the [direct Docker upgrade](DOCKER.md#from-380-to-401) with the existing
+   state and log mounts. The helper stops the old collector and rotation before
+   replacing the container. For native installations see [Upgrading](UPDATING.md).
+2. The shipper separates preexisting nonempty files when legacy history or
+   archives are present. It records the cutover under `/var/lib/getbible/shipper`
+   and starts live delivery independently. Keep the original SQLite database,
+   WAL, SHM, `traffic.collector.lock` and log files together on their original
+   volumes. Moving them can break file identity and offset matching.
 3. Confirm live delivery, then start the separate low-priority job once.
 
 ```bash
@@ -197,21 +194,26 @@ that are no longer in the primary database and are outside this import.
 
 ## Object and retry contract
 
-Keys begin with `<prefix>/<source-id>/`. Live parts use
-`live/date=YYYY-MM-DD/hour=HH/`. The shipper groups small files across
-domains within one UTC rotation hour, recording membership before
-sending it. Older and newer files share bounded selection windows,
-with a turn for large files even when every PUT takes several seconds. It splits
-large files into parts with domain, source and byte offsets. Each event
-retains its own originating domain. Historical parts live under
-`backfill/<job>/`. A completion object starts with `_complete-`.
-Both jobs write the same Zstandard-compressed Parquet event schema directly
-to RustFS. Only probes and completion manifests are JSON. Typed columns
-include `event_time` (UTC), source, domain, request ID, client IP, user agent,
-operation and status where present. The UTF-8 `envelope` preserves the
-complete redacted record with file and offset. Missing timestamps remain
-null. Partition time reflects rotation in UTC. Use event time for reports.
-Restrict access to the data. The writer runs only in the delivery services.
+Point the [off-host DuckDB reader](../tools/README.md) at one
+`s3://<bucket>/<prefix>/<source-id>/` root. Both workers write
+`date=YYYY-MM-DD/hour=HH/*.parquet` using each event's original UTC time.
+An event at `2026-01-01T01:59:59+02:00` belongs under
+`date=2025-12-31/hour=23/` even if uploaded months later. Readers should
+allow late additions to historical hours. Records with no usable time keep
+a null `event_time` under `date=unknown/hour=unknown/`.
+
+Small segments can share an object across domains. A batch crossing an
+hour boundary produces separate files. The worker limits the number of
+hours per batch and checkpoints acknowledged objects before continuing.
+Only probes under `_probe/` and completion receipts under
+`_control/backfill/<job>/_complete-*.json` are JSON. Neither matches the
+event glob.
+
+Both workers write the same Zstandard-compressed Parquet schema. Typed
+columns include `event_time` (UTC), source, domain, request ID, client IP,
+user agent, operation and status where present. The UTF-8 `envelope` preserves
+the complete redacted record with file and offset. Restrict access to the
+data. Only the delivery services run the writer.
 
 The writer sends `If-None-Match: *` on each PUT. Require conditional create
 support on the destination. Before each live or historical data PUT and
@@ -225,4 +227,4 @@ content-addressed key. Ordinary errors retain local data. There is no
 download or metadata fetch after PUT. A fresh probe needs a successful
 write. Transport retries and matching different records for the same
 request are separate concerns. See the [off-host DuckDB example](../tools/README.md)
-for reading event objects directly across both prefixes without conversion.
+for reading the unified archive directly.

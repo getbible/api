@@ -155,7 +155,7 @@ def generate(hour):
             payload = data if seconds == 15 else pool
             if len(payload) > 2 * 1024**2:
                 raise ValueError("Fixture exceeds the shipper's small-batch limit")
-            key = f"live/{partition}/{sec:08d}.parquet"
+            key = f"{partition}/{sec:08d}.parquet"
             body = encode(bytes(payload), "origin", key)
             writers[seconds].put_once(key, body)
             counts[seconds].update(objects=1, size=len(body), footer=int.from_bytes(body[-8:-4], "little") + 8)
@@ -194,7 +194,7 @@ def read_archive(connection, extension, directory, days, seconds):
             raise RuntimeError("Could not configure the disposable DuckDB reader") from None
         db.execute("SET TimeZone='UTC'")
         glob = "date=2025-01-01" if days == 1 else "date=*"
-        path = f"s3://{BUCKET}/test{seconds}/origin/live/{glob}/hour=*/*.parquet"
+        path = f"s3://{BUCKET}/test{seconds}/origin/{glob}/hour=*/*.parquet"
         start = time.monotonic()
         result = db.execute("""
             SELECT count(*), count(DISTINCT request_id), count(DISTINCT remote_addr),

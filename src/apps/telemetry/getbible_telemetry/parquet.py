@@ -68,6 +68,47 @@ def _timestamp(value):
     return None
 
 
+def _event_time(record):
+    # Use the same instant for the partition and the Parquet column. A legacy
+    # row can carry both a SQLite stamp and its original producer envelope.
+    for item in (record, record.get("edge_json"), record.get("runtime_json"), record.get("payload")):
+        if isinstance(item, dict):
+            when = _timestamp(item.get("time")) or _timestamp(item.get("stamp"))
+            if when is not None:
+                return when
+    return None
+
+
+class EventBatch:
+    """Bound both input bytes and the number of Parquet footers for sparse history."""
+
+    MAX_HOURS = 32
+
+    def __init__(self):
+        self.groups = {}
+        self.size = 0
+
+    def full(self, limit):
+        return self.size >= limit or len(self.groups) >= self.MAX_HOURS
+
+    def append(self, line):
+        when = _event_time(json.loads(line)["record"])
+        folder = (f"date={when.date().isoformat()}/hour={when.hour:02d}" if when is not None
+                  else "date=unknown/hour=unknown")
+        self.groups.setdefault(folder, bytearray()).extend(line)
+        self.size += len(line)
+
+    def include(self, other, limit):
+        """A small producer must fit in full or keep its own independent cursor."""
+        if self.size and (self.size + other.size > limit
+                          or len(self.groups.keys() | other.groups.keys()) > self.MAX_HOURS):
+            return False
+        for folder, lines in other.groups.items():
+            self.groups.setdefault(folder, bytearray()).extend(lines)
+        self.size += other.size
+        return True
+
+
 def _resolved(record, runtime, name):
     # Only nginx's upstream headers are percent-encoded. They are also
     # available for cache hits for which there was no application invocation.
@@ -93,14 +134,7 @@ def _row(line, source_id, object_key):
     runtime = record.get("runtime_json")
     if not isinstance(runtime, dict):
         runtime = {}
-    when = _timestamp(record.get("time")) or _timestamp(record.get("stamp"))
-    if when is None:
-        for nested in (edge, runtime, record.get("payload")):
-            if isinstance(nested, dict):
-                when = _timestamp(nested.get("time")) or _timestamp(nested.get("stamp"))
-                if when is not None:
-                    break
-
+    when = _event_time(record)
     status = _integer(record.get("status"), 999)
     duration = _number(record.get("request_time"))
     duration = _number(duration * 1000) if duration is not None else _number(record.get("duration_ms"))

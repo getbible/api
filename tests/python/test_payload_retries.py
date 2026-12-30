@@ -22,6 +22,12 @@ MIXED = (b'{"time":1700000000,"request_id":"A","status":200,"user_agent":"ok"}\n
          b'{"time":1700000001,"request_id":"B","status":429,"user_agent":"client/\xff"}\n')
 
 
+BOUNDARY = (b'{"time":"2026-01-01T01:59:59.999999+02:00","request_id":"a","status":200}\n'
+            b'{"time":"2026-01-01T00:00:00Z","request_id":"b","status":200}\n'
+            b'{"stamp":1767225599,"request_id":"c","status":200}\n'
+            b'{"time":"invalid","request_id":"d","status":200}\n')
+
+
 class LostReply:
     """In-memory conditional store behind the real RustFS key and header logic."""
 
@@ -98,6 +104,56 @@ class PayloadRetryTest(unittest.TestCase):
             dict(request_id="B", status=429, user_agent="client/\ufffd", origin_candidate=True)])
         return uploaded
 
+    def corrupt_checkpoint(self, field):
+        self.spool.write_bytes(BOUNDARY)
+        self.assertEqual(self.restart()["pending_files"], 1)
+        checkpoint = self.state / "batch.json"
+        saved = json.loads(checkpoint.read_bytes())
+        if field == "ack":
+            saved["ack"] = True
+        elif field == "sent":
+            saved["sent"] = 2
+        else:
+            saved["parts"][0][1] += 1
+        checkpoint.write_text(json.dumps(saved))
+        self.assertFalse(self.restart()["healthy"])
+        self.assertEqual(self.spool.read_bytes(), BOUNDARY)
+        self.assertEqual(len(self.store.calls), 1)
+
+    def test_corrupt_acknowledgement_cannot_authorize_cleanup(self):
+        self.corrupt_checkpoint("ack")
+
+    def test_corrupt_partition_cursor_cannot_skip_an_hour(self):
+        self.corrupt_checkpoint("sent")
+
+    def test_corrupt_partition_boundary_cannot_publish_malformed_parquet(self):
+        self.corrupt_checkpoint("parts")
+
+    def test_midnight_lost_second_reply_replays_only_unconfirmed_utc_partitions(self):
+        self.spool.write_bytes(BOUNDARY)
+        self.store.fail_at = 2
+        self.assertEqual(self.restart()["pending_files"], 1)
+        self.assertEqual(self.spool.read_bytes(), BOUNDARY)
+        first, lost = self.store.calls
+        self.assertTrue(first[0].startswith("logs/test/date=2025-12-31/hour=23/"))
+        self.assertTrue(lost[0].startswith("logs/test/date=2026-01-01/hour=00/"))
+        with patch.object(shipper, "stage_parts", side_effect=AssertionError("re-encoded")):
+            self.assertEqual(self.restart()["pending_files"], 0)
+        self.assertFalse(self.spool.exists())
+        self.assertEqual(self.store.calls[:3], [first, lost, lost])
+        self.assertEqual(len(self.store.calls), 4)
+        self.assertTrue(self.store.calls[3][0].startswith("logs/test/date=unknown/hour=unknown/"))
+        self.assertEqual([r["request_id"] for r in self.store.origins()], ["a", "c", "b", "d"])
+        for key, body in self.store.objects.items():
+            file = pq.ParquetFile(pa.BufferReader(body))
+            self.assertEqual(file.metadata.row_group(0).column(0).compression, "ZSTD")
+            for row in file.read().to_pylist():
+                when = row["event_time"]
+                folder = when.strftime("date=%Y-%m-%d/hour=%H") if when else "date=unknown/hour=unknown"
+                self.assertTrue(row["object_key"].startswith(folder + "/"))
+                self.assertTrue(key.startswith("logs/test/" + row["object_key"][:-8] + "-"))
+        self.assertFalse(self.store.forbidden)
+
     def test_restart_replays_exact_bytes_without_reencoding_or_remote_reads(self):
         uploaded = self.lose_reply()
         original = shipper.event_line
@@ -106,7 +162,7 @@ class PayloadRetryTest(unittest.TestCase):
             return original(endpoint, source, filename, offset, raw.replace(b"\xff", b"?"))
 
         with patch.object(shipper, "event_line", side_effect=changed_parser) as parser, \
-                patch.object(shipper, "encode", wraps=shipper.encode) as encoder:
+                patch.object(shipper, "stage_parts", wraps=shipper.stage_parts) as encoder:
             result = self.restart()
         self.assertEqual(self.store.calls, [self.store.calls[0]] * 2)
         self.assertEqual(list(self.store.objects.values()), [uploaded])
@@ -134,7 +190,7 @@ class PayloadRetryTest(unittest.TestCase):
             self.assertEqual(self.restart()["pending_files"], 1)
         self.assertFalse(self.store.calls)
         self.store.fail_at = 0
-        with patch.object(shipper, "encode", side_effect=AssertionError("lost prepared bytes")):
+        with patch.object(shipper, "stage_parts", side_effect=AssertionError("lost prepared bytes")):
             self.assertEqual(self.restart()["pending_files"], 0)
         self.assertEqual(len(self.store.objects), 1)
         self.assertFalse(list((self.state / "payloads").iterdir()))
@@ -217,7 +273,7 @@ class PayloadRetryTest(unittest.TestCase):
         staged, = (self.state / "payloads").glob("*.parquet")
         self.assertEqual(staged.read_bytes(), uploaded)
         staged.write_bytes(uploaded[:-1] + b"!")
-        with patch.object(shipper, "encode", side_effect=AssertionError("regenerated ambiguous PUT")):
+        with patch.object(shipper, "stage_parts", side_effect=AssertionError("regenerated ambiguous PUT")):
             result = self.restart()
         self.assertFalse(result["healthy"])
         self.assertEqual(self.spool.read_bytes(), MIXED)

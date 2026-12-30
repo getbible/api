@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.python.test_backfill import ACCESS, DOMAIN, SCHEMA
-from tests.python.test_payload_retries import LostReply, MIXED
+from tests.python.test_payload_retries import BOUNDARY, LostReply, MIXED
 from getbible_telemetry import backfill
 
 
@@ -45,6 +45,36 @@ class BackfillPayloadTest(unittest.TestCase):
         receipt, = self.state.rglob("delivery.json")
         self.assertTrue(json.loads(receipt.read_text())["cleared"])
 
+    def test_sparse_history_bounds_partition_count_and_keeps_every_hour(self):
+        self.store.fail_at = 0
+        count = backfill.EventBatch.MAX_HOURS + 1
+        self.archive.write_bytes(b"".join(
+            (json.dumps(dict(time=i * 3600, status=200, request_id=str(i))) + "\n").encode()
+            for i in range(count)))
+        with patch.object(backfill, "stage_parts", wraps=backfill.stage_parts) as stage:
+            status = self.run_import()
+        self.assertEqual([len(call.args[1].groups) for call in stage.call_args_list], [count - 1, 1])
+        self.assertEqual((status["parts"], status["rows"]), (count, count))
+        self.assertEqual([row["request_id"] for row in self.store.origins()], list(map(str, range(count))))
+        self.assert_cleared()
+
+    def test_one_historical_chunk_may_span_hours_and_missing_times(self):
+        self.archive.write_bytes(BOUNDARY)
+        self.store.fail_at = 2
+        self.incomplete()
+        self.assertEqual(self.archive.read_bytes(), BOUNDARY)
+        first, lost = self.store.calls
+        with patch.object(backfill, "stage_parts", side_effect=AssertionError("re-encoded")):
+            result = self.run_import()
+        self.assertEqual(self.store.calls[:3], [first, lost, lost])
+        self.assertEqual((result["parts"], result["rows"]), (3, 4))
+        self.assertEqual(len(self.store.objects), 4)
+        folders = ["date=2025-12-31/hour=23", "date=2026-01-01/hour=00", "date=unknown/hour=unknown"]
+        for folder, key in zip(folders, list(self.store.objects)[:-1], strict=True):
+            self.assertTrue(key.startswith(f"logs/test/{folder}/{result['job']}-"))
+        self.assertIn("/_control/backfill/" + result["job"] + "/_complete-", self.store.calls[-1][0])
+        self.assert_cleared()
+
     def test_lost_middle_spool_part_survives_new_batch_size_and_new_parser(self):
         tail = b'{"time":1700000002,"request_id":"C","status":200}\n'
         self.archive.write_bytes(MIXED + tail)
@@ -61,7 +91,7 @@ class BackfillPayloadTest(unittest.TestCase):
             return original(endpoint, source, filename, offset, raw.replace(b"200", b"201"))
 
         with patch.object(backfill, "event_line", side_effect=changed_parser) as parser, \
-                patch.object(backfill, "encode", wraps=backfill.encode) as encoder:
+                patch.object(backfill, "stage_parts", wraps=backfill.stage_parts) as encoder:
             status = self.run_import()
         parser.assert_called_once()
         encoder.assert_called_once()
@@ -84,7 +114,7 @@ class BackfillPayloadTest(unittest.TestCase):
         self.incomplete()
         self.assertEqual(db.read_bytes(), before)
         with patch.object(backfill, "_history_line", side_effect=AssertionError("re-read rows")), \
-                patch.object(backfill, "encode", side_effect=AssertionError("re-encoded part")):
+                patch.object(backfill, "stage_parts", side_effect=AssertionError("re-encoded part")):
             status = self.run_import(batch=1)
         self.assertEqual(self.store.calls[0], self.store.calls[1])
         self.assertEqual(len(self.store.objects), 2)

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.python.test_shipper_queue import Destination, ROOT, record, segment
+from getbible_telemetry.delivery import checkpoint_checksum
 from getbible_telemetry.shipper import Shipper, _signature
 from getbible_telemetry.spools import MAX_SPOOLS
 
@@ -36,7 +37,9 @@ def parked_trial(count=11520):
             member = str(path.relative_to(logs))
             old._marker(member).touch()
             receipt = state / f"batch-p{i:020d}-{i:032x}.cleanup"
-            receipt.write_text(json.dumps(dict(ack=True, files={member: _signature(path.stat())})))
+            saved = dict(ack=True, files={member: _signature(path.stat())})
+            saved["checksum"] = checkpoint_checksum(saved)
+            receipt.write_text(json.dumps(saved))
         del old
         segment(logs, 1, "20261203T120000Z", 200, record("new"))
         reads = set()
@@ -121,7 +124,9 @@ class ParkedBatchesTest(unittest.TestCase):
             path = segment(self.logs, i, "20261201T120000Z", i + 1, record("already_uploaded"))
             member = str(path.relative_to(self.logs))
             receipt = self.state / f"batch-{i:032x}.cleanup"
-            receipt.write_text(json.dumps(dict(ack=True, files={member: _signature(path.stat())})))
+            saved = dict(ack=True, files={member: _signature(path.stat())})
+            saved["checksum"] = checkpoint_checksum(saved)
+            receipt.write_text(json.dumps(saved))
         segment(self.logs, 99, "20261203T120000Z", 200, record("fresh"))
         self.assertIn("indexing_receipts", worker.tick()["errors"])
         self.assertFalse(self.sink.calls)

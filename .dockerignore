@@ -5,6 +5,7 @@
 docker/**
 !docker/build-runtimes.sh
 !docker/entrypoint.sh
+!docker/upgrade.sh
 !docker/healthcheck.sh
 !docker/prepare-image.sh
 !docker/nginx-default.conf

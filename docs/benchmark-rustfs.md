@@ -1,11 +1,12 @@
 # RustFS rotation and direct DuckDB reads
 
-Keep the current 15-second rotation for near-live reporting. In this trial the
-oldest event reached RustFS after 15.1 seconds. A 120-second rotation reduced
-object count eightfold and cut the Parquet bytes by about 38%, but the oldest
-event waited two minutes. Set `GETBIBLE_RUSTFS_ROTATE_SECONDS=120` only if
-that delay is acceptable.
-Both options use the existing size trigger and Zstandard inside Parquet.
+The 4.0.1 default is `GETBIBLE_RUSTFS_ROTATE_SECONDS=120`. The original
+trial below compared 15 and 120 seconds. Two-minute rotation reduced object
+count eightfold and cut Parquet bytes by about 38%. Allow about two minutes
+plus upload time before quiet traffic appears. The 8 MiB size trigger can
+rotate busy files sooner. Actual delivery also depends on queue health.
+These results predate event-hour partitioning. A batch spanning multiple
+hours can now produce more than one object.
 
 ## Workload
 

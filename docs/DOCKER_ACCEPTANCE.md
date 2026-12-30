@@ -4,10 +4,10 @@ The [upgrade workflow](../.github/workflows/upgrade-acceptance.yml) runs the
 RustFS test on an isolated amd64 GitHub runner in parallel with the existing
 amd64 and arm64 Docker upgrade tests. It uses the PR's package and Dockerfile,
 checks the installed revision against the checkout and starts the local image.
-Both the PR and release tests pull `ghcr.io/getbible/api:latest`. Each job
-records the resolved version and digest and tags the downloaded image ID
-locally, so Compose uses that same build for the entire comparison. No
-previous version or digest needs to be updated after a release. The PR
+The regular Docker jobs compare against the published `latest` image.
+The RustFS migration job starts with `ghcr.io/getbible/api:3.8.0` so it
+always exercises the real SQLite collector. Each job records the resolved
+version and digest and tags the image ID locally for that run. The PR
 publishes neither image. The RustFS job has a 50-minute limit to accommodate
 the optional [sustained HTTP profile](load-profile.md). Ordinary runs keep
 the short functional checks.
@@ -62,16 +62,14 @@ shipping, with RustFS stopped and after recovery. The summaries give
 request counts, expected rejections, cache hits and p50/p95/p99 latency.
 Shared-runner timings are diagnostic.
 
-The job keeps a separate copy of the stopped fixture state and logs while
-upgrading the disposable working volumes in place. The original filesystem
-identities allow matching 3.x ingestion offsets. When the previous image
-runs the telemetry collector, the test waits for
-all measured requests to appear in SQLite. When the previous image already
-ships logs, it retains the queue for delivery and seeds a separate legacy
-database before the first boot. Both cases include an unread archive record.
+The job waits for measured requests in SQLite. It records hashes of the
+database, any WAL and a closed archive containing events from different
+hours and an undated diagnostic. It first tests a denied RustFS write,
+checking the original container, a public route and the deployment files.
+It then runs the candidate image's upgrade helper on the original volumes.
 A failed transfer must preserve every historical input. It restarts the
 shipper, restores RustFS and resumes the move. DuckDB on the runner reads the
-Zstandard Parquet objects using a separate reader identity. It reconciles
+Zstandard Parquet objects from one root using a separate reader identity.\nIt verifies the original UTC partition of each row and reconciles
 HTTP receipts, status, bytes, timestamps and MCP outcomes, checks the
 completion manifest and confirms local cleanup. RustFS uses a private bucket,
 per-run prefix and generated credentials. Only the disposable runner uses

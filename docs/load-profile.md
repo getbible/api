@@ -21,7 +21,7 @@ hosted comparison uses the selected private book on both images.
     RUNNER_TEMP="$(mktemp -d)"
     trap 'rm -rf -- "${RUNNER_TEMP:?}"' EXIT
     export GETBIBLE_TEST_PREVIOUS_IMAGE
-    GETBIBLE_TEST_PREVIOUS_IMAGE="$(bash tests/integration/previous-image.sh)"
+    GETBIBLE_TEST_PREVIOUS_IMAGE="$(bash tests/integration/previous-image.sh 3.8.0)"
     bash tests/integration/rustfs-generated.sh
     bash tests/integration/docker.sh
 )

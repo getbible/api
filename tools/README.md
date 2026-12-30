@@ -19,30 +19,32 @@ The following example assumes DuckDB on the analytics host already has an S3
 secret scoped to the archive's RustFS endpoint and prefix with permission to
 list and read event objects. Keep the origin's write-only identity separate.
 Set the bucket name and source ID to their deployment values. The prefix
-defaults to `getbible`.
+defaults to `getbible`. One source directory includes new events and
+imported 3.8 history.
 
 ```bash
 archive="s3://${GETBIBLE_RUSTFS_BUCKET:?}/${GETBIBLE_RUSTFS_PREFIX:-getbible}/${GETBIBLE_RUSTFS_SOURCE_ID:?}"
-.venv-analysis/bin/python tools/query.py "$archive/live/**/*.parquet"
+.venv-analysis/bin/python tools/query.py "$archive"
 ```
 
-To include imported history, pass the table and spool locations as well.
-Only include patterns with matching files. For a local mirror, use the
-corresponding source directory, for example `archive=incoming/origin`.
-Pass `--mcp` to group by MCP method, tool, outcome and HTTP status.
+For a local mirror, set `archive=incoming/origin` to the corresponding
+source directory. Pass `--mcp` to group by MCP method, tool, outcome and
+HTTP status.
+
+Each file belongs to the original UTC hour of its events. Late arrivals
+and older imports go into that same hour. The reader selects
+`date=*/hour=*/*.parquet`, including `date=unknown/hour=unknown/` for
+events without a usable timestamp. It skips `_control/` entirely.
+
+For a smaller scan, pass explicit Parquet files or quoted patterns for
+the relevant UTC dates. This example reads one day.
 
 ```bash
-.venv-analysis/bin/python tools/query.py \
-  "$archive/live/**/*.parquet" \
-  "$archive/backfill/*/tables/**/*.parquet" \
-  "$archive/backfill/*/spools/**/*.parquet"
+.venv-analysis/bin/python tools/query.py "$archive/date=2026-02-03/hour=*/*.parquet"
 ```
 
-For a small reporting interval, narrow the input to relevant delivery
-partitions plus any delayed uploads or imports. Filter on `event_time` for
-the actual occurrence. File paths reflect delivery batches and can span
-multiple producers. The reader disables DuckDB's automatic Hive partition
-inference to preserve each row's domain and source.
+When joining related events across an hour or day boundary, include
+adjacent partitions and filter the resulting rows by `event_time`.
 
 ## Count requests
 
@@ -67,7 +69,7 @@ redacted record's SHA-256 and an unpadded base64url slice in `data`.
 order and checks the digest, cursor and event type. The reconstructed
 envelope uses the first part's object and offset for provenance.
 Missing, conflicting or damaged pieces stay in `events` for inspection.
-Include all delivery partitions for the message when querying its parts.
+Include all files for the message when querying its parts.
 
 `origins` counts one request per source ID, domain and request ID across the
 selected files. Its `endpoint` column contains the domain name. Use `version`
@@ -87,7 +89,7 @@ This example uses the same archive path and reports the last 24 hours.
 Use `INTERVAL '7 days'` to widen the window.
 
 ```bash
-.venv-analysis/bin/python - "$archive/live/**/*.parquet" <<'PY'
+.venv-analysis/bin/python - "$archive" <<'PY'
 import sys
 import duckdb
 from tools.query import register
