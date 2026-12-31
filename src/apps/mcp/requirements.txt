@@ -1,6 +1,6 @@
 # Complete runtime lock, including the common package installed by py_build_release.
 # Resolve transitive pins together with their parent packages before updating.
-annotated-types==0.8.0
+annotated-types==0.9.0
 anyio==4.16.0
 attrs==26.1.0
 blinker==1.9.0
@@ -36,10 +36,10 @@ pydantic_core==2.50.5
 PyJWT==2.15.1
 python-multipart==0.0.37
 referencing==0.37.0
-regex==2026.12.28
+regex==2026.12.31
 requests==2.34.2
 rpds-py==2026.9.1
-sse-starlette==4.0.3
+sse-starlette==5.0.0
 starlette==1.11.2
 truststore==0.10.5
 typing-inspection==0.4.5
