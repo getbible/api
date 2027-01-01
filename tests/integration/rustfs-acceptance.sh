@@ -3,29 +3,33 @@
 # shellcheck source=tests/integration/rustfs-iam.sh
 source "$ROOT/tests/integration/rustfs-iam.sh"
 
-# Select release assets and their published checksums together. No version or
-# checksum in this script needs editing when the test dependencies advance.
+# Upgrade this pair together. RustFS 1.1.0 serves Admin API v3, while rc
+# v0.1.41 requires v5 for account and policy setup. Use the published asset
+# digests so local and hosted tests verify the same binaries.
 rustfs_download() {
-    local repo=$1 pattern=$2 file=$3 asset url digest
-    local release="$RUNNER_TEMP/getbible-input/$repo.json"
-    # Hosted tests already resolved these with the job token. Local synthetic
-    # runs have no GitHub credentials and can use public release metadata.
-    if [[ ! -s "$release" ]]; then
-        curl -fsS --retry 3 --max-time 30 "https://api.github.com/repos/rustfs/$repo/releases/latest" -o "$release"
-    fi
-    asset=$(jq -er --arg pattern "$pattern" '
-        [.assets[] | select(.name | test($pattern))] | select(length == 1) |
-        .[0] | [.browser_download_url, .digest] | @tsv' "$release")
-    IFS=$'\t' read -r url digest <<<"$asset"
-    [[ "$url" == "https://github.com/rustfs/$repo/releases/download/"* && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-    curl -fsSL --retry 3 --max-time 180 "$url" -o "$TEST_ROOT/$file"
-    printf '%s  %s\n' "${digest#sha256:}" "$TEST_ROOT/$file" | sha256sum -c -
-    printf 'Verified %s release %s.\n' "$repo" "${url##*/}" >&3
+    local repo=$1 asset digest file
+    case "$repo" in
+        rustfs)
+            asset=1.1.0/rustfs-linux-x86_64-musl-v1.1.0.zip
+            digest=13774255d281bd54e0b8d44c63dc9e6923b64fe347eedfd23a2177733a108018
+            file=rustfs.zip
+            ;;
+        cli)
+            asset=v0.1.40/rustfs-cli-linux-amd64-v0.1.40.tar.gz
+            digest=3cf9eb5216626f9600a51daecadb068af311adf466efcf95eb115b1bf0c78e85
+            file=rc.tar.gz
+            ;;
+        *) return 1 ;;
+    esac
+    curl -fsSL --retry 3 --max-time 180 "https://github.com/rustfs/$repo/releases/download/$asset" \
+        -o "$TEST_ROOT/$file" || return 1
+    printf '%s  %s\n' "$digest" "$TEST_ROOT/$file" | sha256sum -c - || return 1
+    printf 'Verified %s release %s.\n' "$repo" "${asset##*/}" >&3
 }
 
 rustfs_tools() {
     printf 'Preparing RustFS server, CLI and independent DuckDB reader.\n' >&3
-    rustfs_download rustfs '^rustfs-linux-x86_64-musl-v[0-9.]+[.]zip$' rustfs.zip
+    rustfs_download rustfs
     mkdir "$TEST_ROOT/image"
     unzip -p "$TEST_ROOT/rustfs.zip" rustfs >"$TEST_ROOT/image/rustfs"
     chmod 755 "$TEST_ROOT/image/rustfs"
@@ -36,7 +40,7 @@ COPY rustfs /rustfs
 USER 10001:10001
 ENTRYPOINT ["/rustfs","server","/data"]
 DOCKER
-    rustfs_download cli '^rustfs-cli-linux-amd64-v[0-9.]+[.]tar[.]gz$' rc.tar.gz
+    rustfs_download cli
     tar -C "$TEST_ROOT" -xzf "$TEST_ROOT/rc.tar.gz" rc
     python3 -m venv "$TEST_ROOT/reader"
     "$TEST_ROOT/reader/bin/python" -m pip install --no-cache-dir --only-binary=:all: 'duckdb>=1.4.4,<3' 'boto3>=1.34,<2'

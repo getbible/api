@@ -91,7 +91,7 @@ TEST_ROOT="$(mktemp -d)"
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
 exec 3>&1
 source tests/integration/rustfs-acceptance.sh
-rustfs_download rustfs '^rustfs-linux-x86_64-musl-v[0-9.]+[.]zip$' rustfs.zip
+rustfs_download rustfs
 unzip -p "$TEST_ROOT/rustfs.zip" rustfs > "$TEST_ROOT/rustfs"
 chmod 700 "$TEST_ROOT/rustfs"
 python3 -m venv "$TEST_ROOT/venv"
