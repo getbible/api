@@ -21,9 +21,6 @@ metadata() {
         curl --header @- --retry 3 --retry-all-errors --max-time 20 -fsS "https://api.github.com/$1" -o "$2"
 }
 metadata meta github.json
-for repo_name in rustfs cli; do
-    metadata "repos/rustfs/$repo_name/releases/latest" "$out/$repo_name.json"
-done
 unset GH_TOKEN
 jq -er '.ssh_keys[] | "github.com " + .' github.json > "$HOME/.ssh/known_hosts"
 sparse() {
